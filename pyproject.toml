@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "story-audiobook"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["PySide6>=6.8,<7", "PySide6-Fluent-Widgets>=1.11.3,<2"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "mypy", "pyinstaller"]
+
+[project.gui-scripts]
+story-audiobook = "story_audiobook.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+mypy_path = "src"
+check_untyped_defs = true
+ignore_missing_imports = true
