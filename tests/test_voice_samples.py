@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import http.server
+import json
 import sys
+import threading
+from contextlib import contextmanager
 
 from pathlib import Path
 
 import pytest
 
 from story_audiobook.backend import Runner, UncertainError
-from story_audiobook.chat_client import ChatConfig, ChatError, ChatSchemaError
+from story_audiobook.chat_client import ChatClient, ChatConfig, ChatError, ChatSchemaError, MAX_SCHEMA_ATTEMPTS
 from story_audiobook.importers import DraftChapter
 from story_audiobook.local_tts import Voice
 from story_audiobook.store import AnalysisSpan, Project
@@ -42,6 +46,35 @@ class _FakeEndpoint:
         self.instructions.append(instruction)
         self.payloads.append(payload)
         return self._handler(self.calls, instruction, payload, schema)
+
+
+@contextmanager
+def _voice_server(handler):
+    requests: list[dict] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            requests.append(body)
+            status, result = handler(len(requests), json.loads(body['messages'][1]['content']))
+            encoded = json.dumps(result).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_address[1]}', requests
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
 
 
 def _setup_project(root: Path, *, goal: bool = False) -> Project:
@@ -291,11 +324,167 @@ def test_uncertain_voice_call_persists_across_restart_and_blocks_silent_retry(
         assert reopened.setting('quick_voice_approved') == ''
 
 
-def test_deterministic_schema_failure_marks_failed_not_uncertain(tmp_path: Path) -> None:
+@pytest.mark.parametrize('fault', ['schema', 'json', 'empty', 'length', 'missing', 'duplicate', 'voice'])
+def test_goal_voice_proposal_obeys_retry_limit_for_invalid_responses(tmp_path: Path, fault: str) -> None:
+    def invalid(attempt, _instruction, payload, _schema):
+        assert attempt <= 4, 'Voice proposal sent a fifth request.'
+        if fault == 'schema':
+            raise ChatSchemaError('at $: missing required keys: assignments')
+        if fault in {'json', 'empty', 'length'}:
+            raise ChatError({
+                'json': 'Chat response content was not valid JSON',
+                'empty': 'Chat server response missing message content',
+                'length': 'Chat response reached output token limit',
+            }[fault])
+        rows = [{'role': role, 'voice': 'vi_an'} for role in payload['roles']]
+        if fault == 'missing':
+            rows.pop()
+        elif fault == 'duplicate':
+            rows.append(dict(rows[0]))
+        else:
+            rows[0]['voice'] = 'not-in-catalog'
+        return {'assignments': rows}
+
+    with _setup_project(tmp_path, goal=True) as project:
+        project.set_voice('vi', 'narrator', 'vieneu:default', 'vi_binh', True)
+        saved = project.voice_assignments('vi', 'vieneu')
+        endpoint = _FakeEndpoint(invalid)
+        project.allow_endpoint(endpoint.config.base_url)
+        with pytest.raises((ChatError, ValueError)):
+            propose_voices(project, 'vi', 'vieneu:default', _CATALOG, voice_roles(project), chat=endpoint)
+        assert endpoint.calls == (1 if fault == 'length' else MAX_SCHEMA_ATTEMPTS)
+        rows = [json.loads(line) for line in (project.root / 'chat-errors.jsonl').read_text(encoding='utf-8').splitlines()]
+        assert len(rows) == endpoint.calls
+        assert [row['attempt'] for row in rows] == list(range(1, endpoint.calls + 1))
+        assert voice_work_state(project, 'vi') == 'failed'
+        assert not has_uncertain_voice(project, 'vi')
+        assert project.voice_assignments('vi', 'vieneu') == saved
+
+
+@pytest.mark.parametrize('goal', [False, True])
+@pytest.mark.parametrize('volume_scoped', [False, True])
+def test_pause_during_voice_request_saves_valid_result_and_resumes_without_resend(
+    tmp_path: Path, goal: bool, volume_scoped: bool,
+) -> None:
+    paused = False
+
+    def respond(_attempt, _instruction, payload, _schema):
+        nonlocal paused
+        paused = True
+        return {'assignments': [{'role': role, 'voice': 'vi_chi'} for role in payload['roles']]}
+
+    endpoint = _FakeEndpoint(respond)
+    scope = 1 if volume_scoped else None
+    with _setup_project(tmp_path, goal=goal) as project:
+        project.set_voice('vi', 'narrator', 'vieneu:default', 'vi_binh', True)
+        roles = voice_roles(project)
+        project.allow_endpoint(endpoint.config.base_url)
+        propose_voices(project, 'vi', 'vieneu:default', _CATALOG, roles, chat=endpoint,
+                       pause=lambda: paused, volume_id=scope)
+        saved = project.voice_assignments('vi', 'vieneu')
+        assert saved == {
+            'narrator': ('vieneu:default', 'vi_binh', True),
+            'character:1': ('vieneu:default', 'vi_chi', False),
+            'character:2': ('vieneu:default', 'vi_chi', False),
+        }
+        assert not has_uncertain_voice(project, 'vi', scope)
+    with Project(tmp_path / 'project') as reopened:
+        propose_voices(reopened, 'vi', 'vieneu:default', _CATALOG, voice_roles(reopened),
+                       chat=endpoint, volume_id=scope)
+        assert endpoint.calls == 1
+        assert reopened.voice_assignments('vi', 'vieneu') == saved
+        assert not has_uncertain_voice(reopened, 'vi', scope)
+
+
+@pytest.mark.parametrize('volume_scoped', [False, True])
+def test_quick_voice_schema_retry_preserves_failure_and_saves_next_proposal(
+    tmp_path: Path, volume_scoped: bool,
+) -> None:
+    def respond(attempt, payload):
+        result = {'unexpected': 'PRIVATE RESPONSE voice-secret'} if attempt == 1 else {
+            'assignments': [{'role': role, 'voice': 'vi_chi'} for role in payload['roles']],
+        }
+        return 200, {'choices': [{'message': {'content': json.dumps(result)}}],
+                     'usage': {'prompt_tokens': 10, 'completion_tokens': 4}}
+
+    usage: list[tuple[str, dict]] = []
+    with _setup_project(tmp_path) as project, _voice_server(respond) as (url, requests):
+        endpoint = ChatClient(ChatConfig(url, 'fixture-voice'), 'voice-secret', on_usage=(
+            lambda kind, _incoming, _outgoing, context: usage.append((kind, context))
+        ))
+        project.allow_endpoint(url)
+        roles = {role: 'PRIVATE ROLE LABEL' for role in voice_roles(project)}
+        propose_voices(project, 'vi', 'vieneu:default', _CATALOG, roles,
+                       chat=endpoint, volume_id=1 if volume_scoped else None)
+
+        assert len(requests) == 2
+        assert project.voice_assignments('vi', 'vieneu') == {
+            role: ('vieneu:default', 'vi_chi', False) for role in roles
+        }
+        assert not has_uncertain_voice(project, 'vi')
+        metadata = (project.root / 'chat-errors.jsonl').read_text(encoding='utf-8')
+        rows = [json.loads(line) for line in metadata.splitlines()]
+        assert len(rows) == 1
+        row = rows[0]
+        assert row['stage'] == 'voice' and row['attempt'] == 1
+        assert row['reason'] == 'Chat response JSON did not match schema'
+        assert row['detail'] == 'at $: missing required keys: assignments'
+        assert row['chapter'] == (1 if volume_scoped else None) and row['unit'] == 0
+        assert row['request_id'] == usage[0][1]['request_id']
+        assert [kind for kind, _context in usage] == ['voice', 'voice']
+        assert all(context['chapter'] == row['chapter'] and context['unit'] == 0 for _kind, context in usage)
+        assert usage[0][1]['request_id'] != usage[1][1]['request_id']
+        response = (project.root / row['response_file']).read_text(encoding='utf-8')
+        assert 'PRIVATE RESPONSE [REDACTED]' in response and 'voice-secret' not in response
+        assert not row['response_truncated']
+        assert all(value not in metadata for value in (
+            'voice-secret', 'PRIVATE RESPONSE', 'PRIVATE ROLE LABEL', 'Match one listed voice ID',
+        ))
+
+
+@pytest.mark.parametrize('goal', [False, True])
+def test_voice_semantic_failure_preserves_safe_response_and_attempt(
+    tmp_path: Path, goal: bool,
+) -> None:
+    def respond(attempt, payload):
+        voice = 'PRIVATE VOICE voice-secret' if attempt == 1 else 'vi_an'
+        result = {'assignments': [{'role': role, 'voice': voice} for role in payload['roles']]}
+        return 200, {'choices': [{'message': {'content': json.dumps(result)}}]}
+
+    usage: list[dict] = []
+    with _setup_project(tmp_path, goal=goal) as project, _voice_server(respond) as (url, requests):
+        endpoint = ChatClient(ChatConfig(url, 'fixture-voice'), 'voice-secret', on_usage=(
+            lambda _kind, _incoming, _outgoing, context: usage.append(context)
+        ))
+        project.allow_endpoint(url)
+        roles = voice_roles(project)
+        if goal:
+            propose_voices(project, 'vi', 'vieneu:default', _CATALOG, roles, chat=endpoint)
+            assert set(project.voice_assignments('vi', 'vieneu')) == set(roles)
+        else:
+            with pytest.raises(ValueError, match='AI đề xuất vai hoặc giọng'):
+                propose_voices(project, 'vi', 'vieneu:default', _CATALOG, roles, chat=endpoint)
+            assert project.voice_assignments('vi', 'vieneu') == {}
+        assert len(requests) == (2 if goal else 1)
+        metadata = (project.root / 'chat-errors.jsonl').read_text(encoding='utf-8')
+        rows = [json.loads(line) for line in metadata.splitlines()]
+        assert len(rows) == 1
+        row = rows[0]
+        assert row['stage'] == 'voice' and row['attempt'] == 1
+        assert row['reason'] == 'Invalid voice proposal'
+        assert row['chapter'] is None and row['unit'] == 0
+        assert row['request_id'] == usage[0]['request_id']
+        response = (project.root / row['response_file']).read_text(encoding='utf-8')
+        assert 'PRIVATE VOICE [REDACTED]' in response and 'voice-secret' not in response
+        assert all(value not in metadata for value in ('PRIVATE VOICE', 'voice-secret', 'Match one listed voice ID'))
+
+
+@pytest.mark.parametrize('goal', [False, True])
+def test_deterministic_schema_failure_marks_failed_not_uncertain(tmp_path: Path, goal: bool) -> None:
     def bad_schema(*_a):
         raise ChatSchemaError('at $: missing required keys: assignments')
 
-    with _setup_project(tmp_path) as project:
+    with _setup_project(tmp_path, goal=goal) as project:
         endpoint = _FakeEndpoint(bad_schema)
         project.allow_endpoint(endpoint.config.base_url)
         with pytest.raises(ChatSchemaError):
@@ -305,6 +494,59 @@ def test_deterministic_schema_failure_marks_failed_not_uncertain(tmp_path: Path)
         assert endpoint.calls == 4
         assert voice_work_state(project, 'vi') == 'failed'
         assert not has_uncertain_voice(project, 'vi')
+        rows = [json.loads(line) for line in (project.root / 'chat-errors.jsonl').read_text(encoding='utf-8').splitlines()]
+        assert len(rows) == 4
+        assert [row['attempt'] for row in rows] == [1, 2, 3, 4]
+        assert all(row['detail'] == 'at $: missing required keys: assignments' for row in rows)
+        assert rows[-1]['reason'] == 'Schema retries exhausted'
+
+
+@pytest.mark.parametrize('uncertain', [False, True])
+@pytest.mark.parametrize('volume_scoped', [False, True])
+def test_omnivoice_design_failure_logs_stage_scope_and_safe_response(
+    tmp_path: Path, uncertain: bool, volume_scoped: bool,
+) -> None:
+    class Session:
+        def voices(self, _language):
+            return []
+
+    def respond(_attempt, payload):
+        if uncertain:
+            return 504, {'error': 'PRIVATE DESIGN voice-secret'}
+        designs = [
+            {'role': role, 'gender': '', 'age': '', 'pitch': 'moderate pitch',
+             'sample': 'PRIVATE DESIGN voice-secret'}
+            for role in payload['roles']
+        ]
+        designs.append(dict(designs[0]))
+        return 200, {'choices': [{'message': {'content': json.dumps({'designs': designs})}}]}
+
+    usage: list[tuple[str, dict]] = []
+    with _setup_project(tmp_path) as project, _voice_server(respond) as (url, requests):
+        endpoint = ChatClient(ChatConfig(url, 'fixture-voice'), 'voice-secret', on_usage=(
+            lambda kind, _incoming, _outgoing, context: usage.append((kind, context))
+        ))
+        project.allow_endpoint(url)
+        with pytest.raises(UncertainError if uncertain else ValueError):
+            design_omni_voices(project, 'vi', 'vi', 'omnivoice:default', Session(), voice_roles(project),
+                               chat=endpoint, retry_uncertain=False, pause=lambda: False, progress=lambda _: None,
+                               volume_id=1 if volume_scoped else None)
+        assert len(requests) == 1
+        assert project.voice_assignments('vi', 'omnivoice') == {}
+        assert has_uncertain_voice(project, 'vi') == uncertain
+        metadata = (project.root / 'chat-errors.jsonl').read_text(encoding='utf-8')
+        rows = [json.loads(line) for line in metadata.splitlines()]
+        assert len(rows) == 1
+        row = rows[0]
+        assert row['stage'] == row['task'] == 'voice_design'
+        assert row['attempt'] == 1
+        assert row['chapter'] == (1 if volume_scoped else None) and row['unit'] == 0
+        assert row['reason'] == ('Chat server gateway timed out (HTTP 504)' if uncertain else 'Invalid voice proposal')
+        assert usage == [('voice_design', {'request_id': row['request_id'], 'chapter': row['chapter'], 'unit': 0})]
+        response = (project.root / row['response_file']).read_text(encoding='utf-8')
+        assert 'PRIVATE DESIGN [REDACTED]' in response and 'voice-secret' not in response
+        assert not row['response_truncated']
+        assert all(value not in metadata for value in ('PRIVATE DESIGN', 'voice-secret', 'Design a distinct synthetic'))
 
 
 def test_runner_propose_voices_reuses_voice_selection_with_retry_uncertain(

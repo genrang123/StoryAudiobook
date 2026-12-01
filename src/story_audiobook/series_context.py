@@ -41,7 +41,7 @@ def spans_cover(project: Project, chapter_id: int, start: int, end: int) -> bool
 def analysis_complete(project: Project, chapter_id: int, length: int) -> bool:
     if not spans_cover(project, chapter_id, 0, length):
         return False
-    if project.db.execute("SELECT 1 FROM work WHERE chapter=? AND kind IN ('script','reconcile','analyze') "
+    if project.db.execute("SELECT 1 FROM work WHERE chapter=? AND kind IN ('script','script_translation','reconcile','analyze') "
                           "AND state!='done' LIMIT 1", (chapter_id,)).fetchone():
         return False
     return project.status(chapter_id, 'analyze', '') == 'done'

@@ -216,7 +216,14 @@ def _write_mono_wav(output: Path, samples: Any, sample_rate: int) -> None:
     if arr.ndim == 2 and 1 in arr.shape:
         arr = arr.reshape(-1)
     if arr.ndim != 1 or arr.size == 0 or not np.isfinite(arr).all():
-        raise ValueError("TTS engine returned invalid mono audio samples")
+        error = ValueError("TTS engine returned invalid mono audio samples")
+        error._tts_diagnostics = {
+            'problem': 'shape' if arr.ndim != 1 else 'empty' if arr.size == 0 else 'nonfinite',
+            'shape': list(arr.shape), 'samples': int(arr.size), 'sample_rate': int(sample_rate),
+            'nan_samples': int(np.count_nonzero(np.isnan(arr))),
+            'inf_samples': int(np.count_nonzero(np.isinf(arr))),
+        }
+        raise error
     if sample_rate <= 0:
         raise ValueError("TTS engine returned invalid sample_rate")
     pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2")
@@ -510,6 +517,7 @@ class Worker:
             raise RuntimeError(f"OmniVoice nạp trên {model.device}, không phải {device}.")
         self.model = model
         self.sample_rate = int(model.sampling_rate)
+        variants = []
         for folder in sorted(self._omni_dir.glob("*")):
             if not re.fullmatch(r"[0-9a-f]{32}", folder.name) or not folder.is_dir():
                 continue
@@ -520,9 +528,45 @@ class Worker:
                 data = json.loads((folder / "voice.json").read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     label, lang, text = self._omni_metadata(data)
-                    self._register_omni_voice(folder.name, label, lang, wav, text, data.get("description", ""))
+                    base_voice_id, emotion = (data.get(key, "") for key in ("base_voice_id", "emotion"))
+                    if base_voice_id or emotion:
+                        variants.append(((folder / "voice.json").stat().st_mtime_ns, folder, data, label, lang, text))
+                    else:
+                        self._omni_variant_metadata(data, lang)
+                        self._register_omni_voice(folder.name, label, lang, wav, text, data.get("description", ""))
             except (OSError, ValueError):
                 continue
+        # Register parents first; retain the oldest mapping if a catalog contains duplicates.
+        for _, folder, data, label, lang, text in sorted(variants, key=lambda item: (item[0], item[1].name)):
+            try:
+                base_voice_id, emotion = self._omni_variant_metadata(data, lang)
+                self._register_omni_voice(folder.name, label, lang, folder / "reference.wav", text,
+                                          data.get("description", ""), base_voice_id, emotion)
+            except ValueError:
+                continue
+
+    def _omni_variant_metadata(self, data: dict[str, Any], language: str) -> tuple[str, str]:
+        base_voice_id, emotion = (data.get(key, "") for key in ("base_voice_id", "emotion"))
+        if (not isinstance(base_voice_id, str) or not isinstance(emotion, str)
+                or base_voice_id != base_voice_id.strip()):
+            raise ValueError("base_voice_id và emotion phải là văn bản hợp lệ.")
+        if not base_voice_id and not emotion:
+            return "", ""
+        if not base_voice_id or emotion not in ("neutral", "angry", "sad", "happy"):
+            raise ValueError("Chọn giọng gốc và cảm xúc neutral, angry, sad hoặc happy.")
+        base = next((voice for voice in self._voices if voice["id"] == base_voice_id), None)
+        if base is None:
+            raise ValueError(f"Không tìm thấy giọng gốc '{base_voice_id}'.")
+        if base.get("base_voice_id"):
+            raise ValueError("Không thể dùng giọng cảm xúc làm giọng gốc.")
+        if not _language_matches(base["language"], language):
+            raise ValueError("Ngôn ngữ giọng cảm xúc phải khớp với giọng gốc.")
+        existing = next((voice for voice in self._voices
+                         if voice.get("base_voice_id") == base_voice_id and voice.get("emotion") == emotion), None)
+        if existing is not None:
+            raise ValueError(f"Giọng gốc đã có mẫu {emotion}: {existing['label']} ({existing['id']}). "
+                             "Mẫu hiện có được giữ nguyên.")
+        return base_voice_id, emotion
 
     def _omni_metadata(self, data: dict[str, Any]) -> tuple[str, str, str]:
         label, lang, text = (data.get(key) for key in ("label", "language", "text"))
@@ -538,11 +582,12 @@ class Worker:
         return label.strip(), lang, text.strip()
 
     def _register_omni_voice(self, voice_id: str, label: str, language: str, wav: Path, text: str,
-                             description: str) -> dict[str, str]:
+                             description: str, base_voice_id: str = "", emotion: str = "") -> dict[str, str]:
         if not isinstance(description, str):
             raise ValueError("Mô tả giọng phải là văn bản.")
-        voice = {"id": voice_id, "label": label, "language": language, "description": description.strip(),
-                 "sample_text": text, "preview": str(wav)}
+        voice = {"id": voice_id, "label": f"{label} [{emotion}]" if emotion else label,
+                 "language": language, "description": description.strip(),
+                 "sample_text": text, "preview": str(wav), "base_voice_id": base_voice_id, "emotion": emotion}
         self._voices.append(voice)
         self._voice_langs[voice_id] = language
         self._omni_refs[voice_id] = wav, text
@@ -556,9 +601,12 @@ class Worker:
         if self.engine != "omnivoice" or root is None:
             raise ValueError("Chọn OmniVoice trước khi thêm giọng.")
         label, language, text = self._omni_metadata(request)
+        base_voice_id, emotion = self._omni_variant_metadata(request, language)
         instruction, reference = request.get("instruct"), request.get("reference")
         if not isinstance(instruction, str) or not isinstance(reference, str) or bool(instruction.strip()) == bool(reference):
             raise ValueError("Nhập mô tả giọng hoặc chọn một tệp WAV mẫu.")
+        if base_voice_id and not reference:
+            raise ValueError("Giọng cảm xúc cần tệp WAV và bản chép lời chính xác, không dùng mô tả giọng.")
         root.mkdir(parents=True, exist_ok=True)
         voice_id = uuid4().hex
         with tempfile.TemporaryDirectory(prefix=".voice-", dir=root) as tmp:
@@ -575,21 +623,23 @@ class Worker:
                     rate = source.samplerate
                     if (source.format not in {"WAV", "WAVEX"} or not 1 <= len(source) / rate <= 20
                             or source.channels > 2 or rate > 96000):
-                        raise ValueError("Chọn WAV dài 1–20 giây, mono hoặc stereo, tối đa 96 kHz.")
+                        raise ValueError("Chọn WAV dài 1–20 giây, mono hoặc stereo, tối đa 96 kHz. "
+                                         "Nên dùng mẫu 5–10 giây.")
                     samples = source.read(dtype="float32", always_2d=True).mean(axis=1)
                 _write_mono_wav(wav, samples, rate)
             else:
                 audio, = self.model.generate(text=text, language=self._omni_language_id(language),
-                                             instruct=instruction.strip())
+                                             instruct=instruction.strip(), postprocess_output=False, fade_duration=0)
                 _write_mono_wav(wav, audio, self.sample_rate)
             prompt = self.model.create_voice_clone_prompt(ref_audio=str(wav), ref_text=text)
             (folder / "voice.json").write_text(json.dumps({"label": label, "language": language, "text": text,
-                                                         "description": instruction.strip()},
+                                                         "description": instruction.strip(),
+                                                         "base_voice_id": base_voice_id, "emotion": emotion},
                                                         ensure_ascii=False), encoding="utf-8")
             folder.rename(root / voice_id)
         wav = root / voice_id / "reference.wav"
         self._omni_prompts[voice_id] = prompt
-        voice = self._register_omni_voice(voice_id, label, language, wav, text, instruction)
+        voice = self._register_omni_voice(voice_id, label, language, wav, text, instruction, base_voice_id, emotion)
         return {"voice": voice, "preview": str(wav)}
 
     def voices(self) -> list[dict[str, str]]:
@@ -597,7 +647,7 @@ class Worker:
             raise ValueError("No TTS model is loaded")
         return list(self._voices)
 
-    def synthesize(self, request: dict[str, Any]) -> dict[str, Any]:
+    def _speech_request(self, request: dict[str, Any]) -> tuple[str, str, str, Path]:
         if self.model is None:
             raise ValueError("No TTS model is loaded")
         text = request.get("text")
@@ -623,18 +673,52 @@ class Worker:
         output = Path(output_raw).expanduser().resolve()
         if output.exists() and output.is_dir():
             raise ValueError(f"output_path must not be a directory: {output}")
+        return text, voice_id, language, output
+
+    def _omni_prompt(self, voice_id: str) -> Any:
+        prompt = self._omni_prompts.get(voice_id)
+        if prompt is None:
+            wav, transcript = self._omni_refs[voice_id]
+            prompt = self.model.create_voice_clone_prompt(ref_audio=str(wav), ref_text=transcript)
+            self._omni_prompts[voice_id] = prompt
+        return prompt
+
+    def synthesize_batch(self, request: dict[str, Any]) -> dict[str, Any]:
+        clips = request.get('clips')
+        if (self.engine != 'omnivoice' or not isinstance(clips, list) or not 1 <= len(clips) <= 8
+                or not all(isinstance(item, dict) for item in clips)):
+            raise ValueError('OmniVoice batch must contain 1 to 8 clips')
+        items = [self._speech_request(item) for item in clips]
+        if len({item[3] for item in items}) != len(items):
+            raise ValueError('Batch output paths must be distinct')
+        audios = self.model.generate(
+            text=[text for text, _, _, _ in items],
+            language=[self._omni_language_id(lang.strip().lower().replace('_', '-')) for _, _, lang, _ in items],
+            voice_clone_prompt=[self._omni_prompt(voice) for _, voice, _, _ in items],
+            # Silence detection and fades can erase quiet terminal speech.
+            postprocess_output=False, fade_duration=0,
+        )
+        if len(audios) != len(items):
+            raise RuntimeError('OmniVoice returned an incorrect batch size')
+        for index, (audio, (_, _, _, output)) in enumerate(zip(audios, items, strict=True)):
+            try:
+                _write_mono_wav(output, audio, self.sample_rate)
+            except ValueError as exc:
+                exc._tts_diagnostics = {**getattr(exc, '_tts_diagnostics', {}), 'batch_index': index}
+                raise
+        return {'outputs': [str(output) for _, _, _, output in items], 'sample_rate': self.sample_rate}
+
+    def synthesize(self, request: dict[str, Any]) -> dict[str, Any]:
+        text, voice_id, language, output = self._speech_request(request)
 
         if self.engine == "vieneu":
             audio = self.model.infer(text, voice=voice_id)
             sr = self.sample_rate
         elif self.engine == "omnivoice":
-            prompt = self._omni_prompts.get(voice_id)
-            if prompt is None:
-                wav, transcript = self._omni_refs[voice_id]
-                prompt = self.model.create_voice_clone_prompt(ref_audio=str(wav), ref_text=transcript)
-                self._omni_prompts[voice_id] = prompt
+            prompt = self._omni_prompt(voice_id)
             locale = language.strip().lower().replace("_", "-")
-            audio, = self.model.generate(text=text, language=self._omni_language_id(locale), voice_clone_prompt=prompt)
+            audio, = self.model.generate(text=text, language=self._omni_language_id(locale), voice_clone_prompt=prompt,
+                                         postprocess_output=False, fade_duration=0)
             sr = self.sample_rate
         elif self._kokoro_mode == "sherpa":
             sid = self._kokoro_sids[voice_id]
@@ -677,6 +761,8 @@ class Worker:
             return self.voices()
         if cmd == "synthesize":
             return self.synthesize(request)
+        if cmd == 'synthesize_batch':
+            return self.synthesize_batch(request)
         if cmd == "create_voice":
             return self._create_omni_voice(request)
         if cmd == "close":
@@ -698,6 +784,8 @@ def main() -> None:
             reply: dict[str, Any] = {"ok": True, "result": result}
         except ValueError as exc:
             reply = {"ok": False, "error_type": "ValueError", "error": str(exc)}
+            if hasattr(exc, '_tts_diagnostics'):
+                reply['audio_diagnostics'] = exc._tts_diagnostics
         except Exception as exc:
             reply = {"ok": False, "error_type": type(exc).__name__, "error": str(exc)}
         protocol.write(json.dumps(reply, ensure_ascii=False) + "\n")

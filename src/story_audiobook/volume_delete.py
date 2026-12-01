@@ -62,7 +62,7 @@ def collect_exports(project: Project, include_single: bool, files: dict[Path, st
     if include_single:
         exports.append(('ban-dich.vi.txt', 'quick_export_sha256'))
     for name, key in exports:
-        path = project.root / name
+        path = project.output_root / name
         digest = project.setting(key)
         if digest and not path.is_symlink() and stat.S_ISREG(_mode(path)):
             with path.open('rb') as stream:
@@ -122,11 +122,19 @@ def delete_chapters(project: Project, volume: int, files: dict[Path, str | None]
     params = (volume,) if run is None else (volume, run)
     chapters = f'SELECT id FROM chapters WHERE {scope}'
     names = {f'{cid:04d}.mp3' for cid, in db.execute(chapters, params)}
-    files.update(dict.fromkeys(_owned_files(project.root, volume, source, names)))
+    files.update(dict.fromkeys(_owned_files(project.output_root, volume, None, names)))
+    if source is not None:
+        source_path = project.root / source
+        try:
+            local_source = source_path.relative_to(project.output_root).as_posix()
+        except ValueError as exc:
+            raise ValueError('Tệp nguồn không thuộc phiên bản dự án đang mở.') from exc
+        files.update(dict.fromkeys(_owned_files(project.output_root, volume, local_source, set())))
     for prefix in ('analysis_background:', 'quick_voice_approved:'):
         db.execute(f'DELETE FROM settings WHERE name IN (SELECT ? || id FROM chapters WHERE {scope})',
                    (prefix, *params))
-    for table in ('facts', 'spans', 'chapter_runs', 'work', 'audio', 'script_chunks', 'script_warnings'):
+    db.execute(f'DELETE FROM volume_prescans WHERE {scope}', params)
+    for table in ('facts', 'spans', 'chapter_runs', 'work', 'audio', 'script_chunks', 'script_warnings', 'chapter_povs'):
         db.execute(f'DELETE FROM {table} WHERE chapter IN ({chapters})', params)
     db.execute(f'DELETE FROM chapters WHERE {scope}', params)
 

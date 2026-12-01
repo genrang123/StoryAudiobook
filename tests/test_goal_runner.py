@@ -18,16 +18,30 @@ from story_audiobook.store import Project
 class _Endpoint:
     config = ChatConfig('http://127.0.0.1:8765/v1', 'fixture')
 
-    def __init__(self, respond: Callable[[str, dict, dict, str], dict], *, max_calls: int = 20):
+    def __init__(self, respond: Callable[[str, dict, dict, str], dict], *, max_calls: int = 20,
+                 translate=None):
         self.respond = respond
         self.max_calls = max_calls
         self.calls: list[tuple[str, dict, dict, str]] = []
+        self.translations = {}
+        self.translate = translate
 
     def complete(self, instruction: str, payload: dict, schema: dict, *, kind: str) -> dict:
         if len(self.calls) >= self.max_calls:
             raise AssertionError(f'Fake endpoint exceeded max_calls={self.max_calls}')
         self.calls.append((instruction, payload, schema, kind))
-        return self.respond(instruction, payload, schema, kind)
+        if kind == 'script_translation':
+            assert all('text_vi' not in row for row in payload['segments'])
+            if self.translate:
+                return self.translate(payload)
+            return {'translations': [{'id': row['id'], 'text_vi': self.translations.get(
+                (row['first'], row['last']), 'Xin chào thế giới.')} for row in payload['segments']]}
+        result = self.respond(instruction, payload, schema, kind)
+        if kind == 'script' and 'segments' in result:
+            result = {**result, 'segments': [dict(row) for row in result['segments']]}
+            self.translations = {(row['first'], row['last']): row.pop('text_vi', 'Xin chào thế giới.')
+                                 for row in result['segments']}
+        return result
 
 
 def _create_project(tmp_path: Path, text: str, *, goal: bool = True) -> Project:
@@ -87,7 +101,11 @@ def _script(payload: dict, *segments: dict) -> dict:
 
 def _valid_reply(instruction: str, payload: dict, schema: dict, kind: str) -> dict:
     if kind == 'reconcile':
-        return {'mappings': []}
+        return {'mappings': [
+            {'temp_id': entity['temp_id'], 'action': 'fallback', 'speaker_id': 'SYS_EXTRA_MALE',
+             'canonical_name': None, 'gender': 'unknown', 'aliases': [], 'evidence': []}
+            for entity in payload['temp_entities']
+        ]}
     assert kind == 'script'
     return _script(payload)
 
@@ -104,20 +122,18 @@ def test_script_accepts_last_bounded_retry_and_finishes_all_text_passes(tmp_path
                 return {'mappings': []}
             assert kind == 'script'
             attempts += 1
-            if attempts == 1:
-                raise ChatSchemaError('at $: missing required keys: segments')
-            if attempts == 2:
-                raise ChatError('Chat response content was not valid JSON')
+            if 'allowed_fields' in payload:
+                return {'patches': [{'path': '/segments/0/type',
+                                    'value': 'narration' if attempts == 4 else 'invalid'}]}
             result = _script(payload)
-            if attempts == 3:
-                result['segments'][0]['text_vi'] = ' '
+            result['segments'][0]['type'] = 'invalid'
             return result
 
         endpoint = _Endpoint(respond, max_calls=5)
         runner = Runner(project)
         runner.analyze_chapters([chapter], endpoint)
         assert attempts == 4
-        assert [kind for _, _, _, kind in endpoint.calls] == ['script'] * 4 + ['reconcile']
+        assert [kind for _, _, _, kind in endpoint.calls] == ['script'] * 4 + ['script_translation']
         assert project.status(chapter.id, 'analyze', '') == 'done'
         assert project.status(chapter.id, 'scene', '') == 'done'
         assert project.status(chapter.id, 'translate', 'vi') == 'done'
@@ -127,22 +143,22 @@ def test_script_accepts_last_bounded_retry_and_finishes_all_text_passes(tmp_path
 
 
 @pytest.mark.parametrize('goal', [False, True])
-@pytest.mark.parametrize('fault', ['schema', 'json', 'limit', 'translation', 'coverage', 'citation'])
-def test_script_failures_share_four_send_cap(tmp_path: Path, goal: bool, fault: str) -> None:
+@pytest.mark.parametrize('fault', ['schema', 'json', 'coverage', 'citation'])
+def test_invalid_metadata_never_sends_translation(tmp_path: Path, goal: bool, fault: str) -> None:
     text = 'One. Two.'
     with _create_project(tmp_path, text, goal=goal) as project:
         def respond(instruction: str, payload: dict, schema: dict, kind: str) -> dict:
             assert kind == 'script'
             if fault == 'schema':
-                raise ChatSchemaError('at $: missing required keys: segments')
+                if 'allowed_fields' in payload:
+                    return {'patches': []}
+                result = _script(payload)
+                result['segments'][0]['type'] = 'invalid'
+                return result
             if fault == 'json':
                 raise ChatError('Chat response content was not valid JSON')
-            if fault == 'limit':
-                raise ChatError('Chat response reached output token limit')
             result = _script(payload)
-            if fault == 'translation':
-                result['segments'][0]['text_vi'] = ' '
-            elif fault == 'coverage':
+            if fault == 'coverage':
                 result['segments'][0]['last'] = len(payload['sentences']) + 1
             else:
                 result['facts'] = [{
@@ -154,10 +170,32 @@ def test_script_failures_share_four_send_cap(tmp_path: Path, goal: bool, fault: 
         endpoint = _Endpoint(respond, max_calls=4)
         with pytest.raises((ChatError, ValueError)):
             Runner(project).run('analyze', '', 1, chat=endpoint)
-        assert len(endpoint.calls) == 4
+        assert len(endpoint.calls) == (4 if fault == 'schema' else 1)
         assert project.status(1, 'analyze', '') == 'failed'
         assert project.status(1, 'translate', 'vi') != 'done'
         assert project.spans(1, 'vi') == []
+
+
+@pytest.mark.parametrize('goal', [False, True])
+@pytest.mark.parametrize('stage', ['script', 'reconcile'])
+def test_output_token_limit_stops_without_resending_payload(tmp_path, goal, stage):
+    with _create_project(tmp_path, 'An unknown voice called.', goal=goal) as project:
+        def respond(instruction, payload, schema, kind):
+            if kind == stage:
+                raise ChatError('Chat response reached output token limit')
+            result = _script(payload, _segment(1, len(payload['sentences']), 'dialogue',
+                                               'TEMP_VOICE', 'Xin chào.'))
+            result['temp_entities'] = [{'temp_id': 'TEMP_VOICE', 'description': 'voice',
+                'sample_context': 'An unknown voice called.', 'gender': 'unknown', 'canonical_name': ''}]
+            return result
+
+        endpoint = _Endpoint(respond)
+        with pytest.raises(ValueError, match='giới hạn đầu ra'):
+            Runner(project).run('analyze', '', 1, chat=endpoint)
+        assert [kind for _, _, _, kind in endpoint.calls] == (
+            ['script'] if stage == 'script' else ['script', 'script_translation', 'reconcile'])
+        assert project.status(1, stage, 'vi') == 'failed'
+        assert project.status(1, 'translate', 'vi') != 'done'
 
 
 def test_script_requires_exact_endpoint_consent_before_sending(tmp_path: Path) -> None:
@@ -172,18 +210,22 @@ def test_script_requires_exact_endpoint_consent_before_sending(tmp_path: Path) -
 
 @pytest.mark.parametrize('goal', [False, True])
 def test_reconcile_failure_is_bounded_and_resume_does_not_repay_script(tmp_path: Path, goal: bool) -> None:
-    with _create_project(tmp_path, 'Hello world.', goal=goal) as project:
+    with _create_project(tmp_path, 'An unknown voice called.', goal=goal) as project:
         def respond(instruction: str, payload: dict, schema: dict, kind: str) -> dict:
             if kind == 'script':
-                return _script(payload)
+                result = _script(payload, _segment(1, len(payload['sentences']), 'dialogue',
+                                                   'TEMP_VOICE', 'Xin chào thế giới.'))
+                result['temp_entities'] = [{'temp_id': 'TEMP_VOICE', 'description': 'voice',
+                    'sample_context': 'An unknown voice called.', 'gender': 'unknown', 'canonical_name': ''}]
+                return result
             assert kind == 'reconcile'
             raise ChatSchemaError('at $: missing required keys: mappings')
 
-        endpoint = _Endpoint(respond, max_calls=5)
+        endpoint = _Endpoint(respond, max_calls=6)
         runner = Runner(project)
         with pytest.raises(ChatError):
             runner.run('analyze', '', 1, chat=endpoint)
-        assert [kind for _, _, _, kind in endpoint.calls] == ['script'] + ['reconcile'] * 4
+        assert [kind for _, _, _, kind in endpoint.calls] == ['script', 'script_translation', 'reconcile']
         assert project.status(1, 'translate', 'vi') != 'done'
         assert project.spans(1, 'vi')[0].translation == 'Xin chào thế giới.'
         resumed = _Endpoint(_valid_reply, max_calls=1)
@@ -193,10 +235,10 @@ def test_reconcile_failure_is_bounded_and_resume_does_not_repay_script(tmp_path:
 
 
 def test_script_restart_preserves_manual_speaker_listener_translation_and_saved_voice(tmp_path: Path) -> None:
-    text = 'Hello. Wait here. Go now.'
+    text = 'Hello Alice and Bob. Wait here. Go now.'
     with _create_project(tmp_path, text) as project:
         with project.db:
-            alice = register_character(project, 'Alice')
+            register_character(project, 'Alice')
             bob = register_character(project, 'Bob')
             carol = register_character(project, 'Carol')
         bob_id, carol_id = internal_id(project, bob), internal_id(project, carol)
@@ -206,11 +248,12 @@ def test_script_restart_preserves_manual_speaker_listener_translation_and_saved_
             if kind == 'reconcile':
                 return {'mappings': []}
             assert kind == 'script'
+            codes = {row['canonical_name']: row['id'] for row in payload['registry']}
             return _script(
                 payload,
                 _segment(1, 1, 'narration', 'SYS_NARRATOR', 'Xin chào.'),
-                _segment(2, 2, 'dialogue', alice, 'Đợi ở đây.'),
-                _segment(3, 3, 'dialogue', bob, 'Đi đi.'),
+                _segment(2, 2, 'dialogue', codes['Alice'], 'Đợi ở đây.'),
+                _segment(3, 3, 'dialogue', codes['Bob'], 'Đi đi.'),
             )
 
         runner = Runner(project)
@@ -233,7 +276,7 @@ def test_script_restart_preserves_manual_speaker_listener_translation_and_saved_
         assert (saved.addressee_kind, saved.addressee_id, saved.addressee_manual) == ('character', carol_id, True)
         assert saved.translation == 'Đợi ngay tại đây!' and saved.stale is False
         assert project.voice_assignments('vi', 'kokoro') == voices
-        assert [kind for _, _, _, kind in endpoint.calls] == ['script', 'reconcile'] * 2
+        assert [kind for _, _, _, kind in endpoint.calls] == ['script', 'script_translation'] * 2
 
 
 def test_script_refusal_uncertain_receipt_and_pause(tmp_path: Path) -> None:
@@ -266,7 +309,11 @@ def test_script_refusal_uncertain_receipt_and_pause(tmp_path: Path) -> None:
             nonlocal paused, attempts
             attempts += 1
             paused = attempts == 2
-            raise ChatError('Chat response content was not valid JSON')
+            if 'allowed_fields' in payload:
+                return {'patches': []}
+            result = _script(payload)
+            result['segments'][0]['type'] = 'invalid'
+            return result
 
         runner.run('analyze', '', 1, chat=_Endpoint(pause_after_retry), retry_uncertain=True,
                    pause=lambda: paused)
@@ -298,7 +345,7 @@ def test_script_saves_source_anchored_citation_without_resubmitting(tmp_path: Pa
         assert [evidence for _, _, _, evidence, _ in project.facts()] == [quote]
         assert project.fact_locations() == [(1, text.index(quote))]
         runner.run('translate', 'vi', 1, chat=endpoint)
-        assert len(endpoint.calls) == 2
+        assert [kind for _, _, _, kind in endpoint.calls] == ['script', 'script_translation']
 
 
 def test_goal_propose_voices_retries_used_roles_and_supports_cancellation(
@@ -436,7 +483,7 @@ def test_goal_bulk_run_skips_sample_approval_without_persisting(tmp_path: Path) 
         runner = Runner(project)
         runner.run('analyze', '', None, chat=endpoint)
         runner.run('translate', 'vi', None, chat=endpoint)
-        assert [kind for _, _, _, kind in endpoint.calls] == ['script', 'reconcile']
+        assert [kind for _, _, _, kind in endpoint.calls] == ['script', 'script_translation']
         assert not project.approved('analyze', '')
         assert not project.approved('translate', 'vi')
         assert project.spans(1, 'vi')[0].translation == 'Xin chào thế giới.'

@@ -32,7 +32,8 @@ def test_create_project_then_append_two_volumes(tmp_path, monkeypatch):
         assert project.setting("source_language") == "en" and project.setting("target_language") == "vi"
         assert window.restart_btn.isVisible()
         text = project.chapters()[0].text
-        project.apply_analysis(1, 0, len(text), [AnalysisSpan(0, len(text), "narrator", "")], [], {})
+        with project.db:
+            project.apply_analysis(1, 0, len(text), [AnalysisSpan(0, len(text), "narrator", "")], [], {})
         project.set_translation(project.spans(1)[0].id, "vi", "Bản dịch đã sửa tay.")
         audio = project.audio_path(1, "vi")
         audio.parent.mkdir(parents=True, exist_ok=True)
@@ -265,7 +266,7 @@ def test_listen_selects_a_recording_in_the_current_volume(tmp_path, monkeypatch)
     player = []
     monkeypatch.setattr(ui.QDesktopServices, 'openUrl', lambda url: player.append(url.toLocalFile()) or True)
     try:
-        window._set_project(project, schedule=False)
+        window._set_project(project)
         window.show()
         window.volume_combo.setCurrentIndex(1)
         assert window.listen_btn.isVisible() and not window.append_epub_btn.isVisible()

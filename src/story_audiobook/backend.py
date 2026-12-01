@@ -5,7 +5,10 @@ import json
 import os
 import re
 from collections.abc import Callable, Iterator
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from itertools import groupby
 from pathlib import Path
+from threading import Event
 from time import monotonic
 from typing import Any
 from uuid import uuid4
@@ -14,7 +17,7 @@ from .audio import clip_key, encode_chapter
 from .chat_client import ChatClient
 from .diagnostics import record_failure
 from .exports import format_profile, write_text
-from .local_tts import TtsConfig, TtsSession, model_identity
+from .local_tts import TtsConfig, TtsSession, Voice, model_identity
 from .reading import has_paragraph_break, pause_target, reading_breaks
 from .script_pipeline import prepare_chapter, validate_chapter, voice_role_for_span
 from .store import Chapter, Project, language_code
@@ -64,7 +67,7 @@ def _speech_parts(text: str, breaks: set[int]) -> Iterator[tuple[int, int, str]]
         while end < len(text) and text[end].isspace():
             end += 1
         for offset, part in _chunks(text[start:end], _SPEECH_CHUNK):
-            if part.strip():
+            if any(char.isalnum() for char in part):
                 lo = start + offset
                 yield lo, lo + len(part.rstrip()), part
         start = end
@@ -88,16 +91,21 @@ class Runner:
         self.project = project
 
     def _chapter_state(self, chapter: int, kind: str, version: str, state: str) -> None:
-        with self.project.db:
+        with self.project.script_transaction():
             self.project.db.execute('INSERT OR REPLACE INTO chapter_runs VALUES (?,?,?,?)',
                                     (chapter, kind, version, state))
 
 
 
+    @staticmethod
+    def emotion_voices(catalog: list[Voice]) -> dict[tuple[str, str], str]:
+        return {(voice.base_voice_id, voice.emotion): voice.id for voice in catalog if voice.base_voice_id}
+
     def _audio_chapter(self, chapter: Chapter, version: str, session: TtsSession, identity: str,
                        language: str, voices: set[str], pause: Callable[[], bool], *,
                        progress: Callable[[str], None] | None = None,
-                       force: bool = False) -> bool:
+                       force: bool = False,
+                       emotion_voices: dict[tuple[str, str], str] | None = None) -> bool:
         validate_chapter(self.project, chapter.id, version)
         spans = self.project.spans(chapter.id, '' if version == 'original' else version)
         assignments = self.project.voice_assignments(version, identity.partition(':')[0])
@@ -106,6 +114,7 @@ class Runner:
         recipes: list[tuple[str, str, str]] = []
         pauses: list[int] = []
         previous: tuple[int, int, str, int, str, str, bool, str | None] | None = None
+        missing_emotions: set[tuple[str, str]] = set()
         for span in spans:
             if not span.text.strip():
                 continue
@@ -121,6 +130,14 @@ class Runner:
             if assignment is None or assignment[0] != identity or assignment[1] not in voices:
                 raise ValueError(f'{chapter.title}: còn vai chưa có giọng hợp lệ cho model và ngôn ngữ này.')
             voice = assignment[1]
+            if span.segment_type == 'dialogue' and identity.startswith('omnivoice:') and emotion_voices is not None:
+                emotion = (span.emotion or 'neutral').strip().lower()
+                selected = emotion_voices.get((voice, emotion))
+                if selected is None and emotion != 'neutral' and (voice, emotion) not in missing_emotions:
+                    missing_emotions.add((voice, emotion))
+                    if progress is not None:
+                        progress(f'{chapter.title} · Chưa có mẫu {emotion} cho giọng {voice}; dùng mẫu neutral/giọng gốc.')
+                voice = selected or emotion_voices.get((voice, 'neutral'), voice)
             breaks = reading_breaks(text)
             source_end = span.start + len(span.text.rstrip())
             for lo, end, part in _speech_parts(text, breaks):
@@ -142,33 +159,63 @@ class Runner:
                                          (chapter.id, version)).fetchone()
         output = self.project.audio_path(chapter.id, version)
         if force or record != (fingerprint,) or not output.is_file():
-            cache = self.project.root / 'clips'
-            if cache.resolve().parent != self.project.root:
+            cache = self.project.output_root / 'clips'
+            if cache.resolve().parent != self.project.output_root:
                 raise ValueError('Thư mục WAV trỏ ra ngoài dự án.')
             cache.mkdir(exist_ok=True)
-            clips = []
-            last_report = float('-inf')
-            for index, (key, text, voice) in enumerate(recipes, 1):
+            clips = [cache / f'{key}.wav' for key, _, _ in recipes]
+            batch_size = 8 if identity.partition(':')[0] == 'omnivoice' else 1
+            jobs: list[tuple[int, str, str, str, Path]] = []
+            seen: set[str] = set()
+            for index, ((key, text, voice), clip) in enumerate(zip(recipes, clips), 1):
                 if pause():
                     return False
-                clip = cache / f'{key}.wav'
-                if force or not clip.is_file():
-                    temporary = cache / f'{uuid4().hex}.wav'
-                    try:
-                        session.synthesize(text, voice, language, temporary)
-                        os.replace(temporary, clip)
-                    finally:
-                        temporary.unlink(missing_ok=True)
-                    if progress is not None and (monotonic() - last_report >= 5 or index == len(recipes)):
-                        last_report = monotonic()
-                        progress(f'{chapter.title} · clip {index}/{len(recipes)}')
-                clips.append(clip)
+                if (force or not clip.is_file()) and key not in seen:
+                    jobs.append((index, key, text, voice, clip))
+                    seen.add(key)
+            if batch_size > 1:
+                jobs.sort(key=lambda item: len(item[2]))
+
+            def flush() -> None:
+                temporary = [cache / f'{uuid4().hex}.wav' for _ in pending]
+                try:
+                    if batch_size > 1:
+                        session.synthesize_batch([(text, voice, language, path)
+                                                  for (_, _, text, voice, _), path in zip(pending, temporary)])
+                    else:
+                        _, _, text, voice, _ = pending[0]
+                        session.synthesize(text, voice, language, temporary[0])
+                    for (_, key, _, _, clip), path in zip(pending, temporary):
+                        os.replace(path, clip)
+                except Exception as exc:
+                    details = getattr(exc, '_tts_diagnostics', {})
+                    failed = details.get('batch_index') if isinstance(details, dict) else None
+                    position = failed if type(failed) is int and 0 <= failed < len(pending) else 0
+                    index, key, text, voice, _ = pending[position]
+                    exc._tts_context = {'clip_key': key, 'clip_index': index, 'batch_size': len(pending),
+                                        'engine': identity.partition(':')[0], 'voice_id': voice,
+                                        'device': getattr(getattr(session, 'config', None), 'device', None)}
+                    record_failure(self.project.root, exc, stage='audio', chapter=chapter.id,
+                                   unit=index, text_chars=len(text), reason='TTS clip generation failed')
+                    raise
+                finally:
+                    for path in temporary:
+                        path.unlink(missing_ok=True)
+            for start in range(0, len(jobs), batch_size):
+                if pause():
+                    return False
+                pending = jobs[start:start + batch_size]
+                if progress is not None:
+                    progress(f'{chapter.title} · clip {start}/{len(jobs)} cần tạo · batch {len(pending)}')
+                flush()
+                if progress is not None:
+                    progress(f'{chapter.title} · clip {start + len(pending)}/{len(jobs)} cần tạo')
             if pause():
                 return False
             if progress is not None:
                 progress(f'{chapter.title} · ghép {len(recipes)} clip thành MP3')
             encode_chapter(clips, output, pauses_ms=pauses)
-        with self.project.db:
+        with self.project.script_transaction():
             self.project.db.execute('INSERT OR REPLACE INTO audio VALUES (?,?,?,1)',
                                     (chapter.id, version, fingerprint))
         return True
@@ -180,18 +227,141 @@ class Runner:
         retry_uncertain: bool | set[tuple[int, str, str, int]] = False,
         pause: Callable[[], bool] = lambda: False,
         progress: Callable[[str], None] = lambda _: None,
+        *,
+        version: str | None = None,
+        before_translate: Callable[[int], None] | None = None,
     ) -> None:
+        from . import registry, volume_prescan
+        from .series_context import earlier_background
+
         selected = sorted((c for c in chapters if c.included and c.text.strip()), key=lambda c: (c.volume_id, c.id))
         active = {cid for cid, in self.project.db.execute('SELECT id FROM active_chapters')}
         if any(c.id not in active for c in selected):
             raise ValueError('Chương không thuộc lượt chạy đang chọn.')
         if not self.project.has_consent(chat.config.base_url):
             raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
-        self._run_chapters(
-            selected, 'analyze', '', pause, progress,
-            lambda c: prepare_chapter(self.project, c, chat, version=self.project.setting('target_language', 'vi'),
-                                      retry_uncertain=retry_uncertain, pause=pause, progress=progress),
-        )
+        target = language_code(version if version is not None else self.project.setting('target_language', 'vi'))
+        for volume_id, grouped in groupby(selected, key=lambda c: c.volume_id):
+            if pause():
+                return
+            jobs = list(grouped)
+            if not volume_prescan.eligible(self.project, volume_id):
+                self._run_chapters(
+                    jobs, 'analyze', '', pause, progress,
+                    lambda c: prepare_chapter(self.project, c, chat, version=target,
+                        retry_uncertain=retry_uncertain, pause=pause, progress=progress),
+                )
+                if pause() or any(self.project.status(c.id, 'analyze', '') != 'done' for c in jobs):
+                    return
+                continue
+            if not volume_prescan.prescan_volume(self.project, volume_id, chat,
+                    retry_uncertain=retry_uncertain, pause=pause, progress=progress) or pause():
+                return
+            if before_translate is not None:
+                before_translate(volume_id)
+            if pause():
+                return
+            try:
+                concurrency = max(1, min(8, int(self.project.setting('chapter_concurrency', '3'))))
+            except ValueError as exc:
+                raise ValueError('Số chương chạy đồng thời phải là số nguyên từ 1 đến 8.') from exc
+            with self.project.script_transaction():
+                earlier = {cid for cid, in self.project.db.execute(
+                    'SELECT id FROM active_chapters WHERE volume_id<?', (volume_id,))}
+                povs = {cid: volume_prescan.chapter_pov(self.project, cid)
+                        for cid, in self.project.db.execute(
+                            'SELECT id FROM active_chapters WHERE volume_id=?', (volume_id,))}
+                context = {
+                    'registry': [{key: row[key] for key in ('id', 'canonical_name', 'aliases', 'gender', 'traits')}
+                                 for row in registry.registry(self.project, target)],
+                    'background': earlier_background(self.project, volume_id),
+                    'facts': [{'chapter': cid, 'title': title, 'kind': kind, 'claim': claim,
+                               'quote': quote, 'provenance': provenance}
+                              for cid, title, _, kind, claim, quote, provenance in self.project._fact_rows()
+                              if cid in earlier],
+                    'chapter_povs': povs,
+                    'glossary': self.project.glossary(target),
+                    'prior_pov_character_ids': sorted({row[0] for row in self.project.db.execute('''
+                        SELECT DISTINCT s.pov_character_id FROM spans s JOIN active_chapters c ON c.id=s.chapter
+                        WHERE c.volume_id<? AND s.pov_type='first_person' AND s.pov_character_id IS NOT NULL''',
+                        (volume_id,))} | {pov['pov_character_id'] for pov in povs.values()
+                                         if pov and pov['pov_character_id'] is not None}),
+                }
+            if not self._run_parallel_chapters(jobs, chat, target, concurrency, context,
+                                               retry_uncertain, pause, progress):
+                return
+
+    def _run_parallel_chapters(
+        self, chapters: list[Chapter], chat: ChatClient, version: str, concurrency: int, context: dict,
+        retry_uncertain: bool | set[tuple[int, str, str, int]], pause: Callable[[], bool],
+        progress: Callable[[str], None],
+    ) -> bool:
+        stopped = Event()
+
+        def process(chapter: Chapter) -> bool:
+            try:
+                with self.project.open_worker() as worker:
+                    runner = Runner(worker)
+                    if pause():
+                        stopped.set()
+                        return False
+                    runner._chapter_state(chapter.id, 'analyze', '', 'running')
+                    started = monotonic()
+                    try:
+                        done = prepare_chapter(worker, chapter, chat, version=version, context=context,
+                            retry_uncertain=retry_uncertain, pause=pause, progress=progress)
+                    except UncertainError:
+                        stopped.set()
+                        runner._chapter_state(chapter.id, 'analyze', '', 'pending')
+                        raise
+                    except Exception as exc:
+                        stopped.set()
+                        record_failure(worker.root, exc, stage='analyze', chapter=chapter.id, started=started)
+                        runner._chapter_state(chapter.id, 'analyze', '', 'failed')
+                        raise
+                    runner._chapter_state(chapter.id, 'analyze', '', 'done' if done else 'pending')
+                    if not done:
+                        stopped.set()
+                    return done
+            except BaseException:
+                stopped.set()
+                raise
+
+        pending = iter(enumerate(chapters, 1))
+        first_error: BaseException | None = None
+        with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix='chapter') as executor:
+            active = set()
+
+            def enqueue() -> bool:
+                if stopped.is_set() or pause():
+                    stopped.set()
+                    return False
+                job = next(pending, None)
+                if job is None:
+                    return False
+                index, chapter = job
+                progress(f'{index}/{len(chapters)} · {chapter.title}')
+                active.add(executor.submit(process, chapter))
+                return True
+
+            for _ in range(concurrency):
+                if not enqueue():
+                    break
+            while active:
+                finished, active = wait(active, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    try:
+                        if not future.result():
+                            stopped.set()
+                    except BaseException as exc:
+                        stopped.set()
+                        if first_error is None:
+                            first_error = exc
+                while len(active) < concurrency and enqueue():
+                    pass
+        if first_error is not None:
+            raise first_error
+        return not stopped.is_set() and not pause()
 
     def run(self, kind: str, version: str, chapter: int | None, *, chat: ChatClient | None = None,
             tts: TtsConfig | None = None, language: str = '',
@@ -217,28 +387,22 @@ class Runner:
             reading_language = _language_for_role(version, language or self.project.setting('source_language', 'en'))
             identity = model_identity(tts)
             with TtsSession(tts) as session:
-                catalog = {v.id for v in session.voices(reading_language)}
+                entries = session.voices(reading_language)
+                catalog = {v.id for v in entries}
+                emotions = self.emotion_voices(entries) if tts.engine == 'omnivoice' else {}
                 if not catalog:
                     raise ValueError('Model này không có giọng đã khai báo cho ngôn ngữ đọc.')
 
                 def process_audio(c: Chapter) -> bool:
                     return self._audio_chapter(c, version, session, identity, reading_language, catalog, pause,
-                                               progress=progress)
+                                               progress=progress, emotion_voices=emotions)
 
                 self._run_chapters(chapters, kind, version, pause, progress, process_audio)
             return
         if chat is None or not self.project.has_consent(chat.config.base_url):
             raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
-        if kind == 'analyze':
-            self.analyze_chapters(chapters, chat, retry_uncertain, pause, progress)
-            return
-        client = chat
-
-        def process(c: Chapter) -> bool:
-            return prepare_chapter(self.project, c, client, version=version or 'vi',
-                                   retry_uncertain=retry_uncertain, pause=pause, progress=progress)
-
-        self._run_chapters(chapters, kind, version, pause, progress, process)
+        self.analyze_chapters(chapters, chat, retry_uncertain, pause, progress,
+                              version=None if kind == 'analyze' else version)
 
     def _run_chapters(self, chapters: list[Chapter], kind: str, version: str,
                       pause: Callable[[], bool], progress: Callable[[str], None],

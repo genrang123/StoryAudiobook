@@ -23,12 +23,22 @@ class Endpoint:
     def __init__(self, respond):
         self.respond = respond
         self.kinds = []
+        self.translations = {}
 
     def complete(self, instruction, payload, schema, *, kind):
         self.kinds.append(kind)
         if kind == 'reconcile':
             return {'mappings': []}
-        return self.respond(payload, kind)
+        if kind == 'script_translation':
+            assert all('text_vi' not in row for row in payload['segments'])
+            return {'translations': [{'id': row['id'], 'text_vi': self.translations[
+                row['first'], row['last']]} for row in payload['segments']]}
+        result = self.respond(payload, kind)
+        if kind == 'script':
+            result = {**result, 'segments': [dict(row) for row in result['segments']]}
+            self.translations = {(row['first'], row['last']): row.pop('text_vi')
+                                 for row in result['segments']}
+        return result
 
 
 def _segment(sentence, speaker, kind, translated, *, pov=None):
@@ -66,9 +76,10 @@ def test_first_person_narration_thought_and_dialogue_use_one_synthesized_voice(t
         def voices(self, language):
             return [local_tts.Voice('alice', 'Alice', language)]
 
-        def synthesize(self, value, voice, language, output):
-            spoken.append((value.strip(), voice, language))
-            output.write_bytes(b'WAV')
+        def synthesize_batch(self, clips):
+            for value, voice, language, output in clips:
+                spoken.append((value.strip(), voice, language))
+                output.write_bytes(b'WAV')
 
     def encode(clips, output, *, pauses_ms):
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -79,7 +90,8 @@ def test_first_person_narration_thought_and_dialogue_use_one_synthesized_voice(t
     root = tmp_path / 'project'
     with Project(root, create=True) as project:
         project.edit_chapters([DraftChapter('One', text)])
-        alice = register_character(project, 'Alice', gender='female')
+        with project.db:
+            alice = register_character(project, 'Alice', gender='female')
         project.set_setting('goal_mode', '1' if goal else '0')
         seed_default_rules(project, 'vi', [(1, 'unknown', None, 'ta', '')])
         payloads = []
@@ -118,8 +130,8 @@ def test_first_person_narration_thought_and_dialogue_use_one_synthesized_voice(t
         project.set_voice('vi', 'narrator', local_tts.model_identity(tts), 'unused-old-narrator', True)
         project.set_voice('vi', 'character:1', local_tts.model_identity(tts), 'alice', True)
         runner.run('audio', 'vi', 1, tts=tts)
-        assert spoken == [('Tôi tên Alice.', 'alice', 'vi'), ('Mình phải đi.', 'alice', 'vi'),
-                          ('“Tôi sẽ đi,”', 'alice', 'vi'), ('tôi nói.', 'alice', 'vi')]
+        assert sorted(spoken) == sorted([('Tôi tên Alice.', 'alice', 'vi'), ('Mình phải đi.', 'alice', 'vi'),
+                                        ('“Tôi sẽ đi,”', 'alice', 'vi'), ('tôi nói.', 'alice', 'vi')])
         assert runner.audio_collisions('vi', 'omnivoice') == []
     with Project(root) as project:
         assert {voice_role_for_span(project, s) for s in project.spans(1)} == {'character:1'}
@@ -224,7 +236,8 @@ def test_later_first_person_passage_reuses_registry_id_after_reopen(tmp_path):
     first, later = 'My name is Alice.', 'I waited by the door.'
     with Project(root, create=True) as project:
         project.edit_chapters([DraftChapter('One', first), DraftChapter('Two', later)])
-        alice = register_character(project, 'Alice', aliases=['Al'])
+        with project.db:
+            alice = register_character(project, 'Alice', aliases=['Al'])
         project.set_voice('vi', 'character:1', 'kokoro:fixture', 'saved', True)
     with Project(root) as project:
         received = []
@@ -238,7 +251,7 @@ def test_later_first_person_passage_reuses_registry_id_after_reopen(tmp_path):
         endpoint = Endpoint(respond)
         project.allow_endpoint(endpoint.config.base_url)
         Runner(project).run('analyze', '', 2, chat=endpoint)
-        assert received[0]['registry'][0]['id'] == alice
+        assert received[0]['registry'][0]['id'] == 'c1'
         assert received[0]['registry'][0]['aliases'] == ['Al']
         assert voice_role_for_span(project, project.spans(2)[0]) == 'character:1'
         assert project.voice_assignments('vi', 'kokoro')['character:1'] == ('kokoro:fixture', 'saved', True)
@@ -268,3 +281,84 @@ def test_manual_thought_reassignment_updates_pov_without_changing_segment_type(t
         assert independent.segment_type == 'inner_thought'
         assert independent.pov_type == 'third_person' and independent.pov_character_id is None
         assert voice_role_for_span(project, independent) == 'narrator'
+
+
+@pytest.mark.parametrize('kind', ['narration', 'inner_thought'])
+def test_unresolved_first_person_voice_lookup_keeps_pov_and_neutral_role_after_reopen(tmp_path, kind):
+    root = tmp_path / 'project'
+    with Project(root, create=True) as project:
+        source = tmp_path / 'source.txt'
+        source.write_text('I waited.', encoding='utf-8')
+        project.import_book(source, [DraftChapter('Opening', 'I waited.')])
+        with project.db:
+            project.apply_analysis(1, 0, len('I waited.'), [
+                AnalysisSpan(0, len('I waited.'), 'narrator', 'SYS_NARRATOR')], [], {})
+            project.db.execute('''UPDATE spans SET segment_type=?,pov_type='first_person',
+                pov_character_id=NULL,speaker_id='SYS_NARRATOR' WHERE chapter=1''', (kind,))
+        assert voice_role_for_span(project, project.spans(1)[0]) == 'narrator'
+    with Project(root) as project:
+        span, = project.spans(1)
+        assert (span.segment_type, span.pov_type, span.pov_character_id, span.speaker_id) == (
+            kind, 'first_person', None, 'SYS_NARRATOR')
+        assert voice_role_for_span(project, span) == 'narrator'
+        assert project.db.execute('SELECT DISTINCT code FROM script_warnings').fetchall() == [('unresolved_pov',)]
+        assert project.characters() == []
+
+
+def test_unresolved_narration_and_thought_synthesize_neutrally_without_changing_dialogue(tmp_path, monkeypatch):
+    from story_audiobook.script_pipeline import prepare_chapter
+
+    text = 'I waited.\nI must go.\nAlice called.'
+    spoken = []
+    model = tmp_path / 'model'
+    model.mkdir()
+    (model / 'config.json').write_text('{}', encoding='utf-8')
+    tts = local_tts.TtsConfig(engine='omnivoice', python=Path(sys.executable), model=model,
+                            voice_dir=tmp_path / 'voices')
+
+    class Session:
+        def __init__(self, config):
+            assert config == tts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def voices(self, language):
+            return [local_tts.Voice('neutral', 'Narrator', language), local_tts.Voice('alice', 'Alice', language)]
+
+        def synthesize_batch(self, clips):
+            for value, voice, language, output in clips:
+                spoken.append((value.strip(), voice, language))
+                output.write_bytes(b'WAV')
+
+    def encode(clips, output, *, pauses_ms):
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b''.join(clip.read_bytes() for clip in clips))
+
+    monkeypatch.setattr(backend, 'TtsSession', Session)
+    monkeypatch.setattr(backend, 'encode_chapter', encode)
+    with Project(tmp_path / 'project', create=True) as project:
+        project.edit_chapters([DraftChapter('Opening', text)])
+        with project.db:
+            alice = register_character(project, 'Alice', gender='female')
+        pov = {'pov_type': 'first_person', 'pov_character_id': None}
+        def respond(payload, kind):
+            assert kind == 'script'
+            rows = [dict(_segment(sentence, alice, segment_type, translated), **pov)
+                    for sentence, segment_type, translated in zip(payload['sentences'],
+                        ['narration', 'inner_thought', 'dialogue'], ['Tôi đợi.', 'Mình phải đi.', 'Alice gọi.'])]
+            return {**_script(rows), **pov}
+        endpoint = Endpoint(respond)
+        project.allow_endpoint(endpoint.config.base_url)
+        assert prepare_chapter(project, project.chapters()[0], endpoint)
+        project.set_voice('vi', 'narrator', local_tts.model_identity(tts), 'neutral', True)
+        project.set_voice('vi', 'character:1', local_tts.model_identity(tts), 'alice', True)
+        Runner(project).run('audio', 'vi', 1, tts=tts)
+        assert sorted(spoken) == sorted([('Tôi đợi.', 'neutral', 'vi'), ('Mình phải đi.', 'neutral', 'vi'),
+                                        ('Alice gọi.', 'alice', 'vi')])
+        assert [(span.pov_type, span.pov_character_id) for span in project.spans(1)] == [('first_person', None)] * 3
+        assert project.voice_assignments('vi', 'omnivoice')['character:1'][2] is True
+        assert endpoint.kinds == ['script', 'script_translation']

@@ -140,13 +140,28 @@ def _install_identity_pipeline(
         if kind == uncertain_kind and not state["failed"]:
             state["failed"] = True
             raise ChatError("Kết nối gián đoạn sau khi gửi yêu cầu.", uncertain=True)
-        if kind == "script":
+        if kind == "prescan":
+            known = next((row for row in payload["registry"] if row["canonical_name"] == _CHARACTER_NAME), None)
+            evidence = [{"chapter": chapter["id"], "quote": chapter["text"]}
+                        for chapter in payload["chapters"] if _CHARACTER_NAME in chapter["text"]]
+            aliases = ["The boy by the window"] if any(
+                _IDENTITY_REVEAL in chapter["text"] for chapter in payload["chapters"]
+            ) else []
+            result = {"new_or_updated_characters": [{
+                "id": known["id"] if known else "char_kiyotaka",
+                "canonical_name": _CHARACTER_NAME, "aliases": aliases, "gender": "male",
+                "traits": "", "evidence": evidence,
+            }] if evidence else [], "chapter_povs": [
+                {"chapter": chapter["id"], "pov_type": "third_person", "pov_character_id": None}
+                for chapter in payload["chapters"]
+            ]}
+        elif kind == "script":
             sentences = payload["sentences"]
             joined = "".join(sentence["text"] for sentence in sentences)
             known = next((row for row in payload["registry"] if row["canonical_name"] == _CHARACTER_NAME), None)
             descriptor = "boy by the window" in joined
             temp_entities = []
-            if descriptor or known is None:
+            if known is None or descriptor and "The boy by the window" not in known["aliases"]:
                 speaker = "TEMP_WINDOW_BOY" if descriptor else "TEMP_KIYOTAKA"
                 sample = next(sentence["text"] for sentence in sentences
                               if ("boy by the window" if descriptor else _CHARACTER_NAME) in sentence["text"])
@@ -223,6 +238,8 @@ def _install_identity_pipeline(
     monkeypatch.setattr(backend, "TtsSession", _DummyTtsSession)
     monkeypatch.setattr(ui, "TtsSession", _DummyTtsSession)
     monkeypatch.setattr(backend, "encode_chapter", fake_encode_chapter)
+    monkeypatch.setattr(workflow, 'merge_chapters', lambda chapters, output:
+                        output.write_bytes(b''.join(path.read_bytes() for path in chapters)))
     monkeypatch.setattr(ui.shutil, "which", lambda name: "ffmpeg" if name == "ffmpeg" else None)
     return kinds
 
@@ -240,7 +257,7 @@ def _configure_quick_machine(window: ui.MainWindow, tmp_path: Path, *, goal: boo
 
 
 @pytest.mark.parametrize(('goal', 'reveal'), [(False, True), (True, True), (False, False), (True, False)])
-def test_epub_reconciles_temp_with_source_evidence_before_voice_and_translation_review(
+def test_epub_prescan_resolves_cross_chapter_identity_before_voice_and_translation_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, goal: bool, reveal: bool,
 ) -> None:
     qt = _qt()
@@ -252,12 +269,12 @@ def test_epub_reconciles_temp_with_source_evidence_before_voice_and_translation_
     ch2 += ' The boy by the window said: “Hi.”'
     epub = _build_epub(tmp_path / "identity.epub", ["en"], [("Chapter 1", ch1), ("Chapter 2", ch2)])
     kinds = _install_identity_pipeline(monkeypatch)
-    reconcile_registries = []
+    script_registries = []
     complete = ui.ChatClient.complete
 
     def remember_registry(self, instruction, payload, schema, *, kind):
-        if kind == "reconcile":
-            reconcile_registries.append([dict(row) for row in payload["registry"]])
+        if kind == "script":
+            script_registries.append([dict(row) for row in payload["registry"]])
         return complete(self, instruction, payload, schema, kind=kind)
 
     monkeypatch.setattr(ui.ChatClient, "complete", remember_registry)
@@ -267,6 +284,9 @@ def test_epub_reconciles_temp_with_source_evidence_before_voice_and_translation_
     try:
         _pick_project(window, monkeypatch, tmp_path / "series", create=True)
         _append_epub(window, monkeypatch, epub)
+        _wait_until(qt, window, lambda: len(window.project.chapters()) == 2)
+        assert kinds == []
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == "review")
         project = window.project
         assert project is not None
@@ -275,9 +295,9 @@ def test_epub_reconciles_temp_with_source_evidence_before_voice_and_translation_
         character_id = identities.internal_id(project, public_id)
         assert character_id is not None
         assert [row[:2] for row in project.characters()] == [(character_id, _CHARACTER_NAME)]
-        assert reconcile_registries[0] == []
-        assert [row["id"] for row in reconcile_registries[1]] == [public_id]
-        assert kinds.count("script") == 2 and kinds.count("reconcile") == 2
+        assert all([row['id'] for row in roster] == ['c1'] for roster in script_registries)
+        assert kinds.count("prescan") == 1 and kinds.count("script") == 2
+        assert kinds.count("reconcile") == (0 if reveal else 1)
         assert {span.speaker_id for span in project.spans(1) if span.segment_type == "dialogue"} == {public_id}
         expected = public_id if reveal else "SYS_EXTRA_MALE"
         assert {span.speaker_id for span in project.spans(2) if span.segment_type == "dialogue"} == {expected}
@@ -308,7 +328,7 @@ def test_epub_reconciles_temp_with_source_evidence_before_voice_and_translation_
 
 
 @pytest.mark.parametrize("goal", [False, True])
-@pytest.mark.parametrize("uncertain_kind", ["script", "reconcile"])
+@pytest.mark.parametrize("uncertain_kind", ["prescan", "script", "reconcile"])
 def test_uncertain_chapter_request_requires_explicit_replay_after_reopen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, goal: bool, uncertain_kind: str,
 ) -> None:
@@ -319,7 +339,8 @@ def test_uncertain_chapter_request_requires_explicit_replay_after_reopen(
     allow = {"value": False}
     monkeypatch.setattr(ui, "_ask", lambda _, message: asks.append(message) or allow["value"])
     epub = _build_epub(tmp_path / "uncertain.epub", ["en"], [
-        ("Chapter 1", 'The classroom was quiet. Kiyotaka Ayanokouji said: “Hello.”'),
+        ("Chapter 1", 'The classroom was quiet. Kiyotaka Ayanokouji said: “Hello.”' +
+         (' The boy by the window said: “Wait.”' if uncertain_kind == "reconcile" else '')),
     ])
     kinds = _install_identity_pipeline(monkeypatch, uncertain_kind=uncertain_kind)
     window = _isolated_window(tmp_path, monkeypatch)
@@ -330,6 +351,9 @@ def test_uncertain_chapter_request_requires_explicit_replay_after_reopen(
             public_id = identities.register_character(project, _CHARACTER_NAME, gender="male")
         project.allow_endpoint("http://127.0.0.1:8080/v1")
         _append_epub(window, monkeypatch, epub)
+        _wait_until(qt, window, lambda: len(project.chapters()) == 1)
+        assert kinds == []
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == "uncertain")
         assert kinds.count(uncertain_kind) == 1
         assert project.status(1, "translate", TARGET) != "done"
@@ -356,8 +380,9 @@ def test_uncertain_chapter_request_requires_explicit_replay_after_reopen(
         reopened.resume_btn.click()
         _wait_until(qt, reopened, lambda: reopened._quick_action == "review")
         assert len(asks) == 1
+        assert kinds.count("prescan") == (2 if uncertain_kind == "prescan" else 1)
         assert kinds.count("script") == (2 if uncertain_kind == "script" else 1)
-        assert kinds.count("reconcile") == (2 if uncertain_kind == "reconcile" else 1)
+        assert kinds.count("reconcile") == (2 if uncertain_kind == "reconcile" else 0)
         assert identities.resolve_id(reopened.project, _CHARACTER_NAME) == public_id
         assert reopened.project.status(1, "translate", TARGET) == "done"
         assert workflow.phase_state(reopened.project, 2, engine="kokoro") == "pending"
@@ -481,40 +506,48 @@ def test_epub_with_empty_omnivoice_catalog_creates_voices_and_pauses_at_reviews(
             identities.register_character(project, _CHARACTER_NAME, gender="male")
         project.set_voice(TARGET, 'narrator', 'vieneu:fixture', 'saved-vieneu', True)
         _append_epub(window, monkeypatch, epub)
+        _wait_until(qt, window, lambda: len(project.chapters()) == 1)
+        assert not kinds and not loads
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == 'review')
         project = window.project
         assert project is not None
         assignments = project.voice_assignments(TARGET, 'omnivoice')
+        character_role = f'character:{project.characters()[0][0]}'
         assert {r: voice for r, (_, voice, _) in assignments.items()} == {
-            'narrator': 'generated-1', f'character:{project.characters()[0][0]}': 'generated-2',
+            'narrator': 'generated-2', character_role: 'generated-1',
         }
         assert project.voice_assignments(TARGET, 'vieneu')['narrator'] == (
             'vieneu:fixture', 'saved-vieneu', True)
-        assert kinds.count('voice_design') == 1 and 'voice' not in kinds
-        assert kinds.count('script') == 1 and kinds.count('reconcile') == 1
+        assert kinds.count('voice_design') == 2 and 'voice' not in kinds
+        assert kinds.count('prescan') == 1 and kinds.count('script') == 1 and 'reconcile' not in kinds
+        assert len(loads) == 1
         assert project.status(1, 'translate', TARGET) == 'done'
         assert workflow.phase_state(project, 2, engine='omnivoice') == 'pending'
         assert window.design_omni_voices_btn.isVisible()
         assert not project.audio_current(1, TARGET)
         assert window.omni_voice_details.isVisible()
-        assert window.omni_voice_description.text() == 'moderate pitch'
-        assert window.omni_voice_sample.toPlainText() == 'Đêm nay trời yên tĩnh. Mọi người đã về nhà.'
-        window.cast_table.setCurrentCell(1, 0)
-        assert window.omni_voice_description.text() == 'low pitch'
+        for row, expected_role in enumerate(('narrator', character_role)):
+            window.cast_table.setCurrentCell(row, 0)
+            voice_id = assignments[expected_role][1]
+            voice = next(voice for voice in voices if voice.id == voice_id)
+            assert window.omni_voice_description.text() == voice.description
         before_loads = len(loads)
+        selected = next(voice for voice in voices if voice.id == assignments[character_role][1])
         window.preview_voice_btn.click()
-        assert opened == [voices[1].preview] and len(loads) == before_loads
+        assert opened == [selected.preview] and len(loads) == before_loads
         combo = window.voice_picker
-        combo.setCurrentIndex(combo.findData(voices[0].id))
-        assert window.omni_voice_description.text() == 'moderate pitch'
+        other = next(voice for voice in voices if voice.id == assignments['narrator'][1])
+        combo.setCurrentIndex(combo.findData(other.id))
+        assert window.omni_voice_description.text() == other.description
         window.preview_voice_btn.click()
-        assert opened[-1] == voices[0].preview and len(loads) == before_loads
-        combo.setCurrentIndex(combo.findData(voices[1].id))
-        voices[1].preview.unlink()
+        assert opened[-1] == other.preview and len(loads) == before_loads
+        combo.setCurrentIndex(combo.findData(selected.id))
+        selected.preview.unlink()
         window.preview_voice_btn.click()
         assert len(opened) == 2 and len(loads) == before_loads
         assert len(warnings) == 1 and 'WAV mẫu' in warnings.pop()
-        voices[1].preview.write_bytes(b'RIFFfakewav')
+        selected.preview.write_bytes(b'RIFFfakewav')
         prepared_calls = list(kinds)
         window.approve_render_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == 'translation_review')
@@ -534,7 +567,7 @@ def test_epub_with_empty_omnivoice_catalog_creates_voices_and_pauses_at_reviews(
         _wait_until(qt, window, lambda: bool(project.voice_assignments('original', 'omnivoice')))
         assert {v[1] for v in project.voice_assignments('original', 'omnivoice').values()} == {'generated-3', 'generated-4'}
         assert {v.language for v in voices[2:]} == {'en'}
-        assert kinds.count('voice_design') == 2
+        assert kinds.count('voice_design') == 3
         assert not warnings
     finally:
         window.close()

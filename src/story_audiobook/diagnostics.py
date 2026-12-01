@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,7 +11,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .chat_client import VALID_MODES, ChatConfig, ChatError, ChatSchemaError
+from .chat_client import VALID_MODES, ChatConfig, ChatError, ChatSchemaError, RequestCapture
 
 _LOG_NAME = 'chat-errors.jsonl'
 _PACKAGE_DIR = Path(__file__).parent.name
@@ -22,6 +23,19 @@ _VALIDATION_MESSAGES = frozenset({
     'Biệt danh không có bằng chứng nguyên văn.', 'Biệt danh đang trỏ đến nhiều nhân vật.',
     'Vai không hợp lệ: chỉ lời nhân vật mới được ghi tên người nói.', 'Máy chủ bỏ trống bản dịch của đoạn.',
 })
+_VALIDATION_DETAILS = {
+    'coverage': 'Phân đoạn phải phủ mọi câu nguồn đúng một lần, theo thứ tự.',
+    'protected_boundary': 'Phân đoạn không được đi qua ranh giới dữ liệu đã sửa tay.',
+    'translation': 'Bản dịch, ID người nói và cảm xúc không được để trống.',
+    'temp_identity': 'TEMP phải có ID duy nhất, mô tả và bằng chứng nguồn nhất quán.',
+    'evidence': 'Bằng chứng phải khớp nguyên văn và vị trí câu nguồn.',
+    'alias': 'Bí danh phải có bằng chứng nguyên văn và trỏ tới một nhân vật hợp lệ.',
+    'pov': 'Loại POV và ID người kể không hợp lệ hoặc không khớp POV đã xác nhận.',
+    'addressee': 'Loại người nghe và ID người nghe phải khớp nhau.',
+    'identity': 'ID nhân vật hoặc vai hệ thống không hợp lệ.',
+    'identity_map': 'Bảng mã ID nhân vật phải hợp lệ, duy nhất và không xung đột danh tính.',
+    'persistence': 'Kịch bản lưu phải khớp các phân đoạn nguồn.',
+}
 _CHAT_REASONS = frozenset({
     'Chat request cancelled', 'Endpoint host is missing', 'Localhost did not resolve exclusively to loopback',
     'Failed to connect to chat server', 'Chat server gateway timed out (HTTP 504)',
@@ -65,12 +79,50 @@ def _chat_metadata(config: ChatConfig) -> dict[str, str]:
     return fields
 
 
+def _transport_metadata(response: RequestCapture) -> dict:
+    fields = {}
+    for key, value in response.transport.items():
+        if key in ('received_bytes', 'events', 'content_bytes', 'reasoning_chars', 'http_status'):
+            if type(value) is int and value >= 0:
+                fields[key] = value
+        elif key in ('last_read_ms', 'last_event_ms', 'timeout_seconds'):
+            if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                fields[key] = value
+        elif key in ('streaming', 'done', 'eof') and type(value) is bool:
+            fields[key] = value
+        elif key == 'phase' and value in ('prepare', 'connect', 'send', 'headers', 'receive', 'decode'):
+            fields[key] = value
+        elif key == 'response_format' and value in ('sse', 'non_sse'):
+            fields[key] = value
+        elif (key == 'started_utc' and isinstance(value, str)
+              and re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00', value)):
+            fields[key] = value
+        elif (key in ('x-request-id', 'x-correlation-id', 'cf-ray', 'server_response_id')
+              and isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', value)):
+            fields[key] = value
+    if response.finish_reason in ('stop', 'length', 'content_filter', 'tool_calls', 'function_call'):
+        fields['finish_reason'] = response.finish_reason
+    error = {}
+    for key, value in response.transport_error.items():
+        if key in ('errno', 'winerror', 'verify_code', 'partial_bytes', 'expected_bytes') and type(value) is int:
+            error[key] = value
+        elif (key == 'type' and isinstance(value, str)
+              and re.fullmatch(r'[A-Za-z][A-Za-z0-9]{0,63}', value)):
+            error[key] = value
+        elif (key in ('library', 'reason') and isinstance(value, str)
+              and re.fullmatch(r'[A-Z][A-Z0-9_]{0,95}', value)):
+            error[key] = value
+    if error:
+        fields['error'] = error
+    return fields
+
+
 def record_failure(root: Path, exc: Exception, *, stage: str, chapter: int | None = None,
                    unit: int | None = None, offset: int | None = None, started: float | None = None,
                    text_chars: int | None = None, chat: ChatConfig | None = None,
                    reason: str | None = None, attempt: int | None = None,
-                   response: tuple[bytes, bool] | None = None) -> Path | None:
-    """Best-effort append. Pass only application-defined stage and reason labels, never exception text."""
+                   response: RequestCapture | None = None, validation_code: str | None = None) -> Path | None:
+    """Best-effort append. Use application-defined labels and validation codes, never exception text."""
     try:
         log_path = root.resolve() / _LOG_NAME
         with _LOCK:
@@ -95,12 +147,56 @@ def record_failure(root: Path, exc: Exception, *, stage: str, chapter: int | Non
                         and source.stem == module.rsplit('.', 1)[-1]):
                     frames.append({'file': source.name, 'line': trace.tb_lineno, 'function': code.co_name})
                 trace = trace.tb_next
+            response = response or getattr(exc, '_unit_response', None)
+            if response is not None:
+                chapter = chapter if chapter is not None else response.chapter
+                unit = unit if unit is not None else response.unit
             row = {
                 'time_utc': datetime.now(UTC).isoformat(timespec='milliseconds'),
                 'stage': stage, 'task': stage, 'chapter': chapter, 'unit': unit,
                 'failure_type': type(exc).__name__, 'traceback': frames,
                 'reason': reason or (_chat_reason(exc) if isinstance(exc, ChatError) else 'Operation failed'),
             }
+            audio = {}
+            context = getattr(exc, '_tts_context', {})
+            if isinstance(context, dict):
+                for key, value in context.items():
+                    if key == 'clip_key' and isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value):
+                        audio[key] = value
+                    elif key == 'voice_id' and isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', value):
+                        audio[key] = value
+                    elif key in ('clip_index', 'batch_size') and type(value) is int and value > 0:
+                        audio[key] = value
+                    elif key == 'engine' and value in ('vieneu', 'kokoro', 'omnivoice'):
+                        audio[key] = value
+                    elif key == 'device' and value in ('cpu', 'cuda'):
+                        audio[key] = value
+            details = getattr(exc, '_tts_diagnostics', {})
+            if isinstance(details, dict):
+                for key, value in details.items():
+                    if key in ('samples', 'sample_rate', 'nan_samples', 'inf_samples', 'batch_index') and type(value) is int and value >= 0:
+                        audio[key] = value
+                    elif key == 'problem' and value in ('shape', 'empty', 'nonfinite'):
+                        audio[key] = value
+                    elif (key == 'shape' and isinstance(value, list) and len(value) <= 8
+                          and all(type(n) is int and n >= 0 for n in value)):
+                        audio[key] = value
+            if audio:
+                row['audio'] = audio
+            if response is not None and isinstance(response.request_id, str) and re.fullmatch(r'[0-9a-f]{32}', response.request_id):
+                row['request_id'] = response.request_id
+            if response is not None:
+                transport = _transport_metadata(response)
+                if transport:
+                    row['transport'] = transport
+                timings = getattr(response, 'timings', {})
+                if isinstance(timings, dict):
+                    safe_timings = {key: value for key, value in timings.items()
+                                    if key in ('prepare', 'connect', 'send', 'headers', 'first_token',
+                                               'receive', 'decode', 'total')
+                                    and type(value) in (int, float) and math.isfinite(value) and value >= 0}
+                    if safe_timings:
+                        row['timings_ms'] = safe_timings
             if (isinstance(exc, ValueError) and len(exc.args) == 1 and type(exc.args[0]) is str
                     and (exc.args[0] in _VALIDATION_MESSAGES or re.fullmatch(
                         r'Phân tích thiếu câu [0-9]+ đến [0-9]+\.|Dải câu không hợp lệ; cần bắt đầu ở câu [0-9]+ và không vượt quá câu [0-9]+\.',
@@ -111,24 +207,39 @@ def record_failure(root: Path, exc: Exception, *, stage: str, chapter: int | Non
                 if (isinstance(exc, ChatSchemaError) and type(exc.schema_detail) is str
                         and _SCHEMA_DETAIL_RE.fullmatch(exc.schema_detail)):
                     row['detail'] = exc.schema_detail
+            if type(validation_code) is str and validation_code in _VALIDATION_DETAILS:
+                row['validation_code'] = validation_code
+                row['detail'] = _VALIDATION_DETAILS[validation_code]
+            validation_path = getattr(exc, 'path', None)
+            if (isinstance(validation_path, str) and len(validation_path) <= 180 and re.fullmatch(
+                    r'/(?:segments|temp_entities|facts|aliases|pauses|new_or_updated_characters|chapter_povs|patches)/[0-9]+'
+                    r'(?:/evidence/[0-9]+)?/(?:sample_context|description|quote|after_quote|sentence|chapter|'
+                    r'canonical_name|aliases|speaker_id|addressee_kind|addressee_id|pov_character_id|path)',
+                    validation_path)):
+                row['validation_path'] = validation_path
             row.update({key: value for key, value in (
                 ('offset', offset), ('text_chars', text_chars), ('attempt', attempt),
                 ('elapsed_ms', round((monotonic() - started) * 1000) if started is not None else None),
             ) if value is not None})
             if chat is not None:
                 row.update(_chat_metadata(chat))
-            response = response or getattr(exc, '_unit_response', None)
-            if response is not None and unit is not None and chapter is not None:
+            if response is not None and (response.body or response.content):
                 directory = log_path.parent / 'error-responses'
                 try:
                     directory.mkdir(mode=0o700, exist_ok=True)
                     if directory.resolve() != directory or directory.is_symlink():
                         raise OSError('Unsafe capture directory')
-                    path = directory / f'ch{chapter}-unit{unit}-{uuid4().hex}.txt'
-                    with path.open('xb') as body:
-                        body.write(response[0])
-                    row['response_file'] = path.relative_to(log_path.parent).as_posix()
-                    row['response_truncated'] = response[1]
+                    if response.body:
+                        path = directory / f'{uuid4().hex}.txt'
+                        with path.open('xb') as body:
+                            body.write(response.body)
+                        row['response_file'] = path.relative_to(log_path.parent).as_posix()
+                        row['response_truncated'] = response.truncated
+                    if response.content and (response.truncated or not response.body):
+                        path = directory / f'{uuid4().hex}.content.txt'
+                        with path.open('x', encoding='utf-8', newline='') as content:
+                            content.write(response.diagnostic_content if response.diagnostic_content is not None else response.content)
+                        row['response_content_file'] = path.relative_to(log_path.parent).as_posix()
                 except OSError:
                     row['response_save_failed'] = True
             with log_path.open('a', encoding='utf-8') as log:

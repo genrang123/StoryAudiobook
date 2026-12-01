@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import codecs
+import io
 from pathlib import Path
 import zipfile
 
 import pytest
+from pypdf import PdfReader, PdfWriter
 
 from story_audiobook.importers import DraftChapter, load_story, split_txt
 
@@ -235,3 +237,144 @@ def test_epub_rejects_utf16_entity_declarations(tmp_path: Path, encoding: str) -
 
     with pytest.raises(ValueError, match="Unsafe XML entity declaration"):
         load_story(epub_path)
+
+def _pdf_stream(data: bytes) -> bytes:
+    return (
+        b"<< /Length " + str(len(data)).encode("ascii") + b" >>\nstream\n" + data + b"\nendstream"
+    )
+
+def _pdf_bytes(pages: list[list[str]]) -> bytes:
+    """Build a real PDF whose text layer uses a Type0 font with a ToUnicode CMap."""
+
+    chars = sorted({ch for page in pages for line in page for ch in line} | {" "})
+    cids = {ch: index + 1 for index, ch in enumerate(chars)}
+    bfchars = "".join(
+        f"<{cid:04X}> <{ch.encode('utf-16-be').hex().upper()}>\n" for ch, cid in cids.items()
+    )
+    cmap = (
+        b"/CIDInit /ProcSet findresource begin\n"
+        b"12 dict begin\n"
+        b"begincmap\n"
+        b"/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+        b"/CMapName /Adobe-Identity-UCS def\n"
+        b"/CMapType 2 def\n"
+        b"1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+        + f"{len(cids)} beginbfchar\n".encode("ascii")
+        + bfchars.encode("ascii")
+        + b"endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+    )
+
+    def content(lines: list[str]) -> bytes:
+        if not lines:
+            return b""
+        parts = [b"BT\n/F1 12 Tf\n72 740 Td\n"]
+        for index, line in enumerate(lines):
+            if index:
+                parts.append(b"0 -20 Td\n")
+            codes = "".join(f"{cids[ch]:04X}" for ch in line).encode("ascii")
+            parts.append(b"<" + codes + b"> Tj\n")
+        parts.append(b"ET\n")
+        return b"".join(parts)
+
+    objects: dict[int, bytes] = {
+        1: b"<< /Type /Catalog /Pages 2 0 R >>",
+        3: b"<< /Type /Font /Subtype /Type0 /BaseFont /FixtureFont /Encoding /Identity-H "
+        b"/DescendantFonts [4 0 R] /ToUnicode 5 0 R >>",
+        4: b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /FixtureFont "
+        b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
+        b"/DW 1000 /FontDescriptor 6 0 R >>",
+        5: _pdf_stream(cmap),
+        6: b"<< /Type /FontDescriptor /FontName /FixtureFont /Flags 32 "
+        b"/FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 "
+        b"/CapHeight 700 /StemV 80 >>",
+    }
+    kids: list[str] = []
+    for index, lines in enumerate(pages):
+        page_number = 7 + index * 2
+        content_number = page_number + 1
+        kids.append(f"{page_number} 0 R")
+        objects[page_number] = (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_number} 0 R >>"
+        ).encode("ascii")
+        objects[content_number] = _pdf_stream(content(lines))
+    objects[2] = (
+        f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(pages)} >>"
+    ).encode("ascii")
+
+    out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    offsets: dict[int, int] = {}
+    for number in sorted(objects):
+        offsets[number] = len(out)
+        out += f"{number} 0 obj\n".encode("ascii") + objects[number] + b"\nendobj\n"
+
+    size = max(objects) + 1
+    xref_offset = len(out)
+    out += f"xref\n0 {size}\n".encode("ascii")
+    out += b"0000000000 65535 f \n"
+    for number in range(1, size):
+        out += f"{offsets[number]:010d} 00000 n \n".encode("ascii")
+    out += (
+        f"trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+    ).encode("ascii")
+    return bytes(out)
+
+def _normalized(text: str) -> str:
+    return " ".join(text.split())
+
+def test_pdf_text_layer_order_and_chapter_splitting(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "novel.pdf"
+    pdf_path.write_bytes(
+        _pdf_bytes(
+            [
+                ["Prologue", "The rain fell on the old town."],
+                ["Chapter 1: Dawn", "Chapter 1 was his favorite sentence.", "Café naïve."],
+                [
+                    "Chương 2: Khởi đầu",
+                    "Chương trình hôm nay vẫn tiếp tục.",
+                    "第三章 初见",
+                    "第一次见面的时候。",
+                ],
+            ]
+        )
+    )
+
+    chapters = load_story(pdf_path)
+    assert [chapter.title for chapter in chapters] == [
+        "Prologue",
+        "Chapter 1: Dawn",
+        "Chương 2: Khởi đầu",
+        "第三章 初见",
+    ]
+    assert [_normalized(chapter.text) for chapter in chapters] == [
+        "Prologue The rain fell on the old town.",
+        "Chapter 1: Dawn Chapter 1 was his favorite sentence. Café naïve.",
+        "Chương 2: Khởi đầu Chương trình hôm nay vẫn tiếp tục.",
+        "第三章 初见 第一次见面的时候。",
+    ]
+    assert all(chapter.included for chapter in chapters)
+
+def test_pdf_rejects_encrypted_malformed_and_textless_files(tmp_path: Path) -> None:
+    encrypted_path = tmp_path / "locked.pdf"
+    writer = PdfWriter(
+        clone_from=PdfReader(io.BytesIO(_pdf_bytes([["Chapter 1: Dawn", "Locked text."]])))
+    )
+    writer.encrypt("secret", algorithm="RC4-128")
+    with encrypted_path.open("wb") as handle:
+        writer.write(handle)
+
+    with pytest.raises(ValueError, match="password-protected"):
+        load_story(encrypted_path)
+
+    malformed_path = tmp_path / "broken.pdf"
+    malformed_path.write_bytes(b"%PDF-1.7\nthis is not a valid document\n%%EOF")
+    with pytest.raises(ValueError, match="malformed PDF|no readable pages"):
+        load_story(malformed_path)
+
+    textless_path = tmp_path / "scan.pdf"
+    textless_path.write_bytes(_pdf_bytes([[]]))
+    with pytest.raises(ValueError, match="no extractable text"):
+        load_story(textless_path)
+
+    with pytest.raises(ValueError, match="encoding"):
+        load_story(textless_path, encoding="utf-8")

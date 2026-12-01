@@ -70,3 +70,31 @@ def test_more_than_one_batch_resumes_without_resending_unclear_pairs(tmp_path):
         assert [len(batch) for batch in calls] == [24, 2]
         assert set(calls[0]).isdisjoint(calls[1])
         assert len(list_address_rules(project, 'vi')) == 25
+
+
+@pytest.mark.parametrize('goal', [False, True])
+def test_output_limit_stops_address_proposal_before_duplicate_send(tmp_path, goal):
+    class Endpoint:
+        config = ChatConfig('http://127.0.0.1:8877/v1', 'fixture')
+        calls = 0
+
+        def complete(self, prompt, payload, schema, *, kind):
+            self.calls += 1
+            raise ChatError('Chat response reached output token limit')
+
+    chat = Endpoint()
+    with Project(tmp_path / 'book', create=True) as project:
+        project.set_setting('goal_mode', '1' if goal else '0')
+        text = 'Come here. Wait.'
+        project.edit_chapters([DraftChapter('1', text)])
+        project.allow_endpoint(chat.config.base_url)
+        with project.db:
+            project.apply_analysis(1, 0, len(text), [
+                AnalysisSpan(0, 11, 'character', 'Alice', 'character', 'Bob'),
+                AnalysisSpan(11, len(text), 'character', 'Alice', 'character', 'Bob')], [], {})
+        with pytest.raises(ChatError, match='output token limit'):
+            propose_address(project, project.chapters(), 'vi', chat, False, lambda: False, lambda _: None)
+        assert chat.calls == 1
+        assert list_address_rules(project, 'vi') == []
+        assert project.db.execute("SELECT state FROM work WHERE chapter=1 AND kind='address' AND version='vi'").fetchall() == [
+            ('failed',)]

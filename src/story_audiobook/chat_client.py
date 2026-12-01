@@ -13,11 +13,14 @@ import sys
 import time
 from collections.abc import Callable
 from contextvars import ContextVar
+from contextlib import contextmanager
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from threading import Event, Lock
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 __all__ = [
     "ChatClient",
@@ -31,12 +34,67 @@ __all__ = [
 ]
 
 VALID_MODES = ("prompt", "json_schema")
-_DEFAULT_TIMEOUT = 180.0
+_DEFAULT_TIMEOUT = 300.0
 _MAX_CONNECTION_RETRIES = 3
 _CONNECTION_RETRY_DELAY = 1.0
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_MAX_STREAM_LINE_BYTES = 16 * 1024 * 1024
+_MAX_STREAM_BYTES = 128 * 1024 * 1024  # Per-token metadata and reasoning are not assistant output.
 _CAPTURE_LIMIT = 1024 * 1024
-_capture: ContextVar[list[tuple[bytes, bool]] | None] = ContextVar('unit_response', default=None)
+
+
+@dataclass
+class RequestCapture:
+    request_id: str | None = None
+    chapter: int | None = None
+    unit: int | None = None
+    body: bytes = b''
+    truncated: bool = False
+    content: str | None = None
+    diagnostic_content: str | None = None
+    parsed: Any = None
+    timings: dict[str, float] = field(default_factory=dict)
+    operation: str | None = None
+    finish_reason: str | None = None
+    _usage: Any = field(default=None, repr=False)
+    transport: dict[str, Any] = field(default_factory=dict)
+    transport_error: dict[str, Any] = field(default_factory=dict)
+
+
+_capture: ContextVar[RequestCapture | None] = ContextVar('unit_response', default=None)
+
+
+@contextmanager
+def _measure(capture: RequestCapture, step: str):
+    started = time.monotonic()
+    capture.transport['phase'] = step
+    try:
+        yield
+    finally:
+        capture.timings[step] = (time.monotonic() - started) * 1000
+
+
+def _capture_transport_error(capture: RequestCapture | None, exc: BaseException) -> None:
+    if capture is None:
+        return
+    error = {'type': next(cls.__name__ for cls in type(exc).__mro__
+                          if cls.__module__ in ('builtins', 'ssl', 'http.client'))}
+    for key in ('errno', 'winerror', 'verify_code'):
+        value = getattr(exc, key, None)
+        if type(value) is int:
+            error[key] = value
+    if isinstance(exc, ssl.SSLError):
+        for key in ('library', 'reason'):
+            value = getattr(exc, key, None)
+            if isinstance(value, str):
+                error[key] = value
+    if isinstance(exc, http.client.IncompleteRead):
+        error['partial_bytes'] = len(exc.partial)
+        if type(exc.expected) is int:
+            error['expected_bytes'] = exc.expected
+    capture.transport_error = error
+
+
 _CRED_TYPE_GENERIC = 1
 _CRED_PERSIST_LOCAL_MACHINE = 2
 _CRED_MAX_BLOB_BYTES = 2560
@@ -84,7 +142,7 @@ def is_retryable_output(exc: BaseException | None, goal: bool) -> bool:
         return True
     return (goal and isinstance(exc, ChatError) and not exc.uncertain and exc.args in (
         ('Chat response content was not valid JSON',), ('Chat response JSON must be an object',),
-        ('Chat server response missing message content',), ('Chat response reached output token limit',),
+        ('Chat server response missing message content',),
     ))
 
 
@@ -190,6 +248,7 @@ class ChatConfig:
     base_url: str
     model: str
     mode: str = "prompt"
+    streaming: bool | None = None
 
     def __post_init__(self) -> None:
         normalized_url = normalize_base_url(self.base_url)
@@ -200,6 +259,10 @@ class ChatConfig:
             raise ValueError("Model must not contain control characters")
         if self.mode not in VALID_MODES:
             raise ValueError(f"Mode must be one of {VALID_MODES}")
+        if self.streaming is not None and type(self.streaming) is not bool:
+            raise ValueError("Streaming must be a boolean")
+        if self.streaming is None:
+            object.__setattr__(self, "streaming", urlsplit(normalized_url).hostname == '9router.sondoan.dev')
         object.__setattr__(self, "base_url", normalized_url)
         object.__setattr__(self, "model", cleaned_model)
 
@@ -316,6 +379,27 @@ def _schema_mismatch(value: Any, schema: dict[str, Any], path: str = "$") -> str
     return None
 
 
+def _has_optional_properties(schema: dict[str, Any]) -> bool:
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        required = schema.get("required")
+        if properties and (
+            not isinstance(required, list) or any(key not in required for key in properties)
+        ):
+            return True
+        if any(
+            _has_optional_properties(child)
+            for child in properties.values()
+            if isinstance(child, dict)
+        ):
+            return True
+    for key in ("items", "additionalProperties"):
+        child = schema.get(key)
+        if isinstance(child, dict) and _has_optional_properties(child):
+            return True
+    return False
+
+
 def _validate_against_schema(value: Any, schema: dict[str, Any]) -> bool:
     return _schema_mismatch(value, schema) is None
 
@@ -349,38 +433,63 @@ class _ChatTLSSocket(_InterruptibleRead, ssl.SSLSocket):
     pass
 
 
-def _stream_envelope(response: http.client.HTTPResponse, prefix: bytearray | None) -> dict[str, Any]:
+def _stream_envelope(response: http.client.HTTPResponse, prefix: bytearray | None,
+                     capture: RequestCapture, started: float) -> dict[str, Any]:
+    capture.transport.update(received_bytes=0, events=0, content_bytes=0, reasoning_chars=0,
+                             done=False, eof=False)
     parts: list[str] = []
     usage = None
     finish_reason = None
-    remaining = _MAX_RESPONSE_BYTES
+    remaining = _MAX_STREAM_BYTES
+    remaining_content = _MAX_RESPONSE_BYTES
     while True:
-        line = response.readline(remaining + 1)
+        line = response.readline(min(_MAX_STREAM_LINE_BYTES, remaining) + 1)
+        received_at = time.monotonic()
+        capture.transport['last_read_ms'] = (received_at - started) * 1000
         if not line:
+            capture.transport['eof'] = True
             if finish_reason in ('stop', 'length'):
                 break
             raise _ChatConnectionError('Chat stream ended before completion', uncertain=True)
+        capture.transport['received_bytes'] = capture.transport.get('received_bytes', 0) + len(line)
         if prefix is not None and len(prefix) <= _CAPTURE_LIMIT:
             prefix.extend(line[:_CAPTURE_LIMIT + 1 - len(prefix)])
         remaining -= len(line)
-        if remaining < 0:
+        if remaining < 0 or len(line) > _MAX_STREAM_LINE_BYTES:
             raise ChatError('Chat response exceeded maximum allowed size')
         if not line.startswith(b'data:'):
             continue
         data = line[5:].strip()
         if data == b'[DONE]':
+            capture.transport['done'] = True
             break
         try:
             chunk = json.loads(data.decode('utf-8'))
             if not isinstance(chunk, dict) or chunk.get('error'):
                 raise ChatError('Chat stream returned an error', uncertain=True)
+            capture.transport['events'] = capture.transport.get('events', 0) + 1
+            capture.transport['last_event_ms'] = (received_at - started) * 1000
+            if 'server_response_id' not in capture.transport:
+                response_id = chunk.get('id')
+                if isinstance(response_id, str):
+                    capture.transport['server_response_id'] = response_id
             if chunk.get('usage') is not None:
                 usage = chunk['usage']
+                capture._usage = usage
             for choice in chunk['choices']:
                 if choice.get('index', 0) != 0:
                     continue
                 delta = choice.get('delta', {})
+                for key in ('reasoning_content', 'reasoning'):
+                    if isinstance(delta.get(key), str):
+                        capture.transport['reasoning_chars'] = capture.transport.get('reasoning_chars', 0) + len(delta[key])
+                if ('first_token' not in capture.timings and any(
+                        isinstance(delta.get(key), str) and delta[key]
+                        for key in ('content', 'reasoning_content', 'reasoning'))):
+                    capture.timings['first_token'] = (received_at - started) * 1000
                 reason = choice.get('finish_reason')
+                if isinstance(reason, str):
+                    capture.finish_reason = reason
                 if delta.get('refusal') or reason not in (None, 'stop', 'length'):
                     raise ChatError('Chat stream did not finish normally')
                 if reason is not None:
@@ -389,21 +498,28 @@ def _stream_envelope(response: http.client.HTTPResponse, prefix: bytearray | Non
                 if content is not None:
                     if not isinstance(content, str):
                         raise TypeError
+                    content_bytes = len(content.encode('utf-8'))
+                    capture.transport['content_bytes'] = capture.transport.get('content_bytes', 0) + content_bytes
+                    remaining_content -= content_bytes
+                    if remaining_content < 0:
+                        raise ChatError('Chat response exceeded maximum allowed size')
                     parts.append(content)
         except (ValueError, KeyError, TypeError, AttributeError):
             raise ChatError('Invalid chat stream event', uncertain=True) from None
     return {'choices': [{'message': {'content': ''.join(parts)}, 'finish_reason': finish_reason}], 'usage': usage}
 
 
-def complete_unit(chat: ChatClient, instruction: str, payload: dict, schema: dict, *, kind: str):
-    captured: list[tuple[bytes, bool]] = []
+def complete_unit(chat: ChatClient, instruction: str, payload: dict, schema: dict, *, kind: str,
+                  chapter: int | None = None, unit: int | None = None,
+                  operation: str | None = None) -> tuple[dict, RequestCapture]:
+    captured = RequestCapture(chapter=chapter, unit=unit, operation=operation or 'generate')
     token = _capture.set(captured)
     try:
         result = chat.complete(instruction, payload, schema, kind=kind)
-        return result, captured[0] if captured else None
+        return result, captured
     except Exception as exc:
-        if captured:
-            setattr(exc, '_unit_response', captured[0])
+        if not hasattr(exc, '_unit_response'):
+            setattr(exc, '_unit_response', captured)
         raise
     finally:
         _capture.reset(token)
@@ -433,7 +549,7 @@ class ChatClient:
     """Chat completions client with bounded connection retries and no redirects."""
 
     def __init__(self, config: ChatConfig, api_key: str = "", timeout: float = _DEFAULT_TIMEOUT, *,
-                 on_usage: Callable[[str, int | None, int | None], None] | None = None) -> None:
+                 on_usage: Callable[[str, int | None, int | None, dict[str, Any]], None] | None = None) -> None:
         if not isinstance(config, ChatConfig):
             raise ValueError("config must be a ChatConfig instance")
         if not isinstance(api_key, str) or any(ch in api_key for ch in ("\r", "\n", "\x00")):
@@ -566,8 +682,9 @@ class ChatClient:
                 tls_sock.do_handshake()
             connected = True
             return conn, request_path
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException) as exc:
             self._check_cancelled()
+            _capture_transport_error(_capture.get(), exc)
             raise _ChatConnectionError("Failed to connect to chat server", uncertain=False) from None
         finally:
             if not connected:
@@ -582,18 +699,29 @@ class ChatClient:
         kind: str,
     ) -> dict[str, Any]:
         """Request structured JSON. The kind labels local usage and is not sent to the provider."""
-        for attempt in range(_MAX_CONNECTION_RETRIES + 1):
-            self._check_cancelled()
-            captured = _capture.get()
-            if captured is not None:
-                captured.clear()
-            try:
-                return self._complete_once(instruction, payload, schema, kind=kind)
-            except _ChatConnectionError as exc:
-                if exc.uncertain or attempt == _MAX_CONNECTION_RETRIES:
-                    raise
-                self._cancelled.wait(_CONNECTION_RETRY_DELAY)
-        raise AssertionError("unreachable")
+        captured = _capture.get() or RequestCapture()
+        token = _capture.set(captured)
+        try:
+            for attempt in range(_MAX_CONNECTION_RETRIES + 1):
+                self._check_cancelled()
+                captured.request_id, captured.body, captured.truncated = None, b'', False
+                captured.content, captured.parsed, captured._usage = None, None, None
+                captured.finish_reason = None
+                captured.timings = {}
+                captured.transport = {}
+                captured.transport_error = {}
+                try:
+                    return self._complete_once(instruction, payload, schema, kind=kind)
+                except _ChatConnectionError as exc:
+                    if exc.uncertain or attempt == _MAX_CONNECTION_RETRIES:
+                        raise
+                    self._cancelled.wait(_CONNECTION_RETRY_DELAY)
+            raise AssertionError("unreachable")
+        except Exception as exc:
+            setattr(exc, '_unit_response', captured)
+            raise
+        finally:
+            _capture.reset(token)
 
     def _complete_once(
         self,
@@ -603,81 +731,100 @@ class ChatClient:
         *,
         kind: str,
     ) -> dict[str, Any]:
-        if not isinstance(instruction, str) or not instruction.strip():
-            raise ValueError("instruction must be a non-empty string")
-        if not isinstance(payload, dict):
-            raise ValueError("payload must be a dict")
-        if schema is not None and not isinstance(schema, dict):
-            raise ValueError("schema must be a dict or None")
-        self._check_cancelled()
-
+        capture = _capture.get()
+        assert capture is not None
+        capture.request_id = uuid4().hex
+        started = time.monotonic()
+        capture.transport['started_utc'] = datetime.now(UTC).isoformat(timespec='milliseconds')
+        capture.transport['timeout_seconds'] = self._timeout
+        conn = None
+        sent = False
         try:
-            payload_json = json.dumps(payload, ensure_ascii=False, allow_nan=False)
-            schema_json = json.dumps(schema, ensure_ascii=False, allow_nan=False) if schema is not None else None
-        except (TypeError, ValueError):
-            raise ValueError("payload and schema must be JSON-serializable without NaN/Infinity") from None
+            with _measure(capture, 'prepare'):
+                if not isinstance(instruction, str) or not instruction.strip():
+                    raise ValueError("instruction must be a non-empty string")
+                if not isinstance(payload, dict):
+                    raise ValueError("payload must be a dict")
+                if schema is not None and not isinstance(schema, dict):
+                    raise ValueError("schema must be a dict or None")
+                self._check_cancelled()
+                try:
+                    payload_json = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+                    schema_json = json.dumps(schema, ensure_ascii=False, allow_nan=False) if schema is not None else None
+                except (TypeError, ValueError):
+                    raise ValueError("payload and schema must be JSON-serializable without NaN/Infinity") from None
+                streaming = self.config.streaming
+                capture.transport['streaming'] = streaming
+                prompt_schema = self.config.mode == 'prompt' or urlsplit(self.config.base_url).hostname == '9router.sondoan.dev'
+                if prompt_schema:
+                    system_content = (
+                        f"{instruction.strip()}\n\n"
+                        "Return exactly one valid JSON object with no markdown or extra text."
+                    )
+                    if schema_json is not None:
+                        system_content += f"\nRequired JSON schema:\n{schema_json}"
+                else:
+                    system_content = instruction.strip()
+                request_obj: dict[str, Any] = {
+                    "model": self.config.model,
+                    "max_tokens": 131072,
+                    "messages": [
+                        {"role": "system", "content": system_content},
+                        {"role": "user", "content": payload_json},
+                    ],
+                    "stream": streaming,
+                }
+                if streaming:
+                    request_obj['stream_options'] = {'include_usage': True}
+                if self.config.mode == "json_schema" and schema is not None:
+                    request_obj["response_format"] = {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "response",
+                            "strict": not _has_optional_properties(schema),
+                            "schema": schema,
+                        },
+                    }
+                body_bytes = json.dumps(request_obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                headers = {
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream" if streaming else "application/json",
+                }
+                if self._api_key:
+                    headers["Authorization"] = f"Bearer {self._api_key}"
 
-        streaming = urlsplit(self.config.base_url).hostname == '9router.sondoan.dev'
-        prompt_schema = self.config.mode == 'prompt' or streaming
-        if prompt_schema:
-            system_content = (
-                f"{instruction.strip()}\n\n"
-                "Return exactly one valid JSON object with no markdown or extra text."
-            )
-            if schema_json is not None:
-                system_content += f"\nRequired JSON schema:\n{schema_json}"
-        else:
-            system_content = instruction.strip()
-
-        request_obj: dict[str, Any] = {
-            "model": self.config.model,
-            "messages": [
-                {"role": "system", "content": system_content},
-                {"role": "user", "content": payload_json},
-            ],
-            "stream": streaming,
-        }
-        if streaming:
-            request_obj['stream_options'] = {'include_usage': True}
-        if self.config.mode == "json_schema" and schema is not None:
-            request_obj["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "response",
-                    "strict": True,
-                    "schema": schema,
-                },
-            }
-
-        body_bytes = json.dumps(request_obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream" if streaming else "application/json",
-        }
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-
-        conn, request_path = self._open_connection()
-        attempted = False
-        raw_response = None
-        envelope = None
-        try:
+            with _measure(capture, 'connect'):
+                conn, request_path = self._open_connection()
+            raw_response = None
+            envelope = None
             try:
                 self._check_cancelled()
-                attempted = True
-                conn.request("POST", request_path, body=body_bytes, headers=headers)
+                with _measure(capture, 'send'):
+                    sent = True
+                    conn.request("POST", request_path, body=body_bytes, headers=headers)
                 self._check_cancelled(uncertain=True)
-                with conn.getresponse() as response:
+                with _measure(capture, 'headers'):
+                    response = conn.getresponse()
+                with response, _measure(capture, 'receive'):
                     self._check_cancelled(uncertain=True)
                     status = response.status
-                    capture = _capture.get()
+                    capture.transport['http_status'] = status
+                    capture.transport['response_format'] = (
+                        'sse' if response.headers.get_content_type() == 'text/event-stream' else 'non_sse')
+                    for header in ('x-request-id', 'x-correlation-id', 'cf-ray'):
+                        value = response.getheader(header)
+                        if value is not None:
+                            capture.transport[header] = value
+
                     def remember(data: bytes) -> None:
-                        if capture is not None and data:
+                        if data:
                             # A gateway can echo the Authorization value in its error body.
                             if self._api_key:
                                 data = data.replace(self._api_key.encode(), b'[REDACTED]')
-                            capture.append((data[:_CAPTURE_LIMIT], len(data) > _CAPTURE_LIMIT))
-                    if capture is not None and not 200 <= status < 300:
+                            capture.body = data[:_CAPTURE_LIMIT]
+                            capture.truncated = len(data) > _CAPTURE_LIMIT
+
+                    if not 200 <= status < 300:
                         try:
                             remember(response.read(_CAPTURE_LIMIT + 1))
                         except (OSError, http.client.HTTPException):
@@ -689,76 +836,98 @@ class ChatClient:
                     if status < 200 or status >= 300:
                         raise ChatError(f"Chat server returned HTTP {status}", uncertain=False)
                     if streaming and response.headers.get_content_type() == 'text/event-stream':
-                        prefix = bytearray() if capture is not None else None
+                        prefix = bytearray()
                         try:
-                            envelope = _stream_envelope(response, prefix)
+                            envelope = _stream_envelope(response, prefix, capture, started)
                         finally:
                             if prefix:
                                 remember(bytes(prefix))
                     else:
                         raw_response = response.read(_MAX_RESPONSE_BYTES + 1)
+                        capture.transport['received_bytes'] = len(raw_response)
                         remember(raw_response)
-            except (TimeoutError, socket.timeout):
+            except (TimeoutError, socket.timeout) as exc:
                 self._check_cancelled(uncertain=True)
+                _capture_transport_error(capture, exc)
                 raise _ChatConnectionError("Chat request timed out after sending", uncertain=True) from None
-            except (OSError, ssl.SSLError, http.client.HTTPException):
+            except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
                 self._check_cancelled(uncertain=True)
+                _capture_transport_error(capture, exc)
                 raise _ChatConnectionError("Connection interrupted while awaiting chat response", uncertain=True) from None
 
-            try:
-                if raw_response is not None:
-                    if len(raw_response) > _MAX_RESPONSE_BYTES:
-                        raise ChatError("Chat response exceeded maximum allowed size", uncertain=False)
-                    envelope = json.loads(raw_response.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                raise ChatError("Chat server response was not valid UTF-8 JSON", uncertain=False) from None
+            with _measure(capture, 'decode'):
+                try:
+                    if raw_response is not None:
+                        if len(raw_response) > _MAX_RESPONSE_BYTES:
+                            raise ChatError("Chat response exceeded maximum allowed size", uncertain=False)
+                        envelope = json.loads(raw_response.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    raise ChatError("Chat server response was not valid UTF-8 JSON", uncertain=False) from None
+                if isinstance(envelope, dict):
+                    capture._usage = envelope.get('usage')
+                self._check_cancelled(uncertain=True)
+                if not isinstance(envelope, dict):
+                    raise ChatError("Chat server response must be a JSON object", uncertain=False)
+                choices = envelope.get("choices")
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                    raise ChatError("Chat server response missing choices", uncertain=False)
+                message = choices[0].get("message")
+                if not isinstance(message, dict):
+                    raise ChatError("Chat server response missing message", uncertain=False)
+                content = message.get("content")
+                if isinstance(content, str):
+                    capture.content = content
+                    capture.diagnostic_content = content.replace(self._api_key, '[REDACTED]') if self._api_key else content
+                if message.get("refusal"):
+                    raise ChatError("Chat server refused structured response", uncertain=False)
+                finish = choices[0].get('finish_reason')
+                capture.finish_reason = finish if isinstance(finish, str) else None
+                if finish == 'length':
+                    raise ChatError('Chat response reached output token limit')
+                if finish not in (None, 'stop'):
+                    raise ChatError('Chat stream did not finish normally')
+                if not isinstance(content, str) or not content.strip():
+                    raise ChatError("Chat server response missing message content", uncertain=False)
+                content_text = _strip_markdown_fence(content) if prompt_schema else content.strip()
+                try:
+                    parsed = json.loads(content_text)
+                except ValueError:
+                    raise ChatError("Chat response content was not valid JSON", uncertain=False) from None
+                capture.parsed = parsed
+                if not isinstance(parsed, dict):
+                    raise ChatError("Chat response JSON must be an object", uncertain=False)
+                if schema is not None:
+                    mismatch = _schema_mismatch(parsed, schema)
+                    if mismatch is not None:
+                        raise ChatSchemaError(mismatch)
+                return parsed
         finally:
             try:
-                self._close_connection(conn)
+                if conn is not None:
+                    self._close_connection(conn)
             finally:
-                if attempted and self._on_usage is not None:
-                    usage = envelope.get("usage") if isinstance(envelope, dict) else None
+                if self._api_key:
+                    for metadata in (capture.transport, capture.transport_error):
+                        for key in list(metadata):
+                            if isinstance(metadata[key], str) and self._api_key in metadata[key]:
+                                del metadata[key]
+                capture.timings['total'] = (time.monotonic() - started) * 1000
+                if self._on_usage is not None:
+                    usage = capture._usage
 
-                    def count(key: str) -> int | None:
-                        n = usage.get(key) if isinstance(usage, dict) else None
+                    def count(key: str, details: str | None = None) -> int | None:
+                        values = usage.get(details) if details and isinstance(usage, dict) else usage
+                        n = values.get(key) if isinstance(values, dict) else None
                         return n if type(n) is int and 0 <= n < 2**53 else None
 
-                    self._on_usage(kind, count("prompt_tokens"), count("completion_tokens"))
-        self._check_cancelled(uncertain=True)
-
-        if not isinstance(envelope, dict):
-            raise ChatError("Chat server response must be a JSON object", uncertain=False)
-
-        choices = envelope.get("choices")
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise ChatError("Chat server response missing choices", uncertain=False)
-        message = choices[0].get("message")
-        if not isinstance(message, dict):
-            raise ChatError("Chat server response missing message", uncertain=False)
-        if message.get("refusal"):
-            raise ChatError("Chat server refused structured response", uncertain=False)
-        finish = choices[0].get('finish_reason')
-        if finish == 'length':
-            raise ChatError('Chat response reached output token limit')
-        if finish not in (None, 'stop'):
-            raise ChatError('Chat stream did not finish normally')
-        content = message.get("content")
-        if not isinstance(content, str) or not content.strip():
-            raise ChatError("Chat server response missing message content", uncertain=False)
-
-        content_text = _strip_markdown_fence(content) if prompt_schema else content.strip()
-        try:
-            parsed = json.loads(content_text)
-        except ValueError:
-            raise ChatError("Chat response content was not valid JSON", uncertain=False) from None
-
-        if not isinstance(parsed, dict):
-            raise ChatError("Chat response JSON must be an object", uncertain=False)
-        if schema is not None:
-            mismatch = _schema_mismatch(parsed, schema)
-            if mismatch is not None:
-                raise ChatSchemaError(mismatch)
-        return parsed
+                    self._on_usage(kind, count('prompt_tokens'), count('completion_tokens'), {
+                        'request_id': capture.request_id, 'chapter': capture.chapter, 'unit': capture.unit,
+                        'model': self.config.model, 'host': urlsplit(self.config.base_url).hostname,
+                        'operation': capture.operation or 'generate', 'sent': sent,
+                        'reasoning_tokens': count('reasoning_tokens', 'completion_tokens_details'),
+                        'cached_tokens': count('cached_tokens', 'prompt_tokens_details'),
+                        'timings': dict(capture.timings),
+                    })
 
     def probe(self) -> None:
         result = complete_with_schema_retries(

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import json
 import struct
 import subprocess
 import wave
@@ -77,6 +79,16 @@ def test_clip_key_no_boundary_collision() -> None:
     assert audio.clip_key("xin chào", "m1", "v1", "vi") == audio.clip_key(
         "xin chào", "m1", "v1", "vi"
     )
+
+
+def test_omnivoice_cache_does_not_reuse_potentially_clipped_audio():
+    def previous_key(engine):
+        return hashlib.sha256(json.dumps(['Xin chào.', engine, 'voice', 'vi'],
+                                         ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
+
+    assert audio.clip_key('Xin chào.', 'omnivoice:model', 'voice', 'vi') != previous_key('omnivoice:model')
+    assert audio.clip_key('Xin chào.', 'kokoro:model', 'voice', 'vi') == previous_key('kokoro:model')
+    assert audio.clip_key('Xin chào.', 'vieneu:model', 'voice', 'vi') == previous_key('vieneu:model')
 
 
 def test_encode_chapter_ordering_normalization_and_old_output_preservation(
@@ -163,3 +175,40 @@ def test_encode_chapter_only_fills_missing_quiet_time(tmp_path: Path, monkeypatc
 
     # First join gains 20 ms; the second already has 40 ms and is not shortened.
     assert encoded_samples == [1000] * 240 + [0] * 1200 + [2000] * 240 + [0] * 960 + [3000] * 240
+
+
+@pytest.mark.parametrize('failure', [None, 'merge', 'decode', 'empty', 'missing'])
+def test_merge_chapters_preserves_order_and_previous_output(tmp_path, monkeypatch, failure):
+    chapters = [tmp_path / "chương 'hai'.mp3", tmp_path / 'chương một.mp3']
+    for n, chapter in enumerate(chapters):
+        chapter.write_bytes(str(n).encode())
+    output = tmp_path / 'full.mp3'
+    output.write_bytes(b'OLD')
+    calls = []
+
+    def run(args, *, timeout):
+        calls.append(args)
+        if '-c:a' in args:
+            manifest = Path(args[args.index('-i') + 1]).read_text(encoding='utf-8')
+            expected = ''.join("file '" + p.resolve().as_posix().replace("'", "'\\''") + "'\n" for p in chapters)
+            assert manifest == expected
+            assert args[args.index('-c:a') + 1] == 'copy'
+            Path(args[-1]).write_bytes(b'' if failure == 'empty' else b'MERGED')
+            if failure == 'merge':
+                raise RuntimeError('merge error')
+        elif failure == 'decode':
+            raise RuntimeError('decode error')
+
+    monkeypatch.setattr(audio, '_run_ffmpeg', run)
+    if failure == 'missing':
+        chapters[1].unlink()
+    if failure:
+        with pytest.raises((RuntimeError, FileNotFoundError)):
+            audio.merge_chapters(chapters, output)
+        assert output.read_bytes() == b'OLD'
+    else:
+        audio.merge_chapters(chapters, output)
+        assert output.read_bytes() == b'MERGED'
+        assert len(calls) == 2
+    assert not list(tmp_path.glob('.merge_chapters_*'))
+    assert chapters[0].read_bytes() == b'0'

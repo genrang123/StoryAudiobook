@@ -17,7 +17,7 @@ from typing import Iterator
 
 from .importers import DraftChapter
 from .project_library import checked_title
-from . import registry as character_registry
+from . import registry as character_registry, volume_prescan
 from .store import Project
 
 _NAME = re.compile(r'([a-f0-9]{24})(?:-run-([1-9][0-9]*))?')
@@ -178,7 +178,7 @@ def _insert(db: sqlite3.Connection, table: str, row: dict) -> int:
 # Column names in these application tables are the relationships to translate.
 _TABLES = ('characters', 'aliases', 'suggestions', 'suggestion_rejections', 'spans', 'translations',
            'scene_results', 'facts', 'address_rules', 'work', 'chapter_runs', 'reading_pauses', 'audio',
-           'script_chunks', 'script_warnings')
+           'script_chunks', 'script_warnings', 'chapter_povs')
 
 
 def _import_rows(project: Project, db: sqlite3.Connection, chapters: dict[int, int]) -> dict[int, int]:
@@ -201,7 +201,7 @@ def _import_rows(project: Project, db: sqlite3.Connection, chapters: dict[int, i
                 row['novel_id'] = project.setting('novel_id')
                 if old_public and project.db.execute('SELECT 1 FROM characters WHERE public_id=?', (old_public,)).fetchone():
                     row.pop('public_id')
-            elif table == 'spans':
+            elif table in ('spans', 'chapter_povs'):
                 for key in ('speaker_id', 'pov_character_id'):
                     if row.get(key) in public_ids:
                         row[key] = public_ids[row[key]]
@@ -226,6 +226,18 @@ def _import_rows(project: Project, db: sqlite3.Connection, chapters: dict[int, i
                     public_ids[old_public] = character_registry.public_id(project, new_id)
             elif table == 'spans':
                 spans[old_id] = new_id
+    if 'volume_prescans' in present:
+        volume, run = project.db.execute('SELECT volume_id,run_number FROM chapters WHERE id=?',
+                                        (min(chapters.values()),)).fetchone()
+        for old in db.execute('SELECT fingerprint,state,result FROM volume_prescans'):
+            fingerprint, state, result = tuple(old)
+            result = volume_prescan.remap_result(result, public_ids, chapters)
+            fingerprint = volume_prescan.copied_fingerprint(project, volume, run, result) or fingerprint
+            project.db.execute('''INSERT INTO volume_prescans(volume_id,run_number,fingerprint,state,result)
+                VALUES (?,?,?,?,?)''', (volume, run, fingerprint, state, result))
+            project.db.execute('''UPDATE work SET fingerprint=? WHERE chapter IN
+                (SELECT id FROM chapters WHERE volume_id=? AND run_number=?) AND kind='prescan' ''',
+                (fingerprint, volume, run))
     # Address proposal signatures contain the speaker, listener and first two sample IDs, not text.
     from .backend import _digest
     for unit, in db.execute("SELECT DISTINCT unit FROM work WHERE kind='address' AND state='done'"):
@@ -357,7 +369,7 @@ def import_legacy(group: LegacyGroup, main_path: Path, destination: Path, title:
         readers = {p: stack.enter_context(closing(_reader(p))) for p in group.paths}
         for p, db in readers.items():
             db.row_factory = sqlite3.Row
-            if db.execute('PRAGMA user_version').fetchone()[0] not in range(1, 10):
+            if db.execute('PRAGMA user_version').fetchone()[0] not in range(1, 12):
                 raise ValueError(f'Phiên bản dự án chưa được hỗ trợ: {p}')
             if db.execute('PRAGMA foreign_key_check').fetchone():
                 raise ValueError(f'Dữ liệu dự án không nhất quán: {p}')
@@ -410,6 +422,7 @@ def import_legacy(group: LegacyGroup, main_path: Path, destination: Path, title:
                 project.db.execute('UPDATE volumes SET title=?,source_name=? WHERE id=1', (main_source.title, name))
                 project.db.execute("INSERT OR REPLACE INTO settings VALUES ('project_title',?)", (title,))
                 character_registry.migrate(project.db)
+                volume_prescan.migrate(project.db)
             if project.db.execute('PRAGMA foreign_key_check').fetchone():
                 raise ValueError('Bản sao không nhất quán; không nhập dự án.')
         report = {'source_sha256': group.digest, 'main': str(main_path), 'runs': origins, 'warnings': warnings}

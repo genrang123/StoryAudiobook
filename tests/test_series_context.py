@@ -20,6 +20,10 @@ class Endpoint:
         self.calls.append((kind, payload))
         if kind == 'reconcile':
             return {'mappings': []}
+        if kind == 'script_translation':
+            assert all('text_vi' not in row for row in payload['segments'])
+            return {'translations': [{'id': row['id'], 'text_vi': 'Bản dịch của chương.'}
+                                     for row in payload['segments']]}
         assert kind == 'script'
         title = payload['chapter']
         facts = {'Gate': ('diễn biến', 'The gate fell.'), 'Oath': ('quan hệ', 'The rivals became allies.'),
@@ -29,7 +33,7 @@ class Endpoint:
             'pov_type': 'third_person', 'pov_character_id': None,
             'segments': [{
                 'first': 1, 'last': len(payload['sentences']), 'type': 'narration',
-                'speaker_id': 'SYS_NARRATOR', 'emotion': 'neutral', 'text_vi': 'Bản dịch của chương.',
+                'speaker_id': 'SYS_NARRATOR', 'emotion': 'neutral',
                 'pov_type': 'third_person', 'pov_character_id': None,
                 'addressee_kind': 'unknown', 'addressee_id': None,
             }],
@@ -55,7 +59,7 @@ def test_requests_cross_only_completed_volume_boundaries(tmp_path: Path):
         project.allow_endpoint(chat.config.base_url)
         Runner(project).analyze_chapters(project.chapters()[::-1], chat)
         payloads = [p for kind, p in chat.calls if kind == 'script']
-        assert [kind for kind, _ in chat.calls] == ['script', 'reconcile'] * 4
+        assert [kind for kind, _ in chat.calls] == ['script', 'script_translation'] * 4
         assert [p['chapter'] for p in payloads] == ['Gate', 'Oath', 'Crown', 'Dawn']
         assert all('earlier_volume_background' not in p for p in payloads[:2])
         recap = payloads[2]['earlier_volume_background']
@@ -105,7 +109,7 @@ def test_reopen_builds_missing_recap_from_completed_script_without_new_request(t
         assert chat.calls == []
         append(project, tmp_path, ('Crown', 'Three.'))
         runner.run('analyze', '', 2, chat=chat)
-        assert [kind for kind, _ in chat.calls] == ['script', 'reconcile']
+        assert [kind for kind, _ in chat.calls] == ['script', 'script_translation']
         assert saved in chat.calls[0][1]['earlier_volume_background']
         assert project.setting('volume_summary:1') == saved
         with project.db:
@@ -139,7 +143,7 @@ def test_many_facts_and_volumes_stay_bounded_in_actual_requests(tmp_path: Path):
             assert f'{chapter.id}:099' in summary
         runner.run('analyze', '', 6, chat=chat)
         runner.run('translate', 'vi', 6, chat=chat)
-        assert [kind for kind, _ in chat.calls] == ['script', 'reconcile'] * 6
+        assert [kind for kind, _ in chat.calls] == ['script', 'script_translation'] * 6
         payload = [payload for kind, payload in chat.calls if kind == 'script'][-1]
         background = payload['earlier_volume_background']
         assert len(background) <= 4800
@@ -162,9 +166,12 @@ def test_earlier_recap_cannot_supply_a_script_citation(tmp_path: Path):
         append(project, tmp_path, ('Crown', 'Three.'))
         chat = BadCitation()
         project.allow_endpoint(chat.config.base_url)
-        Runner(project).analyze_chapters(project.chapters(), chat)
+        import pytest
+
+        with pytest.raises(ValueError, match='Trích dẫn'):
+            Runner(project).analyze_chapters(project.chapters(), chat)
         scripts = [payload for kind, payload in chat.calls if kind == 'script']
-        assert [payload['chapter'] for payload in scripts] == ['Gate', 'Crown', 'Crown']
-        assert scripts[1] == scripts[2]
-        assert project.status(2, 'analyze', '') == 'done'
-        assert [(title, evidence) for title, _, _, evidence, _ in project.facts()] == [('Gate', 'One.'), ('Crown', 'Three.')]
+        assert [payload['chapter'] for payload in scripts] == ['Gate', 'Crown']
+        assert project.status(2, 'analyze', '') == 'failed'
+        assert not project.spans(2, 'vi')
+        assert [(title, evidence) for title, _, _, evidence, _ in project.facts()] == [('Gate', 'One.')]

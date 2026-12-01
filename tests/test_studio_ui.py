@@ -1,6 +1,10 @@
 from __future__ import annotations
 import sys
 from pathlib import Path
+import threading
+
+import pytest
+from PySide6.QtTest import QTest
 
 from PySide6.QtCore import QCoreApplication, QEvent, QTimer, Qt
 from PySide6.QtWidgets import QComboBox, QTableWidget, QTableWidgetItem, QTreeWidget
@@ -9,7 +13,7 @@ from story_audiobook import app as ui
 from story_audiobook import design
 from story_audiobook.importers import DraftChapter
 from story_audiobook.store import AnalysisSpan, Project, StoryFact
-from test_goal_ui import _build_epub, _isolated_window, _qt
+from test_goal_ui import _build_epub, _isolated_window, _qt, _wait_until
 
 
 def _create_book(root, title: str, chapters: list[tuple[str, str]]) -> Project:
@@ -325,7 +329,7 @@ def test_filtered_cast_saves_visible_role_and_disables_empty_results(tmp_path, m
     window.machine.setValue("tts/python", sys.executable)
     window.machine.setValue("tts/model", str(model))
     window.machine.setValue("tts/hf_cache", str(tmp_path))
-    window._set_project(project, schedule=False)
+    window._set_project(project)
     window._voices_cache["vi"] = [ui.Voice(name, name, "vi") for name in ("narrator", "alice", "replacement")]
     window._refresh_cast()
     window.show()
@@ -351,7 +355,7 @@ def test_activity_toggle_fits_status_bar_and_retains_hidden_log(tmp_path, monkey
     qt = _qt()
     project = _create_book(tmp_path / "library" / "activity", "Activity", [("One", "Local text.")])
     window = _isolated_window(tmp_path, monkeypatch)
-    window._set_project(project, schedule=False)
+    window._set_project(project)
     window.resize(1280, 720)
     window.show()
     try:
@@ -386,7 +390,7 @@ def test_engine_switch_restores_saved_cast_without_pending_voices_or_catalog_lea
     preview.write_bytes(b"RIFFsample")
     window = _isolated_window(tmp_path, monkeypatch)
     window.machine.setValue("tts/engine", "vieneu")
-    window._set_project(project, schedule=False)
+    window._set_project(project)
     window.show()
     window.tabs.setCurrentWidget(window.cast_tab)
 
@@ -448,7 +452,7 @@ def test_narrator_character_can_be_reviewed_without_changing_narration_to_dialog
         ], [], {})
     alice = project.spans(chapter.id)[0].character_id
     window = _isolated_window(tmp_path, monkeypatch)
-    window._set_project(project, schedule=False)
+    window._set_project(project)
     window.show()
     try:
         qt.processEvents()
@@ -492,7 +496,7 @@ def test_script_warning_and_inner_thought_editor_preserve_bound_voice(tmp_path, 
                            (chapter.id, second.start, second.end, 'invalid_speaker', 'ID không hợp lệ; dùng vai phụ nam.'))
         project.save_generated(chapter.id, 'vi', {first.id: 'Mình đợi.', second.id: '“Chào.”'})
     window = _isolated_window(tmp_path, monkeypatch)
-    window._set_project(project, schedule=False)
+    window._set_project(project)
     window.show()
     try:
         window.segments_btn.click()
@@ -510,5 +514,249 @@ def test_script_warning_and_inner_thought_editor_preserve_bound_voice(tmp_path, 
         changed = project.spans(chapter.id)[0]
         assert changed.segment_type == 'inner_thought' and changed.pov_character_id == bob
         assert voice_role_for_span(project, changed) == 'character:2'
+    finally:
+        window.close()
+
+
+def test_unresolved_first_person_keeps_neutral_role_and_visible_review_warning(tmp_path, monkeypatch):
+    from story_audiobook.script_pipeline import validate_chapter
+
+    qt = _qt()
+    root = tmp_path / 'library' / 'unknown-narrator'
+    with _create_book(root, 'Unknown narrator', [('One', 'I waited.')]) as project:
+        chapter = project.chapters()[0]
+        with project.db:
+            project.apply_analysis(chapter.id, 0, len(chapter.text),
+                                   [AnalysisSpan(0, len(chapter.text), 'narrator', '')], [], {})
+            span = project.spans(chapter.id)[0]
+            project.db.execute("UPDATE spans SET segment_type='narration',speaker_id='SYS_NARRATOR',"
+                               "pov_type='first_person',pov_character_id=NULL WHERE id=?", (span.id,))
+        project.set_translation(span.id, 'vi', 'Tôi chờ.')
+        validate_chapter(project, chapter.id)
+    window = _isolated_window(tmp_path, monkeypatch)
+    window.show()
+    try:
+        window._open_project(False, folder=str(root))
+        qt.processEvents()
+        window._refresh_spans()
+        assert window.spans_table.rowCount() == 1
+        assert 'kiểm tra danh tính' in window.spans_table.item(0, 4).text()
+        assert window.spans_table.item(0, 4).toolTip()
+        assert 'first_person' in window.spans_table.item(0, 2).toolTip()
+        assert 'Vai phụ' not in window.spans_table.item(0, 2).text()
+        assert window.project.spans(chapter.id, 'vi')[0].pov_character_id is None
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize('outcome', ['complete', 'pause', 'error'])
+def test_elapsed_timer_ticks_freezes_and_resets_for_worker(tmp_path, monkeypatch, outcome):
+    qt = _qt()
+    window = _isolated_window(tmp_path, monkeypatch)
+    clock = [100.0]
+    release = threading.Event()
+    monkeypatch.setattr(ui, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(ui, '_warn', lambda *_: None)
+
+    def job(progress):
+        release.wait(3)
+        if outcome == 'error':
+            raise ValueError('Local test failure')
+        if outcome == 'pause':
+            raise ui.PausedError()
+
+    window.show()
+    try:
+        assert window.elapsed_lbl.isHidden()
+        window._start_worker(job, lambda _: None, stage='preview')
+        assert window.elapsed_lbl.text() == 'Thời gian: 00:00:00'
+        clock[0] += 3661.9
+        QTest.qWait(350)
+        assert window.elapsed_lbl.isVisible()
+        assert window.elapsed_lbl.text() == 'Thời gian: 01:01:01'
+        assert window.statusBar().rect().contains(window.elapsed_lbl.geometry())
+        if outcome == 'pause':
+            window._request_pause()
+            assert window._elapsed_timer.isActive()
+        release.set()
+        _wait_until(qt, window, lambda: True)
+        assert not window._elapsed_timer.isActive()
+        clock[0] += 10
+        QTest.qWait(300)
+        assert window.elapsed_lbl.text() == 'Thời gian: 01:01:01'
+        assert 'Thời gian: 01:01:01' in window.progress_log.toPlainText()
+        window._start_worker(lambda _: None, lambda _: None, stage='preview')
+        assert window.elapsed_lbl.text() == 'Thời gian: 00:00:00'
+        _wait_until(qt, window, lambda: True)
+        assert not window._elapsed_timer.isActive()
+    finally:
+        release.set()
+        _wait_until(qt, window, lambda: True)
+        window.close()
+
+
+def _emotion_import_window(tmp_path, monkeypatch):
+    _qt()
+    text = "Alice spoke."
+    project = _create_book(tmp_path / "library" / "emotions", "Emotion samples", [("One", text)])
+    chapter = project.chapters()[0]
+    with project.db:
+        project.apply_analysis(chapter.id, 0, len(text), [AnalysisSpan(0, len(text), "character", "Alice")], [], {})
+    role = f"character:{project.characters()[0][0]}"
+    project.set_voice("vi", "narrator", "omnivoice:fixture", "narrator-base", True)
+    project.set_voice("vi", role, "omnivoice:fixture", "selected-base", False)
+    window = _isolated_window(tmp_path, monkeypatch)
+    window.machine.setValue("tts/engine", "omnivoice")
+    model = tmp_path / "model"
+    window.tabs.setCurrentWidget(window.cast_tab)
+    model.mkdir()
+    config = ui.TtsConfig("omnivoice", Path(sys.executable), model, voice_dir=tmp_path / "voices")
+    monkeypatch.setattr(window, "_tts_config", lambda: config)
+    window._set_project(project)
+    voices = [ui.Voice("narrator-base", "Người kể", "vi"), ui.Voice("selected-base", "Alice gốc", "vi")]
+    window._voices_cache["vi"] = voices
+    window._refresh_cast()
+    for row in range(window.cast_table.rowCount()):
+        if window.cast_table.item(row, 0).data(Qt.ItemDataRole.UserRole) == role:
+            window.cast_table.setCurrentCell(row, 0)
+            break
+    return window, project, voices
+
+
+@pytest.mark.parametrize("emotion", ["neutral", "angry", "sad", "happy"])
+def test_import_emotion_sample_uses_selected_base_and_keeps_cast(tmp_path, monkeypatch, emotion):
+    window, project, voices = _emotion_import_window(tmp_path, monkeypatch)
+    before = project.voice_assignments("vi", "omnivoice")
+    reference = tmp_path / "my-reference.wav"
+    transcript = "Đây là đúng lời tôi nói trong bản thu."
+    calls = []
+    opened = []
+    variant = ui.Voice("variant", f"Alice gốc ({emotion})", "vi", preview=reference,
+                       base_voice_id="selected-base", emotion=emotion)
+
+    class Session:
+        def __init__(self, config):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def create_voice(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return variant, reference
+
+        def voices(self, language):
+            return voices + [variant]
+
+    monkeypatch.setattr(ui, "TtsSession", Session)
+    monkeypatch.setattr(ui.QFileDialog, "getOpenFileName", lambda *_: (str(reference), "WAV (*.wav)"))
+    monkeypatch.setattr(ui.QDesktopServices, "openUrl", lambda url: opened.append(Path(url.toLocalFile())) or True)
+
+    def drive(dialog):
+        assert dialog.windowTitle() == "Thêm mẫu cảm xúc"
+        assert "Alice gốc" in [label.text() for label in dialog.findChildren(ui.QLabel)]
+        combo = next(w for w in dialog.findChildren(QComboBox) if w.accessibleName() == "Cảm xúc của bản thu")
+        assert [combo.itemData(i) for i in range(combo.count())] == ["neutral", "angry", "sad", "happy"]
+        text = next(w for w in dialog.findChildren(ui.LineEdit) if w.accessibleName() == "Lời chính xác trong bản thu")
+        assert not text.text()
+        buttons = dialog.findChild(ui.QDialogButtonBox)
+        buttons.button(ui.QDialogButtonBox.StandardButton.Ok).click()
+        assert dialog.result() != ui.QDialog.DialogCode.Accepted
+        text.setText(transcript)
+        combo.setCurrentIndex(combo.findData(emotion))
+        assert text.text() == transcript
+        next(w for w in dialog.findChildren(ui.PushButton) if w.text() == "Chọn WAV…").click()
+        buttons.button(ui.QDialogButtonBox.StandardButton.Ok).click()
+        return dialog.result()
+
+    monkeypatch.setattr(ui.QDialog, "exec", drive)
+    try:
+        assert window.add_emotion_sample_btn.isEnabled()
+        window.add_emotion_sample_btn.click()
+        _wait_until(_qt(), window, lambda: True)
+        assert calls == [((f"Alice gốc ({emotion})", "vi", transcript),
+                          {"reference": str(reference), "base_voice_id": "selected-base", "emotion": emotion})]
+        assert project.voice_assignments("vi", "omnivoice") == before
+        assert window.voice_picker.currentData() == "selected-base"
+        assert window.voice_picker.findData("variant") == -1
+        assert f"{emotion}: {variant.label}" in window.omni_voice_description.text()
+        assert opened == [reference]
+    finally:
+        _wait_until(_qt(), window, lambda: True)
+        window.close()
+
+
+def test_emotion_sample_controls_require_idle_existing_base_omnivoice(tmp_path, monkeypatch):
+    window, project, voices = _emotion_import_window(tmp_path, monkeypatch)
+    variant = ui.Voice("variant", "Alice buồn", "vi", base_voice_id="selected-base", emotion="sad")
+    window._voices_cache["vi"] = voices + [variant, ui.Voice("wrong-language", "English", "en")]
+    window._refresh_cast()
+    busy = [False]
+    monkeypatch.setattr(window, "_busy", lambda: busy[0])
+    try:
+        assert window.add_emotion_sample_btn.isEnabled()
+        assert window.voice_picker.findData("variant") == -1
+        busy[0] = True
+        window._update_controls()
+        assert not window.add_emotion_sample_btn.isEnabled()
+        busy[0] = False
+        window._update_controls()
+        assert window.add_emotion_sample_btn.isEnabled()
+        window.voice_picker.setCurrentIndex(window.voice_picker.findData("wrong-language"))
+        assert not window.add_emotion_sample_btn.isEnabled()
+        window.voice_picker.setCurrentIndex(0)
+        assert not window.add_emotion_sample_btn.isEnabled()
+        window.voice_picker.setCurrentIndex(window.voice_picker.findData("selected-base"))
+        assert window.add_emotion_sample_btn.isEnabled()
+        window._voices_cache["vi"] = [voices[0]]
+        window._refresh_voice_metadata()
+        assert not window.add_emotion_sample_btn.isEnabled()
+        window._voices_cache["vi"] = voices + [variant]
+        item = window.cast_table.item(window.cast_table.currentRow(), 2)
+        item.setData(Qt.ItemDataRole.UserRole, "variant")
+        window._refresh_voice_details()
+        assert not window.add_emotion_sample_btn.isEnabled()
+        item.setData(Qt.ItemDataRole.UserRole, "selected-base")
+        window.machine.setValue("tts/engine", "vieneu")
+        window._update_controls()
+        assert not window.add_emotion_sample_btn.isEnabled()
+        window.machine.setValue("tts/engine", "omnivoice")
+        window.cast_search.setText("no matching role")
+        assert not window.add_emotion_sample_btn.isEnabled()
+    finally:
+        window.close()
+
+
+def test_emotion_sample_dialog_explains_existing_mapping_without_overwrite(tmp_path, monkeypatch):
+    window, project, voices = _emotion_import_window(tmp_path, monkeypatch)
+    variant = ui.Voice("existing-neutral", "Alice calme", "vi", base_voice_id="selected-base", emotion="neutral")
+    window._voices_cache["vi"] = voices + [variant]
+    window._refresh_voice_metadata()
+    submitted = []
+    monkeypatch.setattr(window, "_start_worker", lambda *args, **kwargs: submitted.append(args))
+
+    def drive(dialog):
+        labels = "\n".join(w.text() for w in dialog.findChildren(ui.QLabel))
+        assert "neutral: Alice calme" in labels
+        assert "Không ghi đè" in labels
+        assert "5–10 giây" in labels
+        combo = next(w for w in dialog.findChildren(QComboBox) if w.accessibleName() == "Cảm xúc của bản thu")
+        ok = dialog.findChild(ui.QDialogButtonBox).button(ui.QDialogButtonBox.StandardButton.Ok)
+        assert not ok.isEnabled()
+        combo.setCurrentIndex(combo.findData("sad"))
+        assert ok.isEnabled()
+        combo.setCurrentIndex(combo.findData("neutral"))
+        assert not ok.isEnabled()
+        dialog.reject()
+        return dialog.result()
+
+    monkeypatch.setattr(ui.QDialog, "exec", drive)
+    try:
+        window.add_emotion_sample_btn.click()
+        assert not submitted
+        assert "neutral: Alice calme" in window.omni_voice_description.text()
     finally:
         window.close()

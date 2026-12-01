@@ -156,7 +156,7 @@ def test_v8_migration_preserves_manual_text_voices_receipts_and_retires_only_cle
     audio.write_bytes(b'paid media')
 
     with Project(root) as project:
-        assert project.db.execute('PRAGMA user_version').fetchone() == (9,)
+        assert project.db.execute('PRAGMA user_version').fetchone() == (11,)
         assert project.db.execute('PRAGMA foreign_key_check').fetchall() == []
         assert [(i, name) for i, name, _ in project.characters()] == [
             (1, 'Alice'), (3, 'Student Council President Horikita'), (5, 'Bob')]

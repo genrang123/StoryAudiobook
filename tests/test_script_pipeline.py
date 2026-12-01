@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
 from story_audiobook.backend import UncertainError
-from story_audiobook.chat_client import ChatConfig, ChatError, ChatSchemaError, MAX_SCHEMA_ATTEMPTS
+from story_audiobook.chat_client import ChatConfig, ChatError, MAX_SCHEMA_ATTEMPTS
 from story_audiobook.importers import DraftChapter
 from story_audiobook.registry import internal_id, register_character, registry, resolve_id
 from story_audiobook.script_pipeline import prepare_chapter, validate_chapter, voice_role_for_span
@@ -16,15 +15,28 @@ from story_audiobook.store import AnalysisSpan, Project
 class Endpoint:
     config = ChatConfig('http://127.0.0.1:8765/v1', 'fixture')
 
-    def __init__(self, respond=None):
+    def __init__(self, respond=None, translate=None):
         self.respond = respond
+        self.translate = translate
         self.calls = []
+        self.translations = {}
 
     def complete(self, instruction, payload, schema, *, kind):
         self.calls.append((kind, payload, instruction))
-        if self.respond:
-            return self.respond(kind, payload)
-        return _script(payload) if kind == 'script' else {'mappings': []}
+        if kind == 'script_translation':
+            assert all('text_vi' not in row for row in payload['segments'])
+            assert [row['id'] for row in payload['segments']] == list(range(1, len(payload['segments']) + 1))
+            if self.translate:
+                return self.translate(payload)
+            return {'translations': [{'id': row['id'], 'text_vi': self.translations.get(
+                (row['first'], row['last']), 'Bản dịch.')} for row in payload['segments']]}
+        result = self.respond(kind, payload) if self.respond else (
+            _script(payload) if kind == 'script' else {'mappings': []})
+        if kind == 'script' and 'segments' in result:
+            result = {**result, 'segments': [dict(row) for row in result['segments']]}
+            self.translations = {(row['first'], row['last']): row.pop('text_vi', 'Bản dịch.')
+                                 for row in result['segments']}
+        return result
 
 
 def _create(project: Project, *texts: str) -> None:
@@ -93,7 +105,7 @@ def test_pov_binds_narration_thought_and_dialogue_to_one_voice_without_crowd_cha
         assert roles[-1] == 'crowd'
         assert spans[0].role == 'narrator' and spans[0].character_id == internal_id(project, alice)
         assert len(registry(project)) == 2
-        assert [kind for kind, _, _ in chat.calls] == ['script', 'reconcile']
+        assert [kind for kind, _, _ in chat.calls] == ['script', 'script_translation']
         assert prepare_chapter(project, project.chapters()[0], chat)
         assert len(chat.calls) == 2
 
@@ -111,7 +123,8 @@ def test_segment_pov_changes_and_external_narration_do_not_pick_protagonist(tmp_
             f'character:{internal_id(project, alice)}', f'character:{internal_id(project, bob)}', 'narrator']
 
 
-def test_confirmed_descriptor_alias_survives_reopen_and_next_chapter(tmp_path):
+@pytest.mark.parametrize('aliases', [(), ('Sudou',), ('red-haired boy', 'Sudou')])
+def test_confirmed_descriptor_alias_survives_reopen_and_next_chapter(tmp_path, aliases):
     root = tmp_path / 'book'
     evidence = 'The red-haired boy was Sudou.'
     with Project(root, create=True) as project:
@@ -122,25 +135,115 @@ def test_confirmed_descriptor_alias_survives_reopen_and_next_chapter(tmp_path):
         def respond(kind, payload):
             if kind == 'reconcile':
                 return {'mappings': [_mapping('TEMP_RED_HAIR_BOY', 'merge', sudou, gender='male',
-                                             evidence=[evidence])]}
+                                             evidence=[evidence], aliases=aliases)]}
             return _script(payload, [_segment(last=len(payload['sentences']), kind='dialogue',
                 speaker='TEMP_RED_HAIR_BOY')], [_entity('TEMP_RED_HAIR_BOY', 'red-haired boy', evidence,
                                                        gender='male')])
 
-        assert prepare_chapter(project, project.chapters()[0], Endpoint(respond))
+        endpoint = Endpoint(respond)
+        assert prepare_chapter(project, project.chapters()[0], endpoint)
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation', 'reconcile']
         assert resolve_id(project, 'red-haired boy') == sudou
     with Project(root) as project:
         def next_chapter(kind, payload):
             if kind == 'reconcile':
                 assert not payload['temp_entities']
                 return {'mappings': []}
-            entry = next(row for row in payload['registry'] if row['id'] == sudou)
+            entry = next(row for row in payload['registry'] if row['canonical_name'] == 'Sudou')
             assert 'red-haired boy' in entry['aliases']
-            return _script(payload, [_segment(last=len(payload['sentences']), speaker=sudou, kind='dialogue')])
+            return _script(payload, [_segment(last=len(payload['sentences']), speaker=entry['id'], kind='dialogue')])
 
         assert prepare_chapter(project, project.chapters()[1], Endpoint(next_chapter))
         assert len(registry(project)) == 1
         assert voice_role_for_span(project, project.spans(2, 'vi')[0]) == f'character:{internal_id(project, sudou)}'
+
+
+@pytest.mark.parametrize('fault', ['missing_descriptor', 'wrong_target', 'conflicting_alias', 'rename'])
+def test_known_alias_does_not_allow_temp_merge_without_matching_identity_evidence(tmp_path, fault):
+    source = 'The red-haired boy was Sudou.\nSudou met Bob.'
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, source)
+        with project.db:
+            sudou = register_character(project, 'Sudou', gender='male')
+            bob = register_character(project, 'Bob', gender='male')
+
+        def respond(kind, payload):
+            if kind == 'reconcile':
+                return {'mappings': [_mapping('TEMP_BOY', 'merge',
+                    bob if fault == 'wrong_target' else sudou, gender='male',
+                    name='Bob' if fault == 'rename' else None,
+                    evidence=['Sudou met Bob.'] if fault == 'missing_descriptor' else [source],
+                    aliases=['Sudou', 'Bob'] if fault == 'conflicting_alias' else ['Sudou'])]}
+            return _script(payload, [_segment(last=len(payload['sentences']),
+                kind='dialogue', speaker='TEMP_BOY')], [
+                _entity('TEMP_BOY', 'red-haired boy', source, gender='male')])
+
+        endpoint = Endpoint(respond)
+        with pytest.raises(ValueError) as failure:
+            prepare_chapter(project, project.chapters()[0], endpoint)
+        assert failure.value.code == ('evidence' if fault == 'missing_descriptor' else
+                                      'identity' if fault == 'rename' else 'alias')
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation', 'reconcile']
+        assert resolve_id(project, 'red-haired boy') is None
+        assert len(registry(project)) == 2
+        assert project.status(1, 'reconcile', 'vi') == 'failed'
+
+
+@pytest.mark.parametrize('fault', [None, 'shared_name', 'stale_scan', 'invalid_quote', 'wrong_target', 'missing_descriptor'])
+def test_temp_short_name_uses_verified_chapter_two_prescan_without_guessing(tmp_path, fault):
+    from pathlib import Path
+    from story_audiobook.importers import load_epub
+    from story_audiobook.volume_prescan import prescan_volume
+    from test_volume_prescan import Endpoint as ScanEndpoint, _row, _povs
+
+    source = Path(__file__).resolve().parents[1] / 'example' / 'v1.epub'
+    chapter_two = next(row for row in load_epub(source)[0] if row.title.startswith('Chapter 2:'))
+    quote = 'My name’s Hirata Yousuke.'
+    assert quote in chapter_two.text
+    with Project(tmp_path / 'book', create=True) as project:
+        volume = project.append_volume(source, [chapter_two, DraftChapter('Later', 'Hirata spoke.\nSomeone waited.')])
+        project.allow_endpoint(ScanEndpoint.config.base_url)
+        project.allow_endpoint(Endpoint.config.base_url)
+        scan = ScanEndpoint(lambda payload: {'new_or_updated_characters': [
+            _row('char_hirata', 'Hirata Yousuke', project.chapters()[0].id, quote, gender='male')],
+            'chapter_povs': _povs(payload)})
+        assert prescan_volume(project, volume, scan)
+        hirata = resolve_id(project, 'Hirata Yousuke')
+        with project.db:
+            if fault == 'shared_name':
+                register_character(project, 'Hirata Other', gender='male')
+            elif fault == 'wrong_target':
+                register_character(project, 'Bob', gender='male')
+            elif fault in {'stale_scan', 'invalid_quote'}:
+                saved = json.loads(project.db.execute('SELECT result FROM volume_prescans').fetchone()[0])
+                if fault == 'stale_scan':
+                    project.db.execute("UPDATE volume_prescans SET fingerprint='stale'")
+                else:
+                    saved['new_or_updated_characters'][0]['evidence'][0]['quote'] = 'Hirata Yousuke invented quote.'
+                    project.db.execute('UPDATE volume_prescans SET result=?', (json.dumps(saved),))
+
+        def respond(kind, payload):
+            if kind == 'reconcile':
+                target = next(row['id'] for row in payload['registry']
+                              if row['canonical_name'] == ('Bob' if fault == 'wrong_target' else 'Hirata Yousuke'))
+                return {'mappings': [_mapping('TEMP_HIRATA', 'merge', target, gender='male',
+                    evidence=['Someone waited.' if fault == 'missing_descriptor' else 'Hirata spoke.'])]}
+            return _script(payload, [_segment(1, 2, speaker='TEMP_HIRATA', kind='dialogue')],
+                           [_entity('TEMP_HIRATA', 'Hirata', 'Hirata spoke.', gender='male', name='Hirata')])
+
+        endpoint = Endpoint(respond)
+        if fault:
+            with pytest.raises(ValueError):
+                prepare_chapter(project, project.chapters()[1], endpoint)
+            assert resolve_id(project, 'Hirata') is None
+        else:
+            assert prepare_chapter(project, project.chapters()[1], endpoint)
+            assert resolve_id(project, 'Hirata') == hirata
+            assert project.spans(project.chapters()[1].id, 'vi')[0].speaker_id == hirata
+            blocked = Endpoint(lambda *_: pytest.fail('Must reuse paid output'))
+            assert prepare_chapter(project, project.chapters()[1], blocked)
+            assert not blocked.calls
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation', 'reconcile']
 
 
 def test_temp_promotion_and_gendered_fallback_never_create_descriptor_rows(tmp_path):
@@ -167,7 +270,9 @@ def test_temp_promotion_and_gendered_fallback_never_create_descriptor_rows(tmp_p
                     for sentence in payload['sentences']]
             return _script(payload, rows, entities)
 
-        assert prepare_chapter(project, project.chapters()[0], Endpoint(respond))
+        endpoint = Endpoint(respond)
+        assert prepare_chapter(project, project.chapters()[0], endpoint)
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation', 'reconcile']
         roster = registry(project)
         assert len(roster) == 1 and roster[0]['canonical_name'] == 'Alice'
         assert roster[0]['traits'] == 'Alice'
@@ -184,6 +289,8 @@ def test_invalid_outputs_retry_only_to_bounded_limit(tmp_path, bad):
 
         def respond(kind, payload):
             assert kind == 'script'
+            if 'allowed_fields' in payload:
+                return {'patches': []}
             if bad == 'json':
                 raise ChatError('Chat response content was not valid JSON')
             if bad == 'shape':
@@ -204,45 +311,382 @@ def test_invalid_outputs_retry_only_to_bounded_limit(tmp_path, bad):
         chat = Endpoint(respond)
         with pytest.raises((ChatError, ValueError)):
             prepare_chapter(project, project.chapters()[0], chat)
-        assert len(chat.calls) == MAX_SCHEMA_ATTEMPTS
+        assert len(chat.calls) == (MAX_SCHEMA_ATTEMPTS if bad in {'shape', 'gender', 'undeclared', 'evidence'} else 1)
         assert project.status(1, 'translate', 'vi') != 'done'
         assert project.db.execute("SELECT state FROM work WHERE kind='script'").fetchone() == ('failed',)
         with pytest.raises(ValueError):
             validate_chapter(project, 1)
 
 
-def test_invalid_json_can_recover_before_exhaustion(tmp_path):
-    attempts = 0
+def test_invalid_json_without_paid_candidate_fails_without_resending_source(tmp_path):
     with Project(tmp_path / 'book', create=True) as project:
         _create(project, 'The door opened.')
+        def respond(kind, payload):
+            raise ChatError('Chat response content was not valid JSON')
+        chat = Endpoint(respond)
+        with pytest.raises(ChatError):
+            prepare_chapter(project, project.chapters()[0], chat)
+        assert len(chat.calls) == 1
+
+
+def test_metadata_identity_repair_precedes_translation_and_omits_unaffected_source(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'A boy spoke.\nThe door opened.')
+        def respond(kind, payload):
+            if 'allowed_fields' in payload:
+                assert payload['allowed_fields'] == {'/segments/0/speaker_id': 'BAD'}
+                assert payload['sentences'] == [{'id': 1, 'text': 'A boy spoke.\n'}]
+                assert 'source_text' not in payload
+                assert 'Bản dịch.' not in json.dumps(payload, ensure_ascii=False)
+                return {'patches': [{'path': '/segments/0/speaker_id', 'value': 'n'}]}
+            return _script(payload, [_segment(speaker='BAD'), _segment(2, 2)])
+        chat = Endpoint(respond)
+        assert prepare_chapter(project, project.chapters()[0], chat)
+        assert [kind for kind, _, _ in chat.calls] == ['script', 'script', 'script_translation']
+        assert all(span.translation == 'Bản dịch.' for span in project.spans(1, 'vi'))
+
+
+def test_repair_uncertainty_resumes_saved_candidate(tmp_path):
+    root = tmp_path / 'book'
+    with Project(root, create=True) as project:
+        _create(project, 'A boy spoke.')
+        def respond(kind, payload):
+            if 'allowed_fields' in payload:
+                raise ChatError('Interrupted', uncertain=True)
+            return _script(payload, [_segment(speaker='BAD')])
+        with pytest.raises(UncertainError):
+            prepare_chapter(project, project.chapters()[0], Endpoint(respond))
+        key = tuple(project.db.execute("SELECT chapter,kind,version,unit FROM work WHERE state='uncertain'").fetchone())
+    with Project(root) as project:
+        def repaired(kind, payload):
+            assert 'allowed_fields' in payload
+            return {'patches': [{'path': '/segments/0/speaker_id', 'value': 'n'}]}
+        chat = Endpoint(repaired)
+        chat.config = ChatConfig(Endpoint.config.base_url, 'replacement-model')
+        with pytest.raises(UncertainError):
+            prepare_chapter(project, project.chapters()[0], chat)
+        assert not chat.calls
+        assert prepare_chapter(project, project.chapters()[0], chat, retry_uncertain={key})
+        assert [kind for kind, _, _ in chat.calls] == ['script', 'script_translation']
+
+
+def test_system_listener_uses_targeted_identity_repair(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'A boy spoke.')
+        def respond(kind, payload):
+            if 'allowed_fields' in payload:
+                assert payload['allowed_fields'] == {
+                    '/segments/0/addressee_kind': 'unknown', '/segments/0/addressee_id': 'n'}
+                return {'patches': [{'path': '/segments/0/addressee_kind', 'value': 'unknown'},
+                                    {'path': '/segments/0/addressee_id', 'value': None}]}
+            result = _script(payload)
+            result['segments'][0]['addressee_id'] = 'n'
+            return result
+        chat = Endpoint(respond)
+        assert prepare_chapter(project, project.chapters()[0], chat)
+        assert [kind for kind, _, _ in chat.calls] == ['script', 'script', 'script_translation']
+
+
+@pytest.mark.parametrize('attempt', [1, MAX_SCHEMA_ATTEMPTS, MAX_SCHEMA_ATTEMPTS + 1])
+def test_saved_self_listener_candidate_recovers_without_any_llm_request(tmp_path, attempt):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'Alice spoke to herself.')
+        with project.db:
+            alice = register_character(project, 'Alice')
+        def received(kind, payload):
+            code = next(row['id'] for row in payload['registry'] if row['canonical_name'] == 'Alice')
+            result = _script(payload, [_segment(speaker=code, kind='dialogue', translation='Mình phải đi.')])
+            result['segments'][0].update(addressee_kind='self', addressee_id=None)
+            return result
+        endpoint = Endpoint(received)
+        assert prepare_chapter(project, project.chapters()[0], endpoint)
+        saved = json.loads(project.db.execute('SELECT result FROM script_chunks WHERE unit=0').fetchone()[0])
+        saved['segments'][0]['addressee_id'] = alice
+        with project.script_transaction():
+            project.db.execute("UPDATE script_chunks SET state='failed',result=? WHERE unit=0",
+                               (json.dumps({'_repair_candidate': saved, '_repair_attempt': attempt}),))
+            project.db.execute("UPDATE work SET state='failed' WHERE kind='script'")
+            project.db.execute('DELETE FROM script_chunks WHERE unit < -1')
+            project.db.execute("DELETE FROM work WHERE kind='script_translation' OR (kind='script' AND unit < 0)")
+            project.db.execute("UPDATE chapter_runs SET state='failed'")
+        blocked = Endpoint(lambda *_: pytest.fail('Recovery must not call LLM'))
+        assert prepare_chapter(project, project.chapters()[0], blocked)
+        validate_chapter(project, 1)
+        assert not blocked.calls
+        span, = project.spans(1, 'vi')
+        assert (span.translation, span.addressee_kind, span.addressee_id) == ('Mình phải đi.', 'self', None)
+
+
+@pytest.mark.parametrize('collection', ['temp_entities', 'facts', 'aliases', 'pauses'])
+def test_evidence_repair_at_prepare_seam_only_edits_failed_evidence(tmp_path, collection):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'Alice, the red-haired girl, waited.\nBob opened the door.\nUnrelated weather changed.')
+        with project.db:
+            alice = register_character(project, 'Alice')
 
         def respond(kind, payload):
-            nonlocal attempts
             if kind == 'reconcile':
-                return {'mappings': []}
-            attempts += 1
-            if attempts == 1:
-                raise ChatError('Chat response content was not valid JSON')
-            if attempts == 2:
-                raise ChatSchemaError('at $: missing required keys: segments')
-            return _script(payload)
+                return {'mappings': [_mapping('TEMP_GIRL', 'fallback', 'f')]}
+            if 'allowed_fields' in payload:
+                fields = {'temp_entities': {'sample_context'}, 'facts': {'sentence', 'quote'},
+                          'aliases': {'sentence', 'quote'}, 'pauses': {'sentence', 'after_quote'}}[collection]
+                assert set(payload['allowed_fields']) == {f'/{collection}/0/{field}' for field in fields}
+                assert 'Unrelated weather' not in json.dumps(payload)
+                assert 'text_vi' not in json.dumps(payload)
+                field = 'sample_context' if collection == 'temp_entities' else 'after_quote' if collection == 'pauses' else 'quote'
+                quote = 'Alice, the red-haired girl, waited.' if collection in {'temp_entities', 'aliases'} else 'Bob opened the door.'
+                return {'patches': [{'path': f'/{collection}/0/{field}', 'value': quote}]}
+            code = next(row['id'] for row in payload['registry'] if row['canonical_name'] == 'Alice')
+            segment = _segment(speaker=code, kind='dialogue', translation='Cô ấy chờ đợi.')
+            segment.update(addressee_kind='self', addressee_id=code)
+            result = _script(payload, [segment, _segment(2, 2), _segment(3, 3)])
+            result['facts'] = [{'sentence': 2, 'quote': 'Bob opened the door.', 'kind': 'diễn biến',
+                                'claim': 'Bob opened the door.', 'provenance': 'stated'}]
+            result['aliases'] = [{'sentence': 1, 'quote': 'Alice, the red-haired girl, waited.',
+                                  'alias': 'red-haired girl', 'canonical_id': code}]
+            result['pauses'] = [{'sentence': 2, 'after_quote': 'Bob opened the door.', 'level': 'longer'}]
+            if collection == 'temp_entities':
+                result['temp_entities'] = [_entity('TEMP_GIRL', 'red-haired girl', 'Bob opened the door.')]
+            elif collection == 'aliases':
+                result['aliases'][0]['quote'] = 'Alice'
+            else:
+                result[collection][0]['after_quote' if collection == 'pauses' else 'quote'] = 'Not in the source.'
+            return result
 
         chat = Endpoint(respond)
         assert prepare_chapter(project, project.chapters()[0], chat)
-        assert attempts == 3
-        assert 'Previous response JSON did not match the required schema.' in chat.calls[2][2]
+        assert [kind for kind, _, _ in chat.calls] == ['script', 'script', 'script_translation'] + (
+            ['reconcile'] if collection == 'temp_entities' else [])
+        saved = json.loads(project.db.execute('SELECT result FROM script_chunks WHERE unit=0').fetchone()[0])
+        assert saved['segments'][0]['text_vi'] == 'Cô ấy chờ đợi.'
+        assert saved['segments'][0]['addressee_id'] is None
+        assert saved['segments'][0]['speaker_id'] == alice
+        assert saved['facts'][0]['claim'] == 'Bob opened the door.'
+        assert saved['aliases'][0]['alias'] == 'red-haired girl'
+        assert saved['pauses'][0]['level'] == 'longer'
+
+
+def test_unique_exact_quotes_correct_sentence_anchors_without_ai_repair(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'Alice, the red-haired girl, waited.\nBob opened the door.')
+        with project.db:
+            register_character(project, 'Alice')
+
+        def respond(kind, payload):
+            assert 'allowed_fields' not in payload
+            code = payload['registry'][0]['id']
+            result = _script(payload)
+            result['facts'] = [{'sentence': 1, 'quote': 'Bob opened the door.', 'kind': 'diễn biến',
+                                'claim': 'Bob opened the door.', 'provenance': 'stated'}]
+            result['aliases'] = [{'sentence': 2, 'quote': 'Alice, the red-haired girl, waited.',
+                                  'alias': 'red-haired girl', 'canonical_id': code}]
+            result['pauses'] = [{'sentence': 999, 'after_quote': 'Bob opened the door.', 'level': 'longer'}]
+            return result
+
+        chat = Endpoint(respond)
+        assert prepare_chapter(project, project.chapters()[0], chat)
+        assert [kind for kind, _, _ in chat.calls] == ['script', 'script_translation']
+        saved = json.loads(project.db.execute('SELECT result FROM script_chunks WHERE unit=0').fetchone()[0])
+        assert [saved[key][0]['sentence'] for key in ('facts', 'aliases', 'pauses')] == [2, 1, 2]
+
+
+@pytest.mark.parametrize('listener', ['g', 'SYS_CROWD'])
+def test_group_listener_normalizes_without_ai_or_person_guess(tmp_path, listener):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'The crowd listened.')
+
+        def respond(kind, payload):
+            assert 'allowed_fields' not in payload
+            result = _script(payload)
+            result['segments'][0].update(addressee_kind='group', addressee_id=listener)
+            return result
+
+        chat = Endpoint(respond)
+        assert prepare_chapter(project, project.chapters()[0], chat)
+        span, = project.spans(1, 'vi')
+        assert (span.addressee_kind, span.addressee_id) == ('group', None)
+        assert not registry(project)
+        assert [kind for kind, _, _ in chat.calls] == ['script', 'script_translation']
+
+
+@pytest.mark.parametrize('repair', [True, False])
+def test_other_listener_enum_requires_explicit_valid_patch(tmp_path, repair):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'A boy spoke.')
+
+        def respond(kind, payload):
+            if 'allowed_fields' in payload:
+                assert payload['allowed_fields'] == {'/segments/0/addressee_kind': 'other'}
+                return {'patches': [{'path': '/segments/0/addressee_kind',
+                                     'value': 'unknown' if repair else 'other'}]}
+            result = _script(payload)
+            result['segments'][0]['addressee_kind'] = 'other'
+            return result
+
+        chat = Endpoint(respond)
+        if repair:
+            assert prepare_chapter(project, project.chapters()[0], chat)
+            assert project.spans(1, 'vi')[0].addressee_kind == 'unknown'
+        else:
+            with pytest.raises(ChatError) as failure:
+                prepare_chapter(project, project.chapters()[0], chat)
+            assert 'addressee_kind' in failure.value.schema_detail
+            assert all(kind == 'script' for kind, _, _ in chat.calls)
+
+
+@pytest.mark.parametrize('path', ['/segments/0/text_vi', '/segments/0/first', '/segments/0/speaker_id'])
+def test_prepare_rejects_out_of_allowlist_and_duplicate_patches_without_replay(tmp_path, path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'A boy spoke.')
+
+        def respond(kind, payload):
+            if 'allowed_fields' in payload:
+                patch = {'path': '/segments/0/speaker_id', 'value': 'n'}
+                return {'patches': [patch, {'path': path, 'value': 'changed'}]}
+            return _script(payload, [_segment(speaker='BAD')])
+
+        chat = Endpoint(respond)
+        with pytest.raises(ValueError) as failure:
+            prepare_chapter(project, project.chapters()[0], chat)
+        assert failure.value.path == '/patches/1/path'
+        assert path in str(failure.value)
+        assert len(chat.calls) == 2
+        saved = json.loads(project.db.execute('SELECT result FROM script_chunks WHERE unit=-2').fetchone()[0])
+        assert saved['_repair_candidate']['segments'][0]['speaker_id'] == 'BAD'
+
+
+def test_saved_paid_translation_repairs_evidence_without_retranslating(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'Alice waited.\nBob opened the door.')
+        chat = Endpoint(lambda kind, payload: _script(payload, [
+            _segment(1, 1, translation='Alice đã đợi.'), _segment(2, 2, translation='Bob mở cửa.')]))
+        assert prepare_chapter(project, project.chapters()[0], chat)
+        saved = json.loads(project.db.execute('SELECT result FROM script_chunks WHERE unit=0').fetchone()[0])
+        saved['facts'] = [{'sentence': 2, 'quote': 'invented', 'kind': 'diễn biến',
+                           'claim': 'Bob opened the door.', 'provenance': 'stated'}]
+        saved['pauses'] = [{'sentence': 1, 'after_quote': 'Alice waited.', 'level': 'shorter'}]
+        with project.script_transaction():
+            project.db.execute("UPDATE script_chunks SET state='failed',result=? WHERE unit=0",
+                               (json.dumps({'_repair_candidate': saved, '_repair_attempt': 1}),))
+            project.db.execute("UPDATE work SET state='failed' WHERE kind='script'")
+            project.db.execute('DELETE FROM script_chunks WHERE unit < -1')
+            project.db.execute("DELETE FROM work WHERE kind='script_translation'")
+            project.db.execute("UPDATE chapter_runs SET state='failed'")
+
+        def repair(kind, payload):
+            assert kind == 'script'
+            assert payload['allowed_fields'] == {'/facts/0/sentence': 2, '/facts/0/quote': 'invented'}
+            assert 'text_vi' not in json.dumps(payload)
+            return {'patches': [{'path': '/facts/0/quote', 'value': 'Bob opened the door.'}]}
+
+        recovered = Endpoint(repair)
+        assert prepare_chapter(project, project.chapters()[0], recovered)
+        assert [kind for kind, _, _ in recovered.calls] == ['script']
+        assert [span.translation for span in project.spans(1, 'vi')] == ['Alice đã đợi.', 'Bob mở cửa.']
+        result = json.loads(project.db.execute('SELECT result FROM script_chunks WHERE unit=0').fetchone()[0])
+        assert result['pauses'] == saved['pauses']
+        assert result['facts'][0]['claim'] == saved['facts'][0]['claim']
+
+
+def test_missing_exact_temp_quote_stays_rejected_without_repair_or_replay(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'A boy waited.')
+
+        def respond(kind, payload):
+            assert 'allowed_fields' not in payload
+            return _script(payload, temps=[_entity('TEMP_GIRL', 'red-haired girl', 'An invented girl waited.')])
+
+        chat = Endpoint(respond)
+        with pytest.raises(ValueError) as failure:
+            prepare_chapter(project, project.chapters()[0], chat)
+        assert failure.value.path == '/temp_entities/0/sample_context'
+        assert len(chat.calls) == 1
+
+
+def test_paraphrased_temp_descriptions_recover_in_one_bounded_repair(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'The younger lady appeared to be an office worker.\nAn astonished student spoke.')
+
+        def respond(kind, payload):
+            if kind == 'reconcile':
+                return {'mappings': [_mapping('TEMP_WORKER', 'fallback', 'f'),
+                                     _mapping('TEMP_STUDENT', 'fallback', 'm')]}
+            if 'allowed_fields' in payload:
+                assert set(payload['allowed_fields']) == {'/temp_entities/0/description', '/temp_entities/1/description'}
+                assert 'source_text' not in payload and 'text_vi' not in json.dumps(payload)
+                return {'patches': [{'path': '/temp_entities/0/description', 'value': 'younger lady'},
+                                    {'path': '/temp_entities/1/description', 'value': 'astonished student'}]}
+            return _script(payload, [_segment(1, 1, speaker='TEMP_WORKER', kind='dialogue'),
+                                     _segment(2, 2, speaker='TEMP_STUDENT', kind='dialogue')],
+                           [_entity('TEMP_WORKER', 'Young worker on a bus', payload['sentences'][0]['text'], gender='female'),
+                            _entity('TEMP_STUDENT', 'Unidentified student who speaks', payload['sentences'][1]['text'])])
+
+        chat = Endpoint(respond)
+        assert prepare_chapter(project, project.chapters()[0], chat)
+        assert [kind for kind, _, _ in chat.calls] == ['script', 'script', 'script_translation', 'reconcile']
+        saved = json.loads(project.db.execute('SELECT result FROM script_chunks WHERE unit=0').fetchone()[0])
+        assert [row['description'] for row in saved['temp_entities']] == ['younger lady', 'astonished student']
+
+
+def test_ambiguous_source_match_does_not_guess_sentence(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'Alice waited.\nAlice waited.')
+
+        def respond(kind, payload):
+            if 'allowed_fields' in payload:
+                return {'patches': []}
+            result = _script(payload)
+            result['facts'] = [{'sentence': 999, 'quote': 'Alice waited.', 'kind': 'diễn biến',
+                                'claim': 'Alice waited.', 'provenance': 'stated'}]
+            return result
+
+        chat = Endpoint(respond)
+        with pytest.raises(ValueError) as failure:
+            prepare_chapter(project, project.chapters()[0], chat)
+        assert failure.value.path == '/facts/0/sentence'
+        assert len(chat.calls) == MAX_SCHEMA_ATTEMPTS
+        assert all(kind == 'script' for kind, _, _ in chat.calls)
+
+
+@pytest.mark.parametrize('listener', ['conflicting', 'unknown'])
+def test_self_listener_never_clears_conflicting_or_unknown_id(tmp_path, listener):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'Alice spoke to Bob.')
+        with project.db:
+            register_character(project, 'Alice')
+            register_character(project, 'Bob')
+
+        def respond(kind, payload):
+            if 'allowed_fields' in payload:
+                assert '/segments/0/addressee_id' in payload['allowed_fields']
+                return {'patches': []}
+            codes = {row['canonical_name']: row['id'] for row in payload['registry']}
+            result = _script(payload, [_segment(speaker=codes['Alice'], kind='dialogue')])
+            result['segments'][0].update(addressee_kind='self',
+                addressee_id=codes['Bob'] if listener == 'conflicting' else 'char_UNKNOWN')
+            return result
+
+        chat = Endpoint(respond)
+        with pytest.raises(ValueError):
+            prepare_chapter(project, project.chapters()[0], chat)
+        assert len(chat.calls) == MAX_SCHEMA_ATTEMPTS
+        assert all(kind == 'script' for kind, _, _ in chat.calls)
+
+
+
 
 
 @pytest.mark.parametrize('uncertain_kind', ['script', 'reconcile'])
 def test_uncertain_receipts_require_exact_approval_and_resume_completed_work(tmp_path, uncertain_kind):
     root = tmp_path / uncertain_kind / 'book'
     with Project(root, create=True) as project:
-        _create(project, 'The door opened.')
+        _create(project, 'An unknown voice called.')
 
         def disconnect(kind, payload):
             if kind == uncertain_kind:
                 raise ChatError('Connection interrupted', uncertain=True)
-            return _script(payload)
+            return _script(payload, [_segment(speaker='TEMP_VOICE', kind='dialogue')],
+                           [_entity('TEMP_VOICE', 'unknown voice', 'An unknown voice called.')])
 
         chat = Endpoint(disconnect)
         with pytest.raises(UncertainError):
@@ -253,16 +697,19 @@ def test_uncertain_receipts_require_exact_approval_and_resume_completed_work(tmp
             prepare_chapter(project, project.chapters()[0], chat)
         assert len(chat.calls) == before
     with Project(root) as project:
-        chat = Endpoint()
+        chat = Endpoint(lambda kind, payload: {'mappings': [_mapping('TEMP_VOICE', 'fallback', 'SYS_EXTRA_MALE')]}
+                        if kind == 'reconcile' else _script(payload, [
+                            _segment(speaker='TEMP_VOICE', kind='dialogue')], [
+                            _entity('TEMP_VOICE', 'unknown voice', 'An unknown voice called.')]))
         with pytest.raises(UncertainError):
             prepare_chapter(project, project.chapters()[0], chat, retry_uncertain={(1, 'translate', 'vi', 0)})
         assert not chat.calls
         assert prepare_chapter(project, project.chapters()[0], chat, retry_uncertain={key})
         assert [kind for kind, _, _ in chat.calls] == (
-            ['script', 'reconcile'] if uncertain_kind == 'script' else ['reconcile'])
+            ['script', 'script_translation', 'reconcile'] if uncertain_kind == 'script' else ['reconcile'])
 
 
-def test_pause_resume_uses_1000_to_1500_words_and_previous_250_words(tmp_path):
+def test_pause_resume_sends_whole_chapter_once(tmp_path):
     text = ' '.join(f'word{index}.' for index in range(2600))
     paused = False
     with Project(tmp_path / 'book', create=True) as project:
@@ -281,12 +728,31 @@ def test_pause_resume_uses_1000_to_1500_words_and_previous_250_words(tmp_path):
         resumed = Endpoint()
         assert prepare_chapter(project, project.chapters()[0], resumed)
         script_calls = [payload for kind, payload, _ in first.calls + resumed.calls if kind == 'script']
-        assert len(script_calls) == 2
-        sources = [''.join(sentence['text'] for sentence in payload['sentences']) for payload in script_calls]
-        assert ''.join(sources) == text
-        assert all(1000 <= len(source.split()) <= 1500 for source in sources)
-        assert script_calls[1]['previous_context'].split() == sources[0].split()[-250:]
-        assert script_calls[0]['previous_context'] == ''
+        assert len(script_calls) == 1
+        source = ''.join(sentence['text'] for sentence in script_calls[0]['sentences'])
+        assert source == text
+        assert [kind for kind, _, _ in resumed.calls] == ['script_translation']
+        validate_chapter(project, 1)
+
+
+def test_whole_chapter_replaces_partial_split_receipts(tmp_path):
+    text = ' '.join(f'word{index}.' for index in range(2600))
+    cut = text.index('word1300.')
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, text)
+        with project.db:
+            project.apply_analysis(1, 0, cut, [AnalysisSpan(0, cut, 'narrator', 'SYS_NARRATOR')], [], {})
+            for start, end, state in ((0, cut, 'done'), (cut, len(text), 'failed')):
+                project.db.execute('INSERT INTO script_chunks VALUES (?,?,?,?,?,?,?)',
+                                   (1, 'vi', start, end, 'split-chapter', state, '{}'))
+                project.db.execute('INSERT INTO work VALUES (?,?,?,?,?,?)',
+                                   (1, 'script', 'vi', start, 'split-chapter', state))
+        chat = Endpoint()
+        assert prepare_chapter(project, project.chapters()[0], chat)
+        assert [kind for kind, _, _ in chat.calls] == ['script', 'script_translation']
+        assert ''.join(row['text'] for row in chat.calls[0][1]['sentences']) == text
+        assert ''.join(span.text for span in project.spans(1, 'vi')) == text
+        validate_chapter(project, 1)
 
 
 def test_manual_speaker_listener_translation_and_valid_metadata_survive_force(tmp_path):
@@ -309,7 +775,8 @@ def test_manual_speaker_listener_translation_and_valid_metadata_survive_force(tm
         def respond(kind, payload):
             if kind == 'reconcile':
                 return {'mappings': []}
-            assert payload['manual_context'][0]['speaker_id'] == alice
+            codes = {row['canonical_name']: row['id'] for row in payload['registry']}
+            assert payload['manual_context'][0]['speaker_id'] == codes['Alice']
             return _script(payload, [_segment(sentence['id'], sentence['id'], speaker=bob, kind='dialogue',
                                               listener=alice) for sentence in payload['sentences']])
 
@@ -326,9 +793,11 @@ def test_manual_speaker_listener_translation_and_valid_metadata_survive_force(tm
 def test_unknown_ids_warn_locally_and_incomplete_or_missing_translation_never_render(tmp_path):
     with Project(tmp_path / 'book', create=True) as project:
         _create(project, 'An unknown voice called.')
-        chat = Endpoint(lambda kind, payload: {'mappings': []} if kind == 'reconcile' else _script(
-            payload, [_segment(last=len(payload['sentences']), speaker='char_missing', kind='dialogue')]))
+        chat = Endpoint()
         assert prepare_chapter(project, project.chapters()[0], chat)
+        with project.db:
+            project.db.execute("UPDATE spans SET speaker_id='char_missing' WHERE chapter=1")
+        validate_chapter(project, 1)
         span = project.spans(1, 'vi')[0]
         assert span.speaker_id == 'SYS_EXTRA_MALE'
         assert voice_role_for_span(project, span) == 'extra_male'
@@ -356,3 +825,591 @@ def test_endpoint_consent_is_required_before_any_receipt_or_request(tmp_path):
             prepare_chapter(project, project.chapters()[0], chat)
         assert not chat.calls
         assert not project.db.execute("SELECT 1 FROM work WHERE state='uncertain'").fetchone()
+
+
+def test_no_temp_uses_local_completion_sentinel_and_cached_script(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'The door opened.')
+        chat = Endpoint(lambda kind, payload: _script(payload) if kind == 'script' else
+                        pytest.fail('No TEMP may send a reconciliation request.'))
+        chapter = project.chapters()[0]
+        assert prepare_chapter(project, chapter, chat)
+        sentinel = project.db.execute('''SELECT state,result FROM script_chunks
+            WHERE chapter=? AND version='vi' AND unit=-1''', (chapter.id,)).fetchone()
+        assert sentinel[0] == 'done' and json.loads(sentinel[1]) == {'mappings': []}
+        assert project.status(chapter.id, 'reconcile', 'vi') == 'done'
+        validate_chapter(project, chapter.id)
+        assert prepare_chapter(project, chapter, chat)
+        assert [kind for kind, _, _ in chat.calls] == ['script', 'script_translation']
+
+
+def test_prescanned_pov_omitted_on_wire_preserves_manual_rows(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'Keep this.\nI remembered.\nI spoke.')
+        with project.db:
+            alice = register_character(project, 'Alice')
+            bob = register_character(project, 'Bob')
+            chapter = project.chapters()[0]
+            end = chapter.text.index('I remembered.')
+            project.apply_analysis(chapter.id, 0, len(chapter.text), [
+                AnalysisSpan(0, end, 'character', bob),
+                AnalysisSpan(end, len(chapter.text), 'narrator', 'SYS_NARRATOR')], [], {})
+            manual = project.spans(chapter.id)[0]
+            project.db.execute('''UPDATE spans SET manual=1,segment_type='dialogue',speaker_id=?,
+                pov_type='third_person',pov_character_id=NULL WHERE id=?''', (bob, manual.id))
+            project.db.execute('INSERT INTO chapter_povs VALUES (?,?,?)', (chapter.id, 'first_person', alice))
+        project.set_translation(manual.id, 'vi', 'Giữ nguyên.')
+
+        def respond(kind, payload):
+            assert kind == 'script'
+            codes = {row['canonical_name']: row['id'] for row in payload['registry']}
+            assert (payload['pov_type'], payload['pov_character_id']) == ('first_person', codes['Alice'])
+            return {'segments': [
+                {'first': 1, 'last': 1, 'speaker_id': codes['Alice'], 'type': 'dialogue', 'text_vi': 'Tôi nói.'},
+                {'first': 2, 'last': 2, 'speaker_id': 'n', 'type': 'inner_thought', 'text_vi': 'Tôi nhớ lại.'},
+                {'first': 3, 'last': 3, 'speaker_id': codes['Alice'], 'type': 'dialogue', 'text_vi': 'Tôi nói.'}],
+                'temp_entities': []}
+
+        assert prepare_chapter(project, chapter, Endpoint(respond), force=True)
+        spans = project.spans(chapter.id, 'vi')
+        assert (spans[0].id, spans[0].speaker_id, spans[0].translation, spans[0].pov_type) == (
+            manual.id, bob, 'Giữ nguyên.', 'third_person')
+        assert [voice_role_for_span(project, span) for span in spans[1:]] == [
+            f'character:{internal_id(project, alice)}'] * 2
+
+
+def test_shared_alias_never_silently_merges_different_promotions(tmp_path):
+    text = 'The red-haired boy was Charlie.\nCharlie spoke.'
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, text)
+        with project.db:
+            alice = register_character(project, 'Alice', aliases=['red-haired boy'])
+        def respond(kind, payload):
+            if kind == 'reconcile':
+                return {'mappings': [_mapping('TEMP_CHARLIE', 'promote', name='Charlie',
+                    evidence=['The red-haired boy was Charlie.', 'Charlie spoke.'])]}
+            return _script(payload, [_segment(last=len(payload['sentences']),
+                speaker='TEMP_CHARLIE', kind='dialogue')], [_entity('TEMP_CHARLIE', 'red-haired boy',
+                    'The red-haired boy was Charlie.', name='Charlie')])
+        with pytest.raises(ValueError, match='xung đột'):
+            prepare_chapter(project, project.chapters()[0], Endpoint(respond))
+        assert resolve_id(project, 'red-haired boy') == alice
+        assert resolve_id(project, 'Charlie') is None
+        assert len(registry(project)) == 1
+
+
+@pytest.mark.parametrize('fixed', [False, True])
+def test_compact_script_persists_complete_translation_and_reconciles_real_ids(tmp_path, fixed):
+    text = ('Alice also called Red waited.\nAlice told Bob to wait.\nI must go.\n'
+            'The red-haired boy was Bob.\nBob told Alice yes.\nBob called to everyone.')
+    translations = ['Alice, còn gọi là Red, chờ đợi.', 'Bob, cậu đợi đã.', 'Mình phải đi.',
+                    'Cậu bé tóc đỏ là Bob.', 'Ừ, Alice.', 'Mọi người, đợi đã!']
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, text)
+        with project.db:
+            alice = register_character(project, 'Alice', gender='female')
+            bob = register_character(project, 'Bob', gender='male')
+            if fixed:
+                project.db.execute('INSERT INTO chapter_povs VALUES (?,?,?)', (1, 'first_person', alice))
+
+        def respond(kind, payload):
+            codes = {row['canonical_name']: row['id'] for row in payload['registry']}
+            assert all(code.startswith('c') and not code.startswith('char_') for code in codes.values())
+            if kind == 'reconcile':
+                assert payload['segments'][3]['speaker_id'] == 'TEMP_BOY'
+                assert payload['segments'][1]['addressee_id'] == codes['Bob']
+                return {'mappings': [_mapping('TEMP_BOY', 'merge', codes['Bob'], gender='male',
+                    evidence=['The red-haired boy was Bob.'], aliases=['red-haired boy'])]}
+            rows = []
+            specifications = [('narration', 'n', None), ('dialogue', codes['Alice'], codes['Bob']),
+                              ('inner_thought', codes['Alice'], None), ('dialogue', 'TEMP_BOY', None),
+                              ('dialogue', codes['Bob'], codes['Alice']), ('dialogue', codes['Bob'], None)]
+            for sid, (segment_type, speaker, listener) in enumerate(specifications, 1):
+                row = {'first': sid, 'last': sid, 'type': segment_type, 'speaker_id': speaker,
+                       'text_vi': translations[sid - 1]}
+                if sid == 2:
+                    row['emotion'] = 'anxious'
+                if listener:
+                    row.update(addressee_kind='character', addressee_id=listener)
+                elif sid == 6:
+                    row.update(addressee_kind='group', addressee_id=None)
+                if not fixed:
+                    row.update(pov_type='first_person' if sid <= 3 else 'third_person',
+                               pov_character_id=codes['Alice'] if sid <= 3 else None)
+                rows.append(row)
+            result = {'segments': rows, 'temp_entities': [
+                _entity('TEMP_BOY', 'red-haired boy', 'The red-haired boy was Bob.', gender='male')],
+                'facts': [{'sentence': 4, 'quote': 'The red-haired boy was Bob.', 'kind': 'nhân vật',
+                           'claim': 'Cậu bé tóc đỏ là Bob.', 'provenance': 'stated'}],
+                'aliases': [{'sentence': 1, 'quote': 'Alice also called Red waited.',
+                             'alias': 'Red', 'canonical_id': codes['Alice']}],
+                'pauses': [{'sentence': 3, 'after_quote': 'I must go.', 'level': 'longer'}]}
+            if not fixed:
+                result.update(pov_type='first_person', pov_character_id=codes['Alice'])
+            return result
+
+        endpoint = Endpoint(respond)
+        assert prepare_chapter(project, project.chapters()[0], endpoint)
+        validate_chapter(project, 1)
+        spans = project.spans(1, 'vi')
+        assert [span.translation for span in spans] == translations
+        assert [span.speaker_id for span in spans][1:] == [alice, alice, bob, bob, bob]
+        assert spans[1].emotion == 'anxious'
+        assert [spans[i].addressee_id for i in (1, 4)] == [internal_id(project, bob), internal_id(project, alice)]
+        assert spans[5].addressee_kind == 'group'
+        assert spans[2].pov_character_id == alice and spans[2].segment_type == 'inner_thought'
+        assert resolve_id(project, 'Red') == alice and resolve_id(project, 'red-haired boy') == bob
+        assert project.reading_pauses(1, 'original') == {(spans[2].start, len('I must go.')): 'longer'}
+        receipts = [json.loads(row[0]) for row in project.db.execute('SELECT result FROM script_chunks')]
+        stored = next(row for row in receipts if 'segments' in row)
+        assert stored['segments'][1]['speaker_id'] == alice
+        assert stored['segments'][1]['addressee_id'] == bob
+        assert stored['segments'][0]['emotion'] == 'neutral'
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation', 'reconcile']
+
+
+@pytest.mark.parametrize('fault,code', [
+    ('missing', 'coverage'), ('duplicate', 'coverage'), ('reversed', 'coverage'),
+    ('protected', 'protected_boundary'), ('temp', 'evidence'), ('undeclared', 'temp_identity'),
+    ('listener', 'addressee'), ('unknown', 'identity'), ('conflict', 'pov'),
+    ('listener_pair', 'addressee'), ('listener_noncharacter', 'addressee'),
+])
+def test_compact_invalid_semantics_never_persist_translation(tmp_path, fault, code):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'Alice waited.\nBob spoke.')
+        with project.db:
+            alice = register_character(project, 'Alice')
+            project.db.execute('INSERT INTO chapter_povs VALUES (?,?,?)', (1, 'first_person', alice))
+            if fault == 'protected':
+                project.apply_analysis(1, 0, len(project.chapters()[0].text), [
+                    AnalysisSpan(0, len('Alice waited.\n'), 'narrator', 'SYS_NARRATOR'),
+                    AnalysisSpan(len('Alice waited.\n'), len(project.chapters()[0].text), 'narrator', 'SYS_NARRATOR')], [], {})
+                project.set_translation(project.spans(1)[0].id, 'vi', 'Giữ bản sửa tay.')
+
+        def respond(kind, payload):
+            assert kind == 'script'
+            if 'allowed_fields' in payload:
+                return {'patches': []}
+            rows = [{'first': sid, 'last': sid, 'type': 'dialogue', 'speaker_id': 'n', 'text_vi': 'Bản dịch.'}
+                    for sid in (1, 2)]
+            result = {'segments': rows, 'temp_entities': []}
+            if fault == 'missing':
+                rows.pop()
+            elif fault == 'duplicate':
+                rows[1]['first'] = 1
+            elif fault == 'reversed':
+                rows.reverse()
+            elif fault == 'protected':
+                rows[:] = [{**rows[0], 'last': 2}]
+            elif fault == 'temp':
+                rows[0]['speaker_id'] = 'TEMP_BOY'
+                result['temp_entities'] = [_entity('TEMP_BOY', 'boy', 'invented source')]
+            elif fault == 'undeclared':
+                rows[0]['speaker_id'] = 'TEMP_MISSING'
+            elif fault == 'listener_pair':
+                rows[0].update(addressee_kind='character', addressee_id=None)
+            elif fault == 'listener_noncharacter':
+                code = next(row['id'] for row in payload['registry'] if row['canonical_name'] == 'Alice')
+                rows[0].update(addressee_kind='unknown', addressee_id=code)
+            elif fault == 'listener':
+                rows[0]['addressee_kind'] = 'character'
+            elif fault == 'unknown':
+                rows[0]['speaker_id'] = 'c99'
+            elif fault == 'conflict':
+                rows[0].update(pov_type='third_person', pov_character_id=None)
+            return result
+
+        endpoint = Endpoint(respond)
+        with pytest.raises(ValueError) as failure:
+            prepare_chapter(project, project.chapters()[0], endpoint, force=True)
+        assert failure.value.code == code
+        assert len(endpoint.calls) == (MAX_SCHEMA_ATTEMPTS if fault in {
+            'unknown', 'undeclared', 'listener', 'listener_pair', 'listener_noncharacter'} else 1)
+        assert [span.translation for span in project.spans(1, 'vi')] == (
+            ['Giữ bản sửa tay.', None] if fault == 'protected' else [])
+        assert not project.db.execute("SELECT 1 FROM script_chunks WHERE state='done'").fetchone()
+
+
+def test_legacy_full_receipt_resumes_without_codebook_or_resending_paid_chunk(tmp_path):
+    root = tmp_path / 'book'
+    paused = False
+    with Project(root, create=True) as project:
+        _create(project, 'The red-haired boy was Bob.')
+        with project.db:
+            bob = register_character(project, 'Bob', gender='male')
+        def legacy_reply(kind, payload):
+            assert kind == 'script'
+            return _script(payload, [_segment(speaker='TEMP_BOY', kind='dialogue', listener=bob)], [
+                _entity('TEMP_BOY', 'red-haired boy', 'The red-haired boy was Bob.', gender='male')])
+        def paid_translation(payload):
+            nonlocal paused
+            paused = True
+            return {'translations': [{'id': row['id'], 'text_vi': 'Bản dịch đã trả tiền.'}
+                                     for row in payload['segments']]}
+        assert not prepare_chapter(project, project.chapters()[0], Endpoint(
+            legacy_reply, translate=paid_translation), pause=lambda: paused)
+        receipt = project.db.execute('SELECT fingerprint,result FROM script_chunks WHERE unit=0').fetchone()
+        assert json.loads(receipt[1])['segments'][0]['addressee_id'] == bob
+        with project.db:
+            project.db.execute('DELETE FROM script_chunks WHERE unit < -1')
+            project.db.execute("DELETE FROM work WHERE kind='script_translation' OR (kind='script' AND unit < 0)")
+        with project.db:
+            register_character(project, 'Alice')
+    with Project(root) as project:
+        def finish(kind, payload):
+            assert kind == 'reconcile'
+            code = next(row['id'] for row in payload['registry'] if row['canonical_name'] == 'Bob')
+            return {'mappings': [_mapping('TEMP_BOY', 'merge', code, gender='male',
+                evidence=['The red-haired boy was Bob.'])]}
+        endpoint = Endpoint(finish)
+        assert prepare_chapter(project, project.chapters()[0], endpoint)
+        assert [kind for kind, _, _ in endpoint.calls] == ['reconcile']
+        assert project.spans(1, 'vi')[0].speaker_id == bob
+        assert project.spans(1, 'vi')[0].translation == 'Bản dịch đã trả tiền.'
+        assert project.db.execute('SELECT fingerprint FROM script_chunks WHERE unit=0').fetchone()[0] == receipt[0]
+        offline = Endpoint(lambda *_: pytest.fail('Completed receipts must not require paid replay.'))
+        assert prepare_chapter(project, project.chapters()[0], offline)
+
+
+@pytest.mark.parametrize('uncertain', [False, True])
+def test_translation_failure_resumes_confirmed_metadata_without_resending_segmentation(tmp_path, uncertain):
+    root = tmp_path / 'book'
+    with Project(root, create=True) as project:
+        _create(project, 'One.\nTwo.')
+        def translate(payload):
+            assert [(row['id'], row['first'], row['last']) for row in payload['segments']] == [(1, 1, 1), (2, 2, 2)]
+            raise ChatError('Translation interrupted', uncertain=uncertain)
+        endpoint = Endpoint(lambda kind, payload: _script(payload, [_segment(), _segment(2, 2)]),
+                            translate=translate)
+        with pytest.raises(UncertainError if uncertain else ChatError):
+            prepare_chapter(project, project.chapters()[0], endpoint)
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation']
+        assert not project.spans(1, 'vi')
+        metadata = project.db.execute('SELECT result FROM script_chunks WHERE unit=-2').fetchone()[0]
+        assert all('text_vi' not in row for row in json.loads(metadata)['segments'])
+        keys = {tuple(row) for row in project.db.execute(
+            "SELECT chapter,kind,version,unit FROM work WHERE state='uncertain'")}
+        assert keys == ({(1, 'script_translation', 'vi', 0)} if uncertain else set())
+    with Project(root) as project:
+        endpoint = Endpoint(lambda *_: pytest.fail('Confirmed metadata must not be regenerated'),
+            translate=lambda payload: {'translations': [
+                {'id': 1, 'text_vi': 'Một.'}, {'id': 2, 'text_vi': 'Hai.'}]})
+        if uncertain:
+            with pytest.raises(UncertainError):
+                prepare_chapter(project, project.chapters()[0], endpoint)
+            assert not endpoint.calls
+        assert prepare_chapter(project, project.chapters()[0], endpoint, retry_uncertain=keys)
+        assert [kind for kind, _, _ in endpoint.calls] == ['script_translation']
+        assert [span.translation for span in project.spans(1, 'vi')] == ['Một.', 'Hai.']
+        assert project.db.execute('SELECT result FROM script_chunks WHERE unit=-2').fetchone()[0] == metadata
+
+
+@pytest.mark.parametrize('fault', ['changed_id', 'missing_id', 'duplicate_id', 'metadata_edit', 'blank'])
+def test_translation_response_cannot_change_confirmed_metadata_or_segment_ids(tmp_path, fault):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'One.\nTwo.')
+        def translate(payload):
+            rows = [{'id': 1, 'text_vi': 'Một.'}, {'id': 2, 'text_vi': 'Hai.'}]
+            if fault == 'changed_id':
+                rows[1]['id'] = 3
+            elif fault == 'missing_id':
+                rows.pop()
+            elif fault == 'duplicate_id':
+                rows[1]['id'] = 1
+            elif fault == 'metadata_edit':
+                rows[0]['speaker_id'] = 'm'
+            else:
+                rows[0]['text_vi'] = ' '
+            return {'translations': rows}
+        endpoint = Endpoint(lambda kind, payload: _script(payload, [_segment(), _segment(2, 2)]),
+                            translate=translate)
+        with pytest.raises((ChatError, ValueError)):
+            prepare_chapter(project, project.chapters()[0], endpoint)
+        assert [kind for kind, _, _ in endpoint.calls].count('script') == 1
+        assert all(kind == 'script_translation' for kind, _, _ in endpoint.calls[1:])
+        assert not project.spans(1, 'vi')
+        assert project.status(1, 'translate', 'vi') != 'done'
+
+
+@pytest.mark.parametrize('resume', [False, True])
+def test_sentence_translations_merge_into_confirmed_segments_without_paid_replay(tmp_path, monkeypatch, resume):
+    from story_audiobook import script_pipeline
+
+    root = tmp_path / 'book'
+    translations = ['Một.\n\n', 'Hai.', 'Ba.', ' Bốn.']
+    parse = script_pipeline._translated_result
+    with Project(root, create=True) as project:
+        _create(project, 'One.\nTwo.\nThree.\nFour.')
+        with project.script_transaction():
+            alice = register_character(project, 'Alice')
+        def respond(kind, payload):
+            return _script(payload, [_segment(1, 2, speaker=alice, kind='dialogue', listener=alice),
+                                     _segment(3, 4)])
+        endpoint = Endpoint(respond, translate=lambda payload: {'translations': [
+            {'id': index, 'text_vi': text} for index, text in enumerate(translations, 1)]})
+        if resume:
+            def old_parser(raw, metadata):
+                raise script_pipeline._InvalidScript('Old segment-only validation', 'translation')
+            monkeypatch.setattr(script_pipeline, '_translated_result', old_parser)
+            with pytest.raises(ValueError, match='Old segment-only'):
+                prepare_chapter(project, project.chapters()[0], endpoint)
+            monkeypatch.setattr(script_pipeline, '_translated_result', parse)
+            assert not project.spans(1, 'vi')
+        else:
+            assert prepare_chapter(project, project.chapters()[0], endpoint)
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation']
+        metadata = project.db.execute('SELECT result FROM script_chunks WHERE unit=-2').fetchone()[0]
+    with Project(root) as project:
+        endpoint = Endpoint(lambda *_: pytest.fail('Must reuse paid output'),
+                            translate=lambda _: pytest.fail('Must not translate again'))
+        assert prepare_chapter(project, project.chapters()[0], endpoint)
+        assert not endpoint.calls
+        spans = project.spans(1, 'vi')
+        assert [span.translation for span in spans] == ['Một.\n\nHai.', 'Ba. Bốn.']
+        assert spans[0].speaker_id == alice and spans[0].addressee_id == internal_id(project, alice)
+        assert spans[1].speaker_id == 'SYS_NARRATOR'
+        receipt = json.loads(project.db.execute('SELECT result FROM script_chunks WHERE unit=0').fetchone()[0])
+        saved = json.loads(metadata)
+        assert [{key: value for key, value in row.items() if key != 'text_vi'}
+                for row in receipt['segments']] == saved['segments']
+        assert project.status(1, 'translate', 'vi') == 'done'
+
+
+@pytest.mark.parametrize('fault', ['missing', 'duplicate', 'reordered', 'extra', 'blank'])
+def test_invalid_sentence_translation_coverage_is_not_guessed_or_persisted(tmp_path, fault):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'One.\nTwo.\nThree.\nFour.')
+        def translate(payload):
+            rows = [{'id': index, 'text_vi': f'Câu {index}.'} for index in range(1, 5)]
+            if fault == 'missing':
+                rows.pop()
+            elif fault == 'duplicate':
+                rows[-1]['id'] = 3
+            elif fault == 'reordered':
+                rows[0], rows[1] = rows[1], rows[0]
+            elif fault == 'extra':
+                rows.append({'id': 5, 'text_vi': 'Thừa.'})
+            else:
+                rows[2]['text_vi'] = ' \n '
+            return {'translations': rows}
+        endpoint = Endpoint(lambda kind, payload: _script(payload, [_segment(1, 2), _segment(3, 4)]),
+                            translate=translate)
+        with pytest.raises(ValueError):
+            prepare_chapter(project, project.chapters()[0], endpoint)
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation']
+        assert not project.spans(1, 'vi')
+        assert project.status(1, 'translate', 'vi') != 'done'
+
+
+@pytest.mark.parametrize('listener_kind,listener_id', [('character', None), ('unknown', 'c1')])
+def test_listener_pair_repair_changes_only_metadata_before_translation(tmp_path, listener_kind, listener_id):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'Alice spoke.')
+        with project.db:
+            alice = register_character(project, 'Alice')
+        def respond(kind, payload):
+            assert kind == 'script'
+            if 'allowed_fields' in payload:
+                assert payload['allowed_fields'] == {'/segments/0/addressee_kind': listener_kind,
+                                                      '/segments/0/addressee_id': listener_id}
+                assert 'text_vi' not in json.dumps(payload)
+                return {'patches': [{'path': '/segments/0/addressee_kind', 'value': 'character'},
+                                    {'path': '/segments/0/addressee_id', 'value': 'c1'}]}
+            result = _script(payload, [_segment(kind='dialogue', speaker=alice)])
+            result['segments'][0].update(addressee_kind=listener_kind, addressee_id=listener_id)
+            return result
+        def translate(payload):
+            segment, = payload['segments']
+            assert (segment['addressee_kind'], segment['addressee_id']) == ('character', 'c1')
+            return {'translations': [{'id': 1, 'text_vi': 'Alice, đợi đã.'}]}
+        endpoint = Endpoint(respond, translate=translate)
+        assert prepare_chapter(project, project.chapters()[0], endpoint)
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script', 'script_translation']
+        span, = project.spans(1, 'vi')
+        assert (span.translation, span.addressee_kind, span.addressee_id) == (
+            'Alice, đợi đã.', 'character', internal_id(project, alice))
+
+
+def test_legacy_paid_candidate_repairs_metadata_without_regenerating_translation(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'A voice called.')
+        assert prepare_chapter(project, project.chapters()[0], Endpoint(lambda kind, payload: _script(
+            payload, [_segment(translation='Bản dịch đã thanh toán.')])))
+        saved = json.loads(project.db.execute('SELECT result FROM script_chunks WHERE unit=0').fetchone()[0])
+        saved['segments'][0]['speaker_id'] = 'BAD'
+        with project.script_transaction():
+            project.db.execute("UPDATE script_chunks SET state='failed',result=? WHERE unit=0",
+                (json.dumps({'_repair_candidate': saved, '_repair_attempt': 1}),))
+            project.db.execute('DELETE FROM script_chunks WHERE unit < 0')
+            project.db.execute("DELETE FROM work WHERE kind!='script'")
+            project.db.execute("UPDATE work SET state='failed' WHERE kind='script'")
+            project.db.execute("UPDATE chapter_runs SET state='failed'")
+        def repair(kind, payload):
+            assert kind == 'script'
+            assert payload['allowed_fields'] == {'/segments/0/speaker_id': 'BAD'}
+            assert 'Bản dịch đã thanh toán.' not in json.dumps(payload, ensure_ascii=False)
+            return {'patches': [{'path': '/segments/0/speaker_id', 'value': 'n'}]}
+        endpoint = Endpoint(repair, translate=lambda _: pytest.fail('Legacy paid text must not be translated again'))
+        assert prepare_chapter(project, project.chapters()[0], endpoint)
+        assert [kind for kind, _, _ in endpoint.calls] == ['script']
+        span, = project.spans(1, 'vi')
+        assert span.translation == 'Bản dịch đã thanh toán.' and span.speaker_id == 'SYS_NARRATOR'
+
+
+@pytest.mark.parametrize('fixed', [False, True])
+@pytest.mark.parametrize('pause_stage', ['metadata', 'translation'])
+def test_unresolved_first_person_survives_pause_reopen_without_paid_replay(tmp_path, fixed, pause_stage):
+    root = tmp_path / 'book'
+    paused = False
+    unresolved = {'pov_type': 'first_person', 'pov_character_id': None}
+    with Project(root, create=True) as project:
+        _create(project, 'I waited.\nI must go.\nAlice called.\nThey shouted.')
+        with project.db:
+            alice = register_character(project, 'Alice', gender='female')
+            if fixed:
+                project.db.execute('INSERT INTO chapter_povs VALUES (?,?,?)', (1, 'first_person', None))
+        project.set_voice('vi', f'character:{internal_id(project, alice)}', 'kokoro:fixture', 'saved', locked=True)
+
+        def respond(kind, payload):
+            nonlocal paused
+            assert kind == 'script' and 'allowed_fields' not in payload
+            if fixed:
+                assert (payload['pov_type'], payload['pov_character_id']) == ('first_person', None)
+            code = next(row['id'] for row in payload['registry'] if row['canonical_name'] == 'Alice')
+            rows = [dict(_segment(1, 1, speaker=code), **unresolved),
+                    dict(_segment(2, 2, speaker=code, kind='inner_thought'), **unresolved),
+                    dict(_segment(3, 3, speaker=code, kind='dialogue'), **unresolved),
+                    dict(_segment(4, 4, speaker='g', kind='dialogue'), **unresolved)]
+            if fixed:
+                for row in rows:
+                    del row['pov_type'], row['pov_character_id']
+            result = _script(payload, rows)
+            if fixed:
+                del result['pov_type'], result['pov_character_id']
+            else:
+                result.update(unresolved)
+            paused = pause_stage == 'metadata'
+            return result
+
+        def translate(payload):
+            nonlocal paused
+            assert all((row['pov_type'], row['pov_character_id']) == ('first_person', None)
+                       for row in payload['segments'])
+            assert [row['speaker_id'] for row in payload['segments']] == ['n', 'n', 'c1', 'g']
+            paused = pause_stage == 'translation'
+            return {'translations': [{'id': index, 'text_vi': text} for index, text in enumerate(
+                ['Tôi đợi.', 'Mình phải đi.', 'Alice gọi.', 'Họ hét lên.'], 1)]}
+
+        first = Endpoint(respond, translate=translate)
+        assert not prepare_chapter(project, project.chapters()[0], first, pause=lambda: paused)
+        metadata = project.db.execute('SELECT result FROM script_chunks WHERE unit=-2').fetchone()[0]
+        receipt = project.db.execute('SELECT result FROM script_chunks WHERE unit=0').fetchone()
+    with Project(root) as project:
+        resumed = Endpoint(lambda *_: pytest.fail('Paid metadata must not be repaired or regenerated'),
+                           translate=lambda payload: {'translations': [
+                               {'id': index, 'text_vi': text} for index, text in enumerate(
+                                   ['Tôi đợi.', 'Mình phải đi.', 'Alice gọi.', 'Họ hét lên.'], 1)]})
+        chapter = project.chapters()[0]
+        assert prepare_chapter(project, chapter, resumed)
+        validate_chapter(project, chapter.id)
+        spans = project.spans(chapter.id, 'vi')
+        assert [(span.pov_type, span.pov_character_id) for span in spans] == [('first_person', None)] * 4
+        assert [span.speaker_id for span in spans] == ['SYS_NARRATOR', 'SYS_NARRATOR', alice, 'SYS_CROWD']
+        assert [voice_role_for_span(project, span) for span in spans] == ['narrator', 'narrator', 'character:1', 'crowd']
+        assert [span.translation for span in spans] == ['Tôi đợi.', 'Mình phải đi.', 'Alice gọi.', 'Họ hét lên.']
+        assert len(registry(project)) == 1
+        assert project.voice_assignments('vi', 'kokoro')['character:1'] == ('kokoro:fixture', 'saved', True)
+        assert project.db.execute("SELECT DISTINCT code FROM script_warnings WHERE chapter=1").fetchall() == [('unresolved_pov',)]
+        assert project.db.execute('SELECT result FROM script_chunks WHERE unit=-2').fetchone()[0] == metadata
+        if receipt:
+            assert project.db.execute('SELECT result FROM script_chunks WHERE unit=0').fetchone() == receipt
+        assert [kind for kind, _, _ in first.calls + resumed.calls] == ['script', 'script_translation']
+        assert prepare_chapter(project, chapter, resumed)
+        assert len(resumed.calls) == (1 if pause_stage == 'metadata' else 0)
+
+
+def test_unresolved_chapters_do_not_inherit_later_named_or_external_pov(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'I waited.', 'I ran.', 'My name is Alice.', 'Alice waited.')
+        with project.db:
+            alice = register_character(project, 'Alice', gender='female')
+            project.db.executemany('INSERT INTO chapter_povs VALUES (?,?,?)', [
+                (1, 'first_person', None), (2, 'first_person', None),
+                (3, 'first_person', alice), (4, 'third_person', None)])
+        endpoint = Endpoint(lambda kind, payload: {'segments': [
+            {'first': 1, 'last': 1, 'type': 'narration', 'speaker_id': 'n'}], 'temp_entities': []})
+        for chapter in project.chapters():
+            assert prepare_chapter(project, chapter, endpoint)
+        spans = [project.spans(chapter.id, 'vi')[0] for chapter in project.chapters()]
+        assert [(span.pov_type, span.pov_character_id) for span in spans] == [
+            ('first_person', None), ('first_person', None), ('first_person', alice), ('third_person', None)]
+        assert [voice_role_for_span(project, span) for span in spans] == [
+            'narrator', 'narrator', 'character:1', 'narrator']
+        assert [row[0] for row in project.db.execute('SELECT DISTINCT chapter FROM script_warnings ORDER BY chapter')] == [1, 2]
+        assert len(registry(project)) == 1
+
+
+@pytest.mark.parametrize('fallback', ['SYS_EXTRA_MALE', 'SYS_EXTRA_FEMALE', 'SYS_CROWD'])
+def test_temp_pov_extra_fallback_retains_unresolved_narration_not_extra_dialogue(tmp_path, fallback):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'I am a traveler.\nI wondered.\nThe traveler called.')
+        def respond(kind, payload):
+            if kind == 'reconcile':
+                return {'mappings': [_mapping('TEMP_TRAVELER', 'fallback', fallback,
+                    gender='female' if fallback == 'SYS_EXTRA_FEMALE' else 'unknown')]}
+            result = _script(payload, [
+                _segment(1, 1, speaker='TEMP_TRAVELER', pov='TEMP_TRAVELER'),
+                _segment(2, 2, speaker='TEMP_TRAVELER', kind='inner_thought', pov='TEMP_TRAVELER'),
+                _segment(3, 3, speaker='TEMP_TRAVELER', kind='dialogue', pov='TEMP_TRAVELER')],
+                [_entity('TEMP_TRAVELER', 'traveler', 'I am a traveler.')])
+            result.update(pov_type='first_person', pov_character_id='TEMP_TRAVELER')
+            return result
+        assert prepare_chapter(project, project.chapters()[0], Endpoint(respond))
+        spans = project.spans(1, 'vi')
+        assert [(span.pov_type, span.pov_character_id) for span in spans] == [('first_person', None)] * 3
+        assert [span.speaker_id for span in spans] == ['SYS_NARRATOR', 'SYS_NARRATOR', fallback]
+        assert [voice_role_for_span(project, span) for span in spans] == [
+            'narrator', 'narrator', {'SYS_EXTRA_MALE': 'extra_male', 'SYS_EXTRA_FEMALE': 'extra_female', 'SYS_CROWD': 'crowd'}[fallback]]
+        assert registry(project) == []
+
+
+def test_unresolved_authoritative_pov_preserves_manual_identity_translation_and_voice_lock(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        text = 'Keep this.\nI waited.'
+        _create(project, text)
+        with project.db:
+            alice = register_character(project, 'Alice', gender='female')
+            split = text.index('I waited.')
+            project.apply_analysis(1, 0, len(text), [
+                AnalysisSpan(0, split, 'character', alice),
+                AnalysisSpan(split, len(text), 'narrator', 'SYS_NARRATOR')], [], {})
+            manual = project.spans(1)[0]
+            project.db.execute('''UPDATE spans SET manual=1,segment_type='inner_thought',
+                speaker_id=?,pov_type='first_person',pov_character_id=? WHERE id=?''', (alice, alice, manual.id))
+            project.db.execute('INSERT INTO chapter_povs VALUES (?,?,?)', (1, 'first_person', None))
+        project.set_translation(manual.id, 'vi', 'Giữ lời sửa tay.')
+        project.set_voice('vi', 'character:1', 'kokoro:fixture', 'saved', locked=True)
+        endpoint = Endpoint(lambda kind, payload: {'segments': [
+            {'first': 1, 'last': 1, 'type': 'narration', 'speaker_id': 'n'},
+            {'first': 2, 'last': 2, 'type': 'inner_thought', 'speaker_id': 'n'}], 'temp_entities': []})
+        assert prepare_chapter(project, project.chapters()[0], endpoint, force=True)
+        kept, unresolved = project.spans(1, 'vi')
+        assert (kept.id, kept.manual, kept.segment_type, kept.speaker_id, kept.pov_type, kept.pov_character_id,
+                kept.translation) == (manual.id, True, 'inner_thought', alice, 'first_person', alice, 'Giữ lời sửa tay.')
+        assert (unresolved.pov_type, unresolved.pov_character_id, unresolved.speaker_id) == (
+            'first_person', None, 'SYS_NARRATOR')
+        assert [voice_role_for_span(project, span) for span in (kept, unresolved)] == ['character:1', 'narrator']
+        assert project.voice_assignments('vi', 'kokoro')['character:1'] == ('kokoro:fixture', 'saved', True)
+
+
+def test_invalid_concrete_pov_does_not_become_a_legitimate_unresolved_narrator(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'I waited.')
+        assert prepare_chapter(project, project.chapters()[0], Endpoint())
+        with project.db:
+            project.db.execute("UPDATE spans SET pov_type='first_person',pov_character_id='char_missing' WHERE chapter=1")
+        validate_chapter(project, 1)
+        span, = project.spans(1, 'vi')
+        assert (span.pov_type, span.pov_character_id, span.speaker_id) == ('third_person', None, 'SYS_EXTRA_MALE')
+        assert project.db.execute('SELECT code FROM script_warnings').fetchall() == [('invalid_pov_id',)]
+        assert voice_role_for_span(project, span) == 'extra_male'

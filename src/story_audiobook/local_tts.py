@@ -88,6 +88,8 @@ class Voice:
     description: str = ""
     sample_text: str = ""
     preview: Path | None = None
+    base_voice_id: str = ""
+    emotion: str = ""
 
 
 def worker_path(path: Path | str | None = None) -> Path:
@@ -221,14 +223,23 @@ class TtsSession:
         if not isinstance(item, dict):
             raise RuntimeError("TTS worker returned malformed voice metadata")
         vid, label, lang = (item.get(key) for key in ("id", "label", "language"))
-        if not all(isinstance(value, str) and value.strip() for value in (vid, label, lang)):
+        if (not isinstance(vid, str) or not vid.strip() or not isinstance(label, str) or not label.strip()
+                or not isinstance(lang, str) or not lang.strip()):
             raise RuntimeError("TTS worker returned incomplete voice metadata")
         description, sample_text, preview = (item.get(key, "") for key in ("description", "sample_text", "preview"))
         if not all(isinstance(value, str) for value in (description, sample_text, preview)):
             raise RuntimeError("TTS worker returned malformed voice sample metadata")
+        base_voice_id, emotion = (item.get(key, "") for key in ("base_voice_id", "emotion"))
+        if (not isinstance(base_voice_id, str) or not isinstance(emotion, str)
+                or base_voice_id != base_voice_id.strip()
+                or bool(base_voice_id) != bool(emotion)
+                or (emotion and emotion not in ("neutral", "angry", "sad", "happy"))
+                or (base_voice_id and base_voice_id == vid.strip())):
+            raise RuntimeError("TTS worker returned malformed voice emotion metadata")
         return Voice(id=vid.strip(), label=label.strip(), language=lang.strip(),
                      description=description.strip(), sample_text=sample_text.strip(),
-                     preview=Path(preview) if preview.strip() else None)
+                     preview=Path(preview) if preview.strip() else None,
+                     base_voice_id=base_voice_id, emotion=emotion)
 
     def _start_readers(self) -> None:
         proc = self._process
@@ -295,9 +306,10 @@ class TtsSession:
         if not response["ok"]:
             message = response.get("error")
             text = message if isinstance(message, str) and message else "TTS worker request failed"
-            if response.get("error_type") == "ValueError":
-                raise ValueError(text)
-            raise RuntimeError(text)
+            error = ValueError(text) if response.get("error_type") == "ValueError" else RuntimeError(text)
+            if isinstance(response.get('audio_diagnostics'), dict):
+                error._tts_diagnostics = response['audio_diagnostics']
+            raise error
         return response.get("result")
 
     def voices(self, language: str | None = None) -> list[Voice]:
@@ -308,9 +320,11 @@ class TtsSession:
         return list(self._voices)
 
     def create_voice(self, label: str, language: str, text: str, *, instruct: str = "",
-                     reference: str = "") -> tuple[Voice, Path]:
+                     reference: str = "", base_voice_id: str = "", emotion: str = "") -> tuple[Voice, Path]:
+        variant = ({"base_voice_id": base_voice_id, "emotion": emotion}
+                   if base_voice_id != "" or emotion != "" else {})
         result = self._request("create_voice", label=label, language=language, text=text,
-                               instruct=instruct, reference=reference)
+                               instruct=instruct, reference=reference, **variant)
         voice = self._parse_voice(result["voice"])
         preview = Path(result["preview"])
         if not preview.is_file():
@@ -319,7 +333,7 @@ class TtsSession:
         self._voice_map[voice.id] = voice
         return voice, preview
 
-    def synthesize(self, text: str, voice_id: str, language: str, output: Path) -> None:
+    def _speech_request(self, text: str, voice_id: str, language: str, output: Path) -> dict:
         if self._process is None or self._process.poll() is not None:
             raise RuntimeError("TTS session is closed")
         if not isinstance(text, str) or not text.strip():
@@ -342,15 +356,26 @@ class TtsSession:
         if output_path.exists() and output_path.is_dir():
             raise ValueError(f"output must not be a directory: {output_path}")
 
-        self._request(
-            "synthesize",
-            text=text,
-            voice_id=clean_id,
-            language=language.strip(),
-            output_path=str(output_path),
-        )
+        return dict(text=text, voice_id=clean_id, language=language.strip(), output_path=str(output_path))
+
+    def synthesize(self, text: str, voice_id: str, language: str, output: Path) -> None:
+        request = self._speech_request(text, voice_id, language, output)
+        self._request('synthesize', **request)
+        output_path = Path(request['output_path'])
         if not output_path.is_file() or output_path.stat().st_size == 0:
             raise RuntimeError(f"TTS worker did not produce WAV output at {output_path}")
+
+    def synthesize_batch(self, clips: list[tuple[str, str, str, Path]]) -> None:
+        if self.config.engine != 'omnivoice' or not 1 <= len(clips) <= 8:
+            raise ValueError('OmniVoice batch must contain 1 to 8 clips')
+        requests = [self._speech_request(*clip) for clip in clips]
+        if len({item['output_path'] for item in requests}) != len(requests):
+            raise ValueError('Batch output paths must be distinct')
+        self._request('synthesize_batch', clips=requests)
+        for item in requests:
+            output = Path(item['output_path'])
+            if not output.is_file() or output.stat().st_size == 0:
+                raise RuntimeError('TTS worker did not produce a batch WAV output')
 
     def _terminate_process(self) -> None:
         proc = self._process

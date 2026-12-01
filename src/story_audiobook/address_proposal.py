@@ -1,9 +1,11 @@
 """Seed address defaults for recurring dialogue partners in bounded requests."""
 from collections.abc import Callable
+from time import monotonic
 
 from .address_rules import DirectedPairCount, list_address_rules, scan_listener_pairs, seed_default_rules, upsert_address_rule
 from .backend import UncertainError, _array, _digest, _object, _STR, _INT
-from .chat_client import ChatClient, ChatError, MAX_SCHEMA_ATTEMPTS, is_retryable_output
+from .chat_client import ChatClient, ChatError, MAX_SCHEMA_ATTEMPTS, complete_unit, is_retryable_output
+from .diagnostics import record_failure
 from .store import Chapter, Project
 
 _SCHEMA = _object(rules=_array(_object(pair=_INT, self_term=_STR, address_term=_STR)))
@@ -70,8 +72,10 @@ def _propose_batch(project: Project, chapter: int, version: str, chat: ChatClien
         progress(f'Đề xuất xưng hô cho {len(pairs)} cặp · lần {attempt}')
         with project.db:
             project.db.executemany('INSERT OR REPLACE INTO work VALUES (?,?,?,?,?,?)', records)
+        started, response = monotonic(), None
         try:
-            result = chat.complete(_PROMPT, payload, _SCHEMA, kind='address')
+            result, response = complete_unit(chat, _PROMPT, payload, _SCHEMA, kind='address',
+                                             chapter=chapter, unit=keys[0][3])
             rows = result.get('rules') if isinstance(result, dict) else None
             if not isinstance(rows, list):
                 raise ValueError('Thiếu bảng xưng hô.')
@@ -88,6 +92,9 @@ def _propose_batch(project: Project, chapter: int, version: str, chat: ChatClien
             if len(entries) != len(pairs):
                 raise ValueError('Thiếu cặp xưng hô.')
         except (ChatError, ValueError) as exc:
+            record_failure(project.root, exc, stage='address', chapter=chapter, unit=keys[0][3],
+                           started=started, chat=chat.config, attempt=attempt, response=response,
+                           reason='Invalid address proposal' if not isinstance(exc, ChatError) else None)
             if isinstance(exc, ChatError) and exc.uncertain:
                 raise UncertainError('Chưa rõ máy chủ đã xử lý bảng xưng hô.') from exc
             with project.db:

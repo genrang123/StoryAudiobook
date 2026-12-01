@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import wave
 from pathlib import Path
@@ -37,6 +38,11 @@ for line in sys.stdin:
     elif command == "synthesize":
         if request["text"] == "SLOW":
             time.sleep(30)
+        if request["text"] == "INVALID_AUDIO":
+            reply({"ok": False, "error_type": "ValueError", "error": "TTS engine returned invalid mono audio samples",
+                   "audio_diagnostics": {"problem": "empty", "shape": [0], "samples": 0, "sample_rate": 24000,
+                                         "nan_samples": 0, "inf_samples": 0}})
+            continue
         path = request["output_path"]
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with wave.open(path, "wb") as wf:
@@ -45,6 +51,16 @@ for line in sys.stdin:
             wf.setframerate(8000)
             wf.writeframes(struct.pack("<800h", *([1000] * 800)))
         reply({"ok": True, "result": {"output_path": path, "sample_rate": 8000}})
+    elif command == "synthesize_batch":
+        for item in request["clips"]:
+            path = item["output_path"]
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with wave.open(path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(8000)
+                wf.writeframes(struct.pack("<h", len(item["text"])))
+        reply({"ok": True, "result": {"outputs": [item["output_path"] for item in request["clips"]]}})
     elif command == "close":
         reply({"ok": True, "result": None})
         break
@@ -209,6 +225,82 @@ def _write_fake_worker(root: Path) -> Path:
     return script
 
 
+@pytest.mark.parametrize('count', [1, 3, 4, 8])
+def test_session_batch_round_trip_and_validation(tmp_path, monkeypatch, count):
+    script = _write_fake_worker(tmp_path / 'worker')
+    monkeypatch.setattr(local_tts, 'worker_path', lambda path=None: script)
+    config = _config(tmp_path, engine='omnivoice', voice_dir=tmp_path / 'voices')
+    with local_tts.TtsSession(config, timeout=20) as session:
+        clips = [('Hello' + '!' * n, 'af_maple', 'en', tmp_path / f'{n}.wav') for n in range(count)]
+        session.synthesize_batch(clips)
+        for n, (_, _, _, output) in enumerate(clips):
+            with wave.open(str(output), 'rb') as wav:
+                assert int.from_bytes(wav.readframes(1), 'little') == 5 + n
+        oversized = [('Hello', 'af_maple', 'en', tmp_path / f'large-{n}.wav') for n in range(9)]
+        for bad in ([], oversized, [clips[0], clips[0]], [('Hello', 'missing', 'en', tmp_path / 'bad.wav')],
+                    [('Hello', 'af_maple', 'vi', tmp_path / 'bad.wav')]):
+            with pytest.raises(ValueError):
+                session.synthesize_batch(bad)
+
+
+@pytest.mark.parametrize('fault', [None, 'invalid_audio', 'short_result', 'unknown_voice', 'duplicate_path', 'too_many'])
+def test_omnivoice_batch_preserves_voice_order_and_reports_failed_item(tmp_path, monkeypatch, fault):
+    worker = tts_worker.Worker()
+    worker.engine = 'omnivoice'
+    worker.sample_rate = 24000
+    worker._voice_langs = {'one': 'vi', 'two': 'vi'}
+    worker._omni_prompts = {'one': 'prompt-one', 'two': 'prompt-two'}
+    calls = []
+
+    def generate(**kwargs):
+        calls.append(kwargs)
+        return list(range(11, 19))[:7 if fault == 'short_result' else 8]
+
+    worker.model = SimpleNamespace(generate=generate, supported_language_ids=lambda: ['vi'])
+
+    def write(output, value, rate):
+        if fault == 'invalid_audio' and value == 12:
+            error = ValueError('invalid samples')
+            error._tts_diagnostics = {'problem': 'empty'}
+            raise error
+        output.write_text(str(value))
+
+    monkeypatch.setattr(tts_worker, '_write_mono_wav', write)
+    clips = [dict(text=f'Clip {n}', voice_id=voice, language='vi', output_path=str(tmp_path / f'{n}.wav'))
+             for n, voice in enumerate(['one', 'two'] * 4)]
+    if fault == 'unknown_voice':
+        clips[-1]['voice_id'] = 'missing'
+    elif fault == 'duplicate_path':
+        clips[-1]['output_path'] = clips[0]['output_path']
+    elif fault == 'too_many':
+        clips.append(dict(text='Ninth clip', voice_id='one', language='vi', output_path=str(tmp_path / '8.wav')))
+    if fault:
+        with pytest.raises((ValueError, RuntimeError)) as failure:
+            worker.dispatch(dict(command='synthesize_batch', clips=clips))
+        if fault == 'invalid_audio':
+            assert failure.value._tts_diagnostics == {'problem': 'empty', 'batch_index': 1}
+        if fault in ('unknown_voice', 'duplicate_path', 'too_many'):
+            assert not calls
+        return
+    worker.dispatch(dict(command='synthesize_batch', clips=clips))
+    assert calls == [dict(text=[f'Clip {n}' for n in range(8)], language=['vi'] * 8,
+                          voice_clone_prompt=['prompt-one', 'prompt-two'] * 4,
+                          postprocess_output=False, fade_duration=0)]
+    assert [(tmp_path / f'{n}.wav').read_text() for n in range(8)] == [str(n) for n in range(11, 19)]
+
+
+def test_session_preserves_worker_audio_failure_metadata(tmp_path, monkeypatch):
+    script = _write_fake_worker(tmp_path / 'worker')
+    monkeypatch.setattr(local_tts, 'worker_path', lambda path=None: script)
+    with local_tts.TtsSession(_config(tmp_path), timeout=20) as session:
+        with pytest.raises(ValueError, match='invalid mono') as failure:
+            session.synthesize('INVALID_AUDIO', 'af_maple', 'en', tmp_path / 'bad.wav')
+        assert failure.value._tts_diagnostics == {
+            'problem': 'empty', 'shape': [0], 'samples': 0, 'sample_rate': 24000,
+            'nan_samples': 0, 'inf_samples': 0}
+        assert not (tmp_path / 'bad.wav').exists()
+
+
 def test_session_round_trip_writes_mono_wav(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     script = _write_fake_worker(tmp_path / "worker")
     monkeypatch.setattr(local_tts, "worker_path", lambda path=None: script)
@@ -282,8 +374,9 @@ def test_omnivoice_description_and_sample_survive_catalog_reload(tmp_path: Path,
         def supported_language_ids(self):
             return ["vi"]
 
-        def generate(self, *, text, language, instruct):
+        def generate(self, *, text, language, instruct, postprocess_output, fade_duration):
             assert (text, language, instruct) == ("Xin chào. Tôi đang kể một câu chuyện.", "vi", "female, young adult, low pitch")
+            assert postprocess_output is False and fade_duration == 0
             return ([0.0],)
 
         def create_voice_clone_prompt(self, *, ref_audio, ref_text):
@@ -325,3 +418,232 @@ def test_omnivoice_description_and_sample_survive_catalog_reload(tmp_path: Path,
     assert catalog[legacy.name].description == ""
     assert catalog[legacy.name].sample_text == "Mẫu cũ."
     assert catalog[legacy.name].preview == legacy / "reference.wav"
+
+
+@pytest.fixture
+def omni_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    model_dir = tmp_path / "model"
+    voice_dir = tmp_path / "voices"
+    for name in ("config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json",
+                 "audio_tokenizer/config.json", "audio_tokenizer/model.safetensors",
+                 "audio_tokenizer/preprocessor_config.json"):
+        path = model_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fixture")
+
+    class Model:
+        device = SimpleNamespace(type="cpu")
+        sampling_rate = 8000
+
+        def supported_language_ids(self):
+            return ["vi", "en"]
+
+        def generate(self, **kwargs):
+            raise AssertionError("Reference imports must not generate or download voices")
+
+        def create_voice_clone_prompt(self, *, ref_audio, ref_text):
+            assert Path(ref_audio).is_file()
+            return (Path(ref_audio).read_bytes(), ref_text)
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(float16="float16", float32="float32"))
+    monkeypatch.setitem(sys.modules, "omnivoice", SimpleNamespace(
+        OmniVoice=SimpleNamespace(from_pretrained=lambda *_, **__: Model()),
+    ))
+    reference = tmp_path / "user.wav"
+    with wave.open(str(reference), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\x01\x00" * 8000)
+    load = dict(engine="omnivoice", model_path=str(model_dir), device="cpu", voice_dir=str(voice_dir))
+    worker = tts_worker.Worker()
+    worker.load(load)
+    request = dict(label="Alice", language="vi", text="Xin chào.", instruct="", reference=str(reference))
+    base = worker.dispatch(dict(command="create_voice", **request))["voice"]
+    return worker, load, request, base
+
+
+@pytest.mark.parametrize("emotion", ["neutral", "angry", "sad", "happy"])
+def test_emotion_reference_survives_reload_without_changing_original(omni_catalog, emotion):
+    worker, load, request, base = omni_catalog
+    root = Path(load["voice_dir"])
+    original = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    source = Path(request["reference"]).read_bytes()
+    result = worker.dispatch(dict(command="create_voice", **request, base_voice_id=base["id"], emotion=emotion))
+    variant = local_tts.TtsSession._parse_voice(result["voice"])
+    assert variant.id != base["id"] and len(variant.id) == 32
+    assert variant.base_voice_id == base["id"] and variant.emotion == emotion
+    assert variant.label != base["label"] and emotion in variant.label
+    assert variant.preview.parent == root / variant.id
+    saved = json.loads((variant.preview.parent / "voice.json").read_text(encoding="utf-8"))
+    assert saved["base_voice_id"] == base["id"] and saved["emotion"] == emotion
+    assert all(path.read_bytes() == content for path, content in original.items())
+    assert Path(request["reference"]).read_bytes() == source
+
+    # A variant must reload even when its UUID sorts before its parent.
+    earlier_id = "0" * 32
+    variant.preview.parent.rename(root / earlier_id)
+    reloaded = tts_worker.Worker()
+    reloaded.load(load)
+    catalog = {voice["id"]: voice for voice in reloaded.voices()}
+    assert catalog[base["id"]] == base
+    restored = local_tts.TtsSession._parse_voice(catalog[earlier_id])
+    assert restored.base_voice_id == base["id"] and restored.emotion == emotion
+    assert restored.label == variant.label and restored.sample_text == request["text"]
+    assert restored.preview == root / earlier_id / "reference.wav"
+    assert reloaded._omni_prompt(earlier_id)[1] == request["text"]
+    with pytest.raises(ValueError, match="đã có mẫu"):
+        reloaded.dispatch(dict(command="create_voice", **request, base_voice_id=base["id"], emotion=emotion))
+    assert {path.name for path in root.iterdir()} == {base["id"], earlier_id}
+
+
+@pytest.mark.parametrize("changes, message", [
+    ({"base_voice_id": "missing", "emotion": "sad"}, "Không tìm thấy"),
+    ({"base_voice_id": "", "emotion": "sad"}, "Chọn giọng gốc"),
+    ({"emotion": "excited"}, "Chọn giọng gốc"),
+    ({"emotion": "Happy"}, "Chọn giọng gốc"),
+    ({"emotion": ""}, "Chọn giọng gốc"),
+    ({"emotion": None}, "văn bản"),
+    ({"base_voice_id": None}, "văn bản"),
+    ({"language": "en"}, "Ngôn ngữ"),
+    ({"language": "vi-vn", "base_language": "vi-us"}, "Ngôn ngữ"),
+    ({"reference": "", "instruct": "sad voice"}, "tệp WAV"),
+    ({"text": ""}, "câu mẫu"),
+])
+def test_emotion_reference_rejects_invalid_metadata_without_writing(omni_catalog, changes, message):
+    worker, load, request, base = omni_catalog
+    root = Path(load["voice_dir"])
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    payload = dict(command="create_voice", **request, base_voice_id=base["id"], emotion="sad")
+    changes = dict(changes)
+    if "base_language" in changes:
+        base["language"] = changes.pop("base_language")
+    payload.update(changes)
+    with pytest.raises(ValueError, match=message):
+        worker.dispatch(payload)
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+    assert {path.name for path in root.iterdir()} == {base["id"]}
+
+
+def test_emotion_reference_rejects_variant_parent_and_duplicate_mapping(omni_catalog):
+    worker, load, request, base = omni_catalog
+    root = Path(load["voice_dir"])
+    variant = worker.dispatch(dict(command="create_voice", **request,
+                                   base_voice_id=base["id"], emotion="angry"))["voice"]
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    for parent, emotion, message in [(variant["id"], "sad", "giọng cảm xúc làm giọng gốc"),
+                                     (base["id"], "angry", "đã có mẫu angry")]:
+        with pytest.raises(ValueError, match=message):
+            worker.dispatch(dict(command="create_voice", **request, base_voice_id=parent, emotion=emotion))
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+    assert worker.voices() == [base, variant]
+
+
+@pytest.mark.parametrize("fields", [
+    {"base_voice_id": None, "emotion": "sad"},
+    {"base_voice_id": 1, "emotion": "sad"},
+    {"base_voice_id": "parent", "emotion": ["sad"]},
+    {"base_voice_id": "parent", "emotion": "excited"},
+    {"base_voice_id": "parent", "emotion": ""},
+    {"base_voice_id": "", "emotion": "sad"},
+    {"base_voice_id": " parent", "emotion": "sad"},
+    {"base_voice_id": "voice", "emotion": "sad"},
+])
+def test_session_rejects_malformed_emotion_metadata(fields):
+    with pytest.raises(RuntimeError, match="emotion metadata"):
+        local_tts.TtsSession._parse_voice(dict(id="voice", label="Voice", language="vi", **fields))
+
+
+def test_session_create_voice_preserves_default_request_and_variant_fields(tmp_path, monkeypatch):
+    session = local_tts.TtsSession.__new__(local_tts.TtsSession)
+    session._voices = []
+    session._voice_map = {}
+    preview = tmp_path / "reference.wav"
+    preview.write_bytes(b"preview")
+    calls = []
+
+    def request(command, **kwargs):
+        calls.append((command, kwargs))
+        voice = dict(id=str(len(calls)), label="Voice", language="vi", preview=str(preview))
+        voice.update({key: kwargs[key] for key in ("base_voice_id", "emotion") if key in kwargs})
+        return {"voice": voice, "preview": str(preview)}
+
+    monkeypatch.setattr(session, "_request", request)
+    base, _ = session.create_voice("Voice", "vi", "Xin chào.", reference="user.wav")
+    assert calls[0] == ("create_voice", dict(label="Voice", language="vi", text="Xin chào.",
+                                            instruct="", reference="user.wav"))
+    variant, _ = session.create_voice("Voice", "vi", "Xin chào.", reference="user.wav",
+                                      base_voice_id=base.id, emotion="happy")
+    assert calls[1][1]["base_voice_id"] == base.id and calls[1][1]["emotion"] == "happy"
+    assert variant.base_voice_id == base.id and variant.emotion == "happy"
+    assert session._voice_map[variant.id] == variant
+
+
+def test_emotion_reference_accepts_compatible_language_tag(omni_catalog):
+    worker, _, request, base = omni_catalog
+    request = dict(request, language="vi-vn")
+    variant = worker.dispatch(dict(command="create_voice", **request,
+                                   base_voice_id=base["id"], emotion="happy"))["voice"]
+    assert variant["language"] == "vi-vn" and variant["base_voice_id"] == base["id"]
+
+
+@pytest.mark.parametrize("fields", [
+    {"base_voice_id": None, "emotion": None},
+    {"base_voice_id": [], "emotion": ""},
+    {"base_voice_id": "missing", "emotion": "sad"},
+    {"emotion": "excited"},
+    {"emotion": None},
+    {"language": "en"},
+])
+def test_catalog_reload_rejects_invalid_variant_metadata(omni_catalog, fields):
+    _, load, request, base = omni_catalog
+    folder = Path(load["voice_dir"]) / ("0" * 32)
+    folder.mkdir()
+    (folder / "reference.wav").write_bytes(Path(request["reference"]).read_bytes())
+    metadata = dict(label="Invalid", language="vi", text="Xin chào.",
+                    base_voice_id=base["id"], emotion="sad")
+    metadata.update(fields)
+    path = folder / "voice.json"
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+    before = path.read_bytes()
+    reloaded = tts_worker.Worker()
+    reloaded.load(load)
+    assert reloaded.voices() == [base]
+    assert path.read_bytes() == before
+
+
+def test_catalog_reload_rejects_newer_duplicate_mapping_without_deleting_files(omni_catalog):
+    worker, load, request, base = omni_catalog
+    original = worker.dispatch(dict(command="create_voice", **request,
+                                    base_voice_id=base["id"], emotion="sad"))["voice"]
+    root = Path(load["voice_dir"])
+    source = root / original["id"]
+    newer = root / ("0" * 32)
+    newer.mkdir()
+    for name in ("voice.json", "reference.wav"):
+        (newer / name).write_bytes((source / name).read_bytes())
+    os.utime(source / "voice.json", ns=(1_000_000_000, 1_000_000_000))
+    os.utime(newer / "voice.json", ns=(2_000_000_000, 2_000_000_000))
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    reloaded = tts_worker.Worker()
+    reloaded.load(load)
+    assert reloaded.voices() == [base, original]
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+
+
+@pytest.mark.parametrize("frames, accepted", [(4000, False), (160000, True), (160001, False)])
+def test_emotion_reference_keeps_existing_wav_duration_limits(omni_catalog, frames, accepted):
+    worker, _, request, base = omni_catalog
+    with wave.open(request["reference"], "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\x01\x00" * frames)
+    payload = dict(command="create_voice", **request, base_voice_id=base["id"], emotion="sad")
+    if accepted:
+        variant = worker.dispatch(payload)["voice"]
+        assert variant["base_voice_id"] == base["id"] and variant["emotion"] == "sad"
+    else:
+        with pytest.raises(ValueError, match="1–20 giây"):
+            worker.dispatch(payload)
+        assert worker.voices() == [base]

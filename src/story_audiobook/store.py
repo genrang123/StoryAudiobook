@@ -5,11 +5,13 @@ import re
 import shutil
 import sqlite3
 import sys
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import registry as character_registry, volume_delete, volume_runs
+from . import project_runs, registry as character_registry, volume_delete, volume_prescan, volume_runs
 
 if TYPE_CHECKING:
     from .importers import DraftChapter
@@ -186,7 +188,7 @@ def language_code(value: str) -> str:
 
 def _portable_path(root: Path, folder: str) -> Path:
     path = root / folder
-    if path.resolve().parent != root:
+    if path.is_symlink() or path.resolve().parent != root.resolve():
         raise ValueError('Đường dẫn trong dự án trỏ ra ngoài thư mục dự án.')
     return path
 
@@ -199,6 +201,10 @@ def _check_chapters(chapters: list[DraftChapter]) -> None:
 class Project:
     def __init__(self, root: Path, create: bool = False):
         self.root = root.resolve()
+        self.script_lock = threading.RLock()
+        self._binding_handles: set[int] = set()
+        self._binding_lock = threading.RLock()
+        self._owner = self
         if create:
             self.root.mkdir(parents=True, exist_ok=True)
         filename = _portable_path(self.root, 'project.db')
@@ -219,9 +225,12 @@ class Project:
             self._lock.close()
             raise ValueError('Dự án đang mở trong một cửa sổ khác.') from exc
         try:
+            self._run_catalog = project_runs._open_catalog(self.root)
+            self.database_path, self._output_root = project_runs._active_paths(self)
+            filename = self.database_path
             uri = filename.as_uri() + ('?mode=rwc' if create else '?mode=rw')
             volume_delete.check_interrupted(self.root)
-            self.db = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            self.db = sqlite3.connect(uri, uri=True, timeout=30, check_same_thread=False)
             if create:
                 self.db.executescript('BEGIN;\n' + _SCHEMA + '\nCOMMIT;')
             version = self.db.execute('PRAGMA user_version').fetchone()[0]
@@ -269,7 +278,10 @@ class Project:
             if version == 8:
                 character_registry.migrate(self.db)
                 version = 9
-            if version != 9:
+            if version in (9, 10):
+                volume_prescan.migrate(self.db)
+                version = 11
+            if version != 11:
                 raise ValueError('Phiên bản dữ liệu dự án không được hỗ trợ.')
             self.db.execute('PRAGMA foreign_keys = ON')
             self.db.execute('PRAGMA journal_mode = WAL')
@@ -311,14 +323,46 @@ class Project:
             self.db.execute('CREATE INDEX IF NOT EXISTS chapters_by_volume ON chapters(volume_id)')
             self.db.execute('PRAGMA user_version = 6')
 
+    @property
+    def output_root(self) -> Path:
+        return self._output_root
+
+    def _open_bound(self, read_only: bool) -> Project:
+        with self._owner._binding_lock:
+            owner = self._owner
+            if owner._lock is None:
+                raise ValueError('Dự án đã đóng.')
+            bound = Project.__new__(Project)
+            bound.root = self.root
+            bound.database_path = self.database_path
+            bound._output_root = self.output_root
+            bound._lock = None
+            bound._owner = owner
+            bound.script_lock = self.script_lock
+            mode = 'ro' if read_only else 'rw'
+            bound.db = sqlite3.connect(bound.database_path.as_uri() + f'?mode={mode}&cache=private',
+                                       uri=True, timeout=0.1 if read_only else 30)
+            bound.db.execute('PRAGMA foreign_keys = ON')
+            owner._binding_handles.add(id(bound))
+            return bound
+
     def open_read_only(self) -> Project:
-        """Open a separate reader for this already-open project without taking its writer lock."""
-        reader = Project.__new__(Project)
-        reader.root = self.root
-        reader._lock = None
-        uri = _portable_path(self.root, 'project.db').as_uri() + '?mode=ro&cache=private'
-        reader.db = sqlite3.connect(uri, uri=True, timeout=0.1)
-        return reader
+        """Read the current version without taking another project lock."""
+        return self._open_bound(True)
+
+    def open_worker(self) -> Project:
+        """Bind a worker to the current version until the worker closes."""
+        return self._open_bound(False)
+
+    @contextmanager
+    def script_transaction(self):
+        with self.script_lock:
+            if self.db.in_transaction:
+                yield
+            else:
+                with self.db:
+                    self.db.execute('BEGIN')
+                    yield
 
     def __enter__(self) -> Project:
         return self
@@ -327,12 +371,21 @@ class Project:
         self.close()
 
     def close(self) -> None:
-        try:
-            if hasattr(self, 'db'):
-                self.db.close()
-        finally:
-            if self._lock is not None:
-                self._lock.close()
+        with self.script_lock, self._owner._binding_lock:
+            if self._owner is self and self._binding_handles:
+                raise ValueError('Hãy đóng tác vụ và bộ đọc trước khi đóng dự án.')
+            try:
+                if hasattr(self, 'db'):
+                    self.db.close()
+                if self._owner is self and hasattr(self, '_run_catalog'):
+                    self._run_catalog.close()
+            finally:
+                if self._owner is not self:
+                    with self._owner._binding_lock:
+                        self._owner._binding_handles.discard(id(self))
+                if self._lock is not None:
+                    self._lock.close()
+                    self._lock = None
 
     def setting(self, name: str, default: str = '') -> str:
         row = self.db.execute('SELECT value FROM settings WHERE name=?', (name,)).fetchone()
@@ -341,7 +394,7 @@ class Project:
     def set_setting(self, name: str, value: str) -> None:
         if name == 'novel_id' and self.setting(name) != value:
             raise ValueError('ID truyện không thể thay đổi sau khi tạo dự án.')
-        with self.db:
+        with self.script_transaction():
             self.db.execute('''INSERT INTO settings(name,value) VALUES (?,?)
                 ON CONFLICT(name) DO UPDATE SET value=excluded.value''', (name, value))
 
@@ -366,7 +419,7 @@ class Project:
     def append_volume(self, source: Path, chapters: list[DraftChapter]) -> int:
         _check_chapters(chapters)
         volume = self.db.execute('SELECT coalesce(max(id),0)+1 FROM volumes').fetchone()[0]
-        folder = _portable_path(self.root, 'source')
+        folder = _portable_path(self.output_root, 'source')
         folder.mkdir(exist_ok=True)
         stem = 'original' if volume == 1 else f'volume-{volume:04d}'
         copy = _portable_path(folder, stem + source.suffix.lower())
@@ -381,7 +434,7 @@ class Project:
                 copy.unlink()
                 raise
         try:
-            with self.db:
+            with self.script_transaction():
                 if self.db.execute('SELECT 1 FROM volumes WHERE source_sha256=?', (digest,)).fetchone():
                     raise ValueError('Tệp trùng nội dung với một tập đã có trong dự án.')
                 self.db.execute('INSERT INTO volumes(id,title,source_name,source_path,source_sha256) '
@@ -409,7 +462,7 @@ class Project:
         if any(self.db.execute(f'SELECT 1 FROM {table} JOIN active_chapters ON active_chapters.id=chapter LIMIT 1')
                .fetchone() for table in ('work', 'spans')):
             raise ValueError('Không thể chia lại chương sau khi đã bắt đầu phân tích.')
-        with self.db:
+        with self.script_transaction():
             self.db.execute('DELETE FROM chapters WHERE id IN (SELECT id FROM active_chapters)')
             if not volumes:
                 self.db.execute("INSERT INTO volumes(id,title) VALUES (1,'Tập 1')")
@@ -551,7 +604,7 @@ class Project:
         if existing != {first, second}:
             raise ValueError('Nhân vật không tồn tại.')
         lo, hi = (first, second) if first < second else (second, first)
-        with self.db:
+        with self.script_transaction():
             self.db.execute(
                 'INSERT OR IGNORE INTO suggestion_rejections (first,second) VALUES (?,?)',
                 (lo, hi),
@@ -826,7 +879,7 @@ class Project:
         unchanged = ((role, character, expected_type, expected_speaker,
                       'first_person' if expected_pov else 'third_person', expected_pov)
                      == (previous, old_character, segment_type, speaker_id, pov_type, pov_character_id))
-        with self.db:
+        with self.script_transaction():
             if unchanged:
                 self.db.execute('UPDATE spans SET manual=1 WHERE id=?', (span,))
             else:
@@ -842,7 +895,7 @@ class Project:
         if len(names) != 2:
             raise ValueError('Chọn hai nhân vật khác nhau để gộp.')
         source_role, target_role = f'character:{source}', f'character:{target}'
-        with self.db:
+        with self.script_transaction():
             voices = self.db.execute('''SELECT s.engine,s.version,s.model,s.voice,s.locked,t.model,t.voice,t.locked
                 FROM voices s LEFT JOIN voices t ON t.role=? AND t.version=s.version AND t.engine=s.engine
                 WHERE s.role=? ORDER BY s.engine,s.version''', (target_role, source_role)).fetchall()
@@ -870,6 +923,14 @@ class Project:
                 if remapped != result:
                     self.db.execute('UPDATE script_chunks SET result=? WHERE chapter=? AND version=? AND unit=?',
                                     (remapped, chapter, version, unit))
+            self.db.execute('UPDATE chapter_povs SET pov_character_id=? WHERE pov_character_id=?',
+                            (target_public, source_public))
+            for volume, run, result in self.db.execute(
+                    'SELECT volume_id,run_number,result FROM volume_prescans').fetchall():
+                remapped = volume_prescan.remap_result(result, {source_public: target_public})
+                if remapped != result:
+                    self.db.execute('UPDATE volume_prescans SET result=? WHERE volume_id=? AND run_number=?',
+                                    (remapped, volume, run))
             self.db.execute('''INSERT OR IGNORE INTO aliases(name,folded,character)
                 SELECT name,folded,? FROM aliases WHERE character=?''', (target, source))
             if _name_key(names[target]) in _name_ends(_name_key(names[source])):
@@ -907,7 +968,7 @@ class Project:
         language = language_code(language)
         if not text.strip():
             raise ValueError('Bản dịch của đoạn không được để trống.')
-        with self.db:
+        with self.script_transaction():
             previous = self.db.execute('SELECT coalesce(edited,generated) FROM translations '
                                        'WHERE span=? AND language=?', (span, language)).fetchone()
             self.db.execute('''INSERT INTO translations(span,language,edited) VALUES (?,?,?)
@@ -919,7 +980,7 @@ class Project:
             self._invalidate_audio(chapter, language)
 
     def confirm_translation(self, span: int, language: str) -> None:
-        with self.db:
+        with self.script_transaction():
             self.db.execute('''UPDATE translations SET edited=coalesce(edited,generated),stale=0
                 WHERE span=? AND language=?''', (span, language_code(language)))
 
@@ -942,7 +1003,7 @@ class Project:
         changed = {term.casefold() for term in old.keys() | entries.keys() if old.get(term) != entries.get(term)}
         if not changed:
             return
-        with self.db:
+        with self.script_transaction():
             self.db.execute('DELETE FROM glossary WHERE language=?', (language,))
             self.db.executemany('INSERT INTO glossary VALUES (?,?,?)',
                                 ((language, source, target) for source, target in entries.items()))
@@ -976,7 +1037,7 @@ class Project:
             raise ValueError('Vai đọc không hợp lệ.')
         engine = model.partition(':')[0]
         old = self.voice_assignments(version, engine).get(role)
-        with self.db:
+        with self.script_transaction():
             self.db.execute('INSERT OR REPLACE INTO voices(engine,version,role,model,voice,locked) '
                             'VALUES (?,?,?,?,?,?)', (engine, version, role, model, voice, locked))
             if old is None or old[:2] != (model, voice):
@@ -996,7 +1057,7 @@ class Project:
                             (SELECT chapter FROM spans WHERE role IN ('unknown','review') AND character IS NULL)''', (version,))
 
     def status(self, chapter: int, kind: str, version: str) -> str:
-        if kind in {'script', 'reconcile'}:
+        if kind in {'script', 'script_translation', 'reconcile', 'prescan'}:
             states = {row[0] for row in self.db.execute(
                 'SELECT state FROM work WHERE chapter=? AND kind=? AND version=?', (chapter, kind, version))}
             for state in ('uncertain', 'failed', 'pending', 'running'):
@@ -1006,7 +1067,7 @@ class Project:
         if kind in {'analyze', 'scene', 'translate'}:
             script_version = version if kind == 'translate' else self.setting('target_language', 'vi')
             states = {row[0] for row in self.db.execute('''SELECT state FROM work WHERE chapter=?
-                AND kind IN ('script','reconcile') AND version=?''', (chapter, script_version))}
+                AND kind IN ('script','script_translation','reconcile') AND version=?''', (chapter, script_version))}
             if 'uncertain' in states:
                 return 'uncertain'
             if states - {'done'}:
@@ -1039,7 +1100,7 @@ class Project:
         self.set_setting(f'approved:{kind}:{version}', '1')
 
     def allow_endpoint(self, base: str) -> None:
-        with self.db:
+        with self.script_transaction():
             self.db.execute('INSERT OR IGNORE INTO consent VALUES (?)', (base,))
 
     def has_consent(self, base: str) -> bool:
@@ -1047,7 +1108,7 @@ class Project:
 
     def audio_path(self, chapter: int, version: str) -> Path:
         safe = version if version == 'original' else language_code(version)
-        return _portable_path(self.root, 'audio') / safe / f'{chapter:04d}.mp3'
+        return _portable_path(self.output_root, 'audio') / safe / f'{chapter:04d}.mp3'
 
     def audio_current(self, chapter: int, version: str) -> bool:
         row = self.db.execute('SELECT current FROM audio WHERE chapter=? AND version=?',

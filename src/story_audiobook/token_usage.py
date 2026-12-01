@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -14,6 +15,34 @@ class UsageRow:
     missing: int
 
 
+@dataclass(frozen=True)
+class RequestUsageRow:
+    kind: str
+    recorded_at: str
+    incoming: int | None
+    outgoing: int | None
+    request_id: str | None
+    chapter: int | None
+    unit: int | None
+    model: str | None
+    host: str | None
+    operation: str | None
+    sent: bool | None
+    reasoning_tokens: int | None
+    cached_tokens: int | None
+    timings: dict[str, float]
+
+    @property
+    def missing(self) -> bool:
+        return self.incoming is None or self.outgoing is None
+
+    @property
+    def total(self) -> int | None:
+        if self.incoming is None or self.outgoing is None:
+            return None
+        return self.incoming + self.outgoing
+
+
 @contextmanager
 def _open(path: Path) -> Iterator[sqlite3.Connection]:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -24,25 +53,37 @@ def _open(path: Path) -> Iterator[sqlite3.Connection]:
         db.execute("CREATE TABLE IF NOT EXISTS attempts (kind TEXT NOT NULL, "
                    "recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
                    "input INTEGER, output INTEGER)")
+        columns = {row[1] for row in db.execute('PRAGMA table_info(attempts)')}
+        for name, kind in (('request_id', 'TEXT'), ('chapter', 'INTEGER'), ('unit', 'INTEGER'),
+                           ('model', 'TEXT'), ('host', 'TEXT'), ('operation', 'TEXT'),
+                           ('reasoning_tokens', 'INTEGER'), ('cached_tokens', 'INTEGER'), ('timings', 'TEXT'),
+                           ('sent', 'INTEGER')):
+            if name not in columns:
+                db.execute(f'ALTER TABLE attempts ADD COLUMN {name} {kind}')
         yield db
 
 
 def record_usage(path: Path, kind: str, incoming: int | None,
-                 outgoing: int | None) -> tuple[int, int, int]:
-    """Record one UTC-timestamped attempt and return the updated library totals."""
+                 outgoing: int | None, *, request_id: str | None = None,
+                 chapter: int | None = None, unit: int | None = None,
+                 model: str | None = None, host: str | None = None, operation: str | None = None,
+                 reasoning_tokens: int | None = None, cached_tokens: int | None = None,
+                 timings: dict[str, float] | None = None, sent: bool = True) -> tuple[int, int, int]:
+    """Record one UTC-timestamped attempt with local request context and return library totals."""
     if kind == "legacy":
         raise ValueError("'legacy' is reserved for unclassified totals")
 
     with _open(path) as db:
-        db.execute("INSERT INTO attempts (kind,input,output) VALUES (?,?,?)",
-                   (kind, incoming, outgoing))
-        db.execute("INSERT INTO totals VALUES (1,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-                   "input=input+excluded.input, output=output+excluded.output, "
-                   "missing=missing+excluded.missing",
-                   (incoming or 0, outgoing or 0, int(incoming is None or outgoing is None)))
-        totals = _read_totals(db)
-        assert totals is not None
-        return totals
+        db.execute("INSERT INTO attempts (kind,input,output,request_id,chapter,unit,model,host,operation,"
+                   "reasoning_tokens,cached_tokens,timings,sent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (kind, incoming, outgoing, request_id, chapter, unit, model, host, operation,
+                    reasoning_tokens, cached_tokens, json.dumps(timings) if timings is not None else None, sent))
+        if sent:
+            db.execute("INSERT INTO totals VALUES (1,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                       "input=input+excluded.input, output=output+excluded.output, "
+                       "missing=missing+excluded.missing",
+                       (incoming or 0, outgoing or 0, int(incoming is None or outgoing is None)))
+        return _read_totals(db) or (0, 0, 0)
 
 
 def _read_totals(db: sqlite3.Connection) -> tuple[int, int, int] | None:
@@ -62,7 +103,7 @@ def usage_rows(path: Path) -> list[UsageRow]:
         totals = _read_totals(db)
         rows = [UsageRow(*values) for values in db.execute(
             "SELECT kind,COUNT(*),COALESCE(SUM(input),0),COALESCE(SUM(output),0),"
-            "SUM(input IS NULL OR output IS NULL) FROM attempts GROUP BY kind"
+            "SUM(input IS NULL OR output IS NULL) FROM attempts WHERE sent IS NOT 0 GROUP BY kind"
         )]
 
     if totals is not None:
@@ -73,3 +114,18 @@ def usage_rows(path: Path) -> list[UsageRow]:
         if any(legacy) or not rows:
             rows.append(UsageRow("legacy", None, *legacy))
     return sorted(rows, key=lambda row: (-(row.incoming + row.outgoing), row.kind))
+
+
+def request_usage_rows(path: Path, limit: int = 100) -> list[RequestUsageRow]:
+    """Rank requests by known input plus output; missing counts never imply a known total."""
+    if type(limit) is not int or limit < 0:
+        raise ValueError('limit must be a non-negative integer')
+    with _open(path) as db:
+        values = db.execute(
+            'SELECT kind,recorded_at,input,output,request_id,chapter,unit,model,host,operation,sent,'
+            'reasoning_tokens,cached_tokens,timings FROM attempts '
+            'ORDER BY COALESCE(input,0)+COALESCE(output,0) DESC, '
+            '(input IS NULL OR output IS NULL), (sent IS 0), rowid DESC LIMIT ?', (limit,)
+        ).fetchall()
+    return [RequestUsageRow(*row[:10], None if row[10] is None else bool(row[10]),
+                            *row[11:-1], json.loads(row[-1]) if row[-1] is not None else {}) for row in values]

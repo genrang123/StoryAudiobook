@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from sys import byteorder
 
-__all__ = ["clip_key", "encode_chapter"]
+__all__ = ["clip_key", "encode_chapter", "merge_chapters"]
 
 TARGET_CHANNELS = 1
 TARGET_SAMPLE_RATE = 24_000
@@ -23,8 +23,10 @@ _QUIET_POWER = (32768 * 10 ** (-46 / 20)) ** 2
 
 
 def clip_key(text: str, model_identity: str, voice_id: str, language: str) -> str:
+    # Old OmniVoice WAVs may already have lost quiet speech during model postprocessing.
+    cache_identity = model_identity + ':preserve-edges-v1' if model_identity.startswith('omnivoice:') else model_identity
     payload = json.dumps(
-        [text, model_identity, voice_id, language],
+        [text, cache_identity, voice_id, language],
         ensure_ascii=True,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -249,3 +251,33 @@ def encode_chapter(
 
         _validate_decoded_mp3(ffmpeg, temp_mp3, verify_wav, timeout=timeout)
         os.replace(temp_mp3, target)
+
+
+def merge_chapters(chapters: Sequence[Path], output: Path, *,
+                   ffmpeg: str = 'ffmpeg', timeout: float = _DEFAULT_FFMPEG_TIMEOUT) -> None:
+    if not chapters:
+        raise ValueError('Chưa có MP3 chương để ghép.')
+    if not ffmpeg.strip() or timeout <= 0:
+        raise ValueError('Công cụ FFmpeg hoặc thời gian chờ không hợp lệ.')
+    for chapter in chapters:
+        if not chapter.is_file():
+            raise FileNotFoundError(f'Không tìm thấy MP3 chương: {chapter}')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix='.merge_chapters_') as folder:
+        manifest = Path(folder) / 'chapters.txt'
+        lines = []
+        for chapter in chapters:
+            path = chapter.resolve().as_posix()
+            if '\n' in path or '\r' in path:
+                raise ValueError('Đường dẫn MP3 chương chứa ký tự xuống dòng.')
+            lines.append("file '" + path.replace("'", "'\\''") + "'\n")
+        manifest.write_text(''.join(lines), encoding='utf-8')
+        temporary = Path(folder) / 'merged.mp3'
+        _run_ffmpeg([ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-xerror', '-y',
+                     '-f', 'concat', '-safe', '0', '-i', str(manifest),
+                     '-map', '0:a:0', '-c:a', 'copy', str(temporary)], timeout=timeout)
+        if not temporary.is_file() or temporary.stat().st_size == 0:
+            raise RuntimeError('MP3 ghép rỗng sau khi xuất.')
+        _run_ffmpeg([ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-xerror',
+                     '-i', str(temporary), '-map', '0:a:0', '-f', 'null', '-'], timeout=timeout)
+        os.replace(temporary, output)

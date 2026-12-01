@@ -10,11 +10,17 @@ from urllib.parse import unquote, urlsplit
 import xml.etree.ElementTree as ET
 import zipfile
 
+from pypdf import PdfReader
+from pypdf.errors import PyPdfError
+
 __all__ = ["DraftChapter", "load_epub", "load_story", "split_txt"]
 
 _MAX_META_BYTES = 16 * 1024 * 1024
 _MAX_DOC_BYTES = 32 * 1024 * 1024
 _MAX_TOTAL_EPUB_BYTES = 256 * 1024 * 1024
+_MAX_PDF_BYTES = 256 * 1024 * 1024
+_MAX_PDF_PAGES = 5000
+_MAX_PDF_TEXT_CHARS = 64 * 1024 * 1024
 _MAX_HEADING_LENGTH = 100
 
 _IDPF_OBFUSCATION = "http://www.idpf.org/2008/embedding"
@@ -184,6 +190,11 @@ def load_story(path: Path, encoding: str | None = None) -> list[DraftChapter]:
             raise ValueError("The encoding parameter is only supported for TXT files")
         return _load_epub(story_path)[0]
 
+    if suffix == ".pdf":
+        if encoding is not None:
+            raise ValueError("The encoding parameter is only supported for TXT files")
+        return _load_pdf(story_path)
+
     raise ValueError(f"Unsupported story format: {story_path.suffix or '<none>'}")
 
 
@@ -195,6 +206,42 @@ def load_epub(path: Path) -> tuple[list[DraftChapter], str | None]:
         raise ValueError(f"Expected an .epub file: {epub_path}")
     return _load_epub(epub_path)
 
+def _load_pdf(path: Path) -> list[DraftChapter]:
+    if path.stat().st_size > _MAX_PDF_BYTES:
+        raise ValueError(f"PDF exceeds the size limit: {path}")
+
+    try:
+        reader = PdfReader(path, strict=False)
+        if reader.is_encrypted:
+            raise ValueError(
+                "PDF is password-protected; remove the password or export an unprotected copy"
+            )
+        page_count = len(reader.pages)
+        if page_count == 0:
+            raise ValueError(f"PDF has no readable pages: {path}")
+        if page_count > _MAX_PDF_PAGES:
+            raise ValueError(f"PDF has too many pages ({page_count} > {_MAX_PDF_PAGES})")
+
+        texts: list[str] = []
+        total_chars = 0
+        for page in reader.pages:
+            page_text = page.extract_text() or ""
+            if not page_text.strip():
+                continue
+            total_chars += len(page_text)
+            if total_chars > _MAX_PDF_TEXT_CHARS:
+                raise ValueError("PDF text content exceeds the safety limit")
+            texts.append(page_text)
+    except PyPdfError as exc:
+        raise ValueError(f"Invalid or malformed PDF: {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Failed to read PDF: {path}") from exc
+
+    if not texts:
+        raise ValueError(
+            "PDF contains no extractable text (image-only/scanned PDFs are not supported; OCR is not available)"
+        )
+    return split_txt("\n\n".join(texts))
 
 def split_txt(text: str) -> list[DraftChapter]:
     normalized = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")

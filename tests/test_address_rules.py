@@ -356,7 +356,7 @@ def test_legacy_migration_to_v5_preserves_progress(tmp_path: Path, legacy_versio
         )
 
     with Project(tmp_path / 'book') as reopened:
-        assert reopened.db.execute('PRAGMA user_version').fetchone()[0] == 9
+        assert reopened.db.execute('PRAGMA user_version').fetchone()[0] == 11
         spans = reopened.spans(1, 'vi')
         assert all(s.addressee_kind == 'unknown' and s.addressee_id is None and not s.addressee_manual for s in spans)
         assert spans[0].translation == 'Chào bạn'
