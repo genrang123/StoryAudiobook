@@ -185,15 +185,10 @@ def load_story(path: Path, encoding: str | None = None) -> list[DraftChapter]:
         text = _decode_txt_bytes(raw, encoding=encoding)
         return split_txt(text)
 
-    if suffix == ".epub":
+    if suffix in ('.epub', '.pdf'):
         if encoding is not None:
             raise ValueError("The encoding parameter is only supported for TXT files")
-        return _load_epub(story_path)[0]
-
-    if suffix == ".pdf":
-        if encoding is not None:
-            raise ValueError("The encoding parameter is only supported for TXT files")
-        return _load_pdf(story_path)
+        return _load_epub(story_path)[0] if suffix == '.epub' else _load_pdf(story_path)
 
     raise ValueError(f"Unsupported story format: {story_path.suffix or '<none>'}")
 
@@ -409,7 +404,7 @@ def _load_epub(path: Path) -> tuple[list[DraftChapter], str | None]:
             if total_read > _MAX_TOTAL_EPUB_BYTES:
                 raise ValueError("EPUB uncompressed content exceeds safety limit")
 
-            doc_text = _decode_html_bytes(doc_bytes)
+            doc_text = _decode_txt_bytes(doc_bytes)
             extracted_text, first_heading, head_title, doc_non_reading = _extract_html_content(
                 doc_text
             )
@@ -709,7 +704,7 @@ class _NavHtmlParser(HTMLParser):
 
 
 def _parse_nav_document(data: bytes, base_dir: str) -> tuple[dict[str, str], set[str]]:
-    text = _decode_html_bytes(data)
+    text = _decode_txt_bytes(data)
     parser = _NavHtmlParser(base_dir)
     parser.feed(text)
     parser.close()
@@ -768,10 +763,6 @@ def _is_html_item(item: _ManifestItem) -> bool:
     if not item.media_type:
         return posixpath.splitext(item.href)[1].lower() in _HTML_EXTENSIONS
     return False
-
-
-def _decode_html_bytes(raw: bytes) -> str:
-    return _decode_txt_bytes(raw, encoding=None)
 
 
 class _HtmlTextExtractor(HTMLParser):

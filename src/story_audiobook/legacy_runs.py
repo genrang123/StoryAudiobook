@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Generator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 import hashlib
@@ -13,7 +14,6 @@ import sqlite3
 import stat
 import sys
 import tempfile
-from typing import Iterator
 
 from .importers import DraftChapter
 from .project_library import checked_title
@@ -40,7 +40,7 @@ class LegacyGroup:
     title: str
     paths: tuple[Path, ...]
     digest: str
-    _sources: tuple[_Source, ...]
+    sources: tuple[_Source, ...]
 
 
 def _stamp(path: Path) -> _Stamp:
@@ -104,7 +104,7 @@ def discover_legacy(paths: list[Path]) -> list[LegacyGroup]:
             continue
         if source:
             by_digest[source.digest].append(source)
-    groups = []
+    groups: list[LegacyGroup] = []
     for digest, sources in by_digest.items():
         unique = {s.path: s for s in sources}
         ordered = tuple(sorted(unique.values(), key=lambda s: (s.number, s.path)))
@@ -113,7 +113,7 @@ def discover_legacy(paths: list[Path]) -> list[LegacyGroup]:
 
 
 @contextmanager
-def _locked(root: Path) -> Iterator[None]:
+def _locked(root: Path) -> Generator[None, None, None]:
     path = root / '.project.lock'
     _stamp(path)
     with path.open('r+b') as lock:
@@ -130,7 +130,7 @@ def _locked(root: Path) -> Iterator[None]:
 
 
 def adopted_paths(project_roots: list[Path]) -> set[Path]:
-    adopted = set()
+    adopted: set[Path] = set()
     for root in project_roots:
         if not (root / _REPORT).is_file():
             continue
@@ -155,7 +155,7 @@ def import_warnings(destination: Path) -> list[str]:
 
 
 def _files(root: Path) -> dict[Path, _Stamp]:
-    result = {}
+    result: dict[Path, _Stamp] = {}
     pending = [root]
     while pending:
         for path in pending.pop().iterdir():
@@ -168,7 +168,7 @@ def _files(root: Path) -> dict[Path, _Stamp]:
     return result
 
 
-def _insert(db: sqlite3.Connection, table: str, row: dict) -> int:
+def _insert(db: sqlite3.Connection, table: str, row: dict[str, object]) -> int:
     cols = ','.join('"' + k.replace('"', '""') + '"' for k in row)
     cursor = db.execute(f"INSERT INTO {table} ({cols}) VALUES ({','.join('?' for _ in row)})", tuple(row.values()))
     assert cursor.lastrowid is not None
@@ -223,7 +223,9 @@ def _import_rows(project: Project, db: sqlite3.Connection, chapters: dict[int, i
             if table == 'characters':
                 characters[old_id] = new_id
                 if old_public:
-                    public_ids[old_public] = character_registry.public_id(project, new_id)
+                    new_public = character_registry.public_id(project, new_id)
+                    assert new_public is not None
+                    public_ids[old_public] = new_public
             elif table == 'spans':
                 spans[old_id] = new_id
     if 'volume_prescans' in present:
@@ -256,14 +258,13 @@ def _import_rows(project: Project, db: sqlite3.Connection, chapters: dict[int, i
 
 def _shared(project: Project, db: sqlite3.Connection, main: sqlite3.Connection, is_main: bool,
             chapters: dict[int, int], characters: dict[int, int]) -> list[str]:
-    warnings = []
+    warnings: list[str] = []
     for name, value in db.execute('SELECT name,value FROM settings'):
         if name == 'novel_id':
             continue
         if name.startswith('voice_work:'):
-            receipt = json.loads(value)
-            state = receipt.get('state') if isinstance(receipt, dict) else None
-            if state in ('done', 'uncertain', 'failed', 'pending'):
+            receipt: dict[str, object] | list[object] | str | float | int | None = json.loads(value)
+            if isinstance(receipt, dict) and (state := receipt.get('state')) in ('done', 'uncertain', 'failed', 'pending'):
                 project.db.execute("INSERT OR IGNORE INTO work VALUES (?,'voice',?,0,?,?)",
                                    (min(chapters.values()), name.split(':', 1)[1], receipt.get('fingerprint', ''), state))
             else:
@@ -305,8 +306,8 @@ def _shared(project: Project, db: sqlite3.Connection, main: sqlite3.Connection, 
 
 def _media(root: Path, project: Project, files: dict[Path, _Stamp], chapters: dict[int, int],
            is_main: bool) -> list[str]:
-    warnings = []
-    skipped = set()
+    warnings: list[str] = []
+    skipped: set[str] = set()
     for path in files:
         parts = path.parts
         if path.as_posix() == _EPUB or parts[0] in ('project.db', '.project.lock', 'project.db-shm',
@@ -379,13 +380,13 @@ def import_legacy(group: LegacyGroup, main_path: Path, destination: Path, title:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='.legacy-import-', dir=destination.parent)))
         stage = tmp / 'book'
         warnings: list[str] = []
-        origins = []
+        origins: list[dict[str, str | int]] = []
         with Project(stage, create=True) as project:
             project.db.execute('CREATE TABLE legacy_origins (original TEXT PRIMARY KEY, volume_id INTEGER NOT NULL '
                                'REFERENCES volumes(id) ON DELETE CASCADE, run INTEGER NOT NULL, '
                                'db_stamp TEXT NOT NULL, epub_stamp TEXT NOT NULL)')
             main_run = group.paths.index(main_path) + 1
-            for number, source in enumerate(group._sources, 1):
+            for number, source in enumerate(group.sources, 1):
                 path = source.path
                 db = readers[path]
                 rows = db.execute('SELECT id,title,text,included FROM chapters ORDER BY id').fetchall()
@@ -395,10 +396,11 @@ def import_legacy(group: LegacyGroup, main_path: Path, destination: Path, title:
                     actual = project.db.execute('SELECT source_sha256 FROM volumes WHERE id=1').fetchone()[0]
                     if actual != group.digest:
                         raise ValueError(f'EPUB đã thay đổi khi sao chép: {path}')
-                    ids = [c.id for c in project.chapters()]
                 with project.db:
                     project.db.execute('BEGIN')
-                    if number != 1:
+                    if number == 1:
+                        ids = [c.id for c in project.chapters()]
+                    else:
                         _, ids = volume_runs.add_import_run(project, 1, drafts)
                     chapters = dict(zip((r[0] for r in rows), ids, strict=True))
                     characters = _import_rows(project, db, chapters)
@@ -415,7 +417,7 @@ def import_legacy(group: LegacyGroup, main_path: Path, destination: Path, title:
             volume_runs.set_main(project, 1, main_run)
             with project.db:
                 project.db.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)', saved)
-                main_source = group._sources[main_run - 1]
+                main_source = group.sources[main_run - 1]
                 name = None
                 if main_db.execute("SELECT 1 FROM sqlite_master WHERE name='volumes'").fetchone():
                     name = main_db.execute('SELECT source_name FROM volumes').fetchone()[0]

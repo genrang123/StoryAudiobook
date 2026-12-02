@@ -121,6 +121,7 @@ def test_invalid_script_logs_unit_and_safe_location(tmp_path, fault, detail):
         assert any(frame['file'] == 'script_pipeline.py' and frame['line'] > 0 for frame in row['traceback'])
         assert all(set(frame) == {'file', 'line', 'function'} for frame in row['traceback'])
         assert row['host'] == '127.0.0.1:8765' and row['model'] == 'test-model' and row['mode'] == 'prompt'
+        assert row['reasoning_effort'] == 'medium'
         assert all(value not in str(records) for value in (
             secret, 'private-url-path', 'Private chapter title', 'TEMP_PRIVATE_CHARACTER',
         ))

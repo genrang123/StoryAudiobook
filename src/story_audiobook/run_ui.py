@@ -2,21 +2,26 @@
 from __future__ import annotations
 
 import sqlite3
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QMessageBox, QVBoxLayout,
+    QAbstractItemView, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QMessageBox, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import ListWidget, PrimaryPushButton, PushButton
 
 from . import project_runs
 from .design import apply_design, heading
+from .store import Chapter, Project
+
+
 
 
 class RunDialog(QDialog):
     requested = Signal(str, int)
 
-    def __init__(self, label, runs, can_continue, parent, *, volume_label=None, can_restart=True):
+    def __init__(self, label: str, runs: list[project_runs.Run], can_continue: bool, parent: QWidget,
+                 *, volume_label: str | None = None, can_restart: bool = True) -> None:
         super().__init__(parent)
         apply_design()
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -88,14 +93,13 @@ class RunDialog(QDialog):
         self.resume.setVisible(can_continue and volume_label is not None)
         self.restart.setVisible(can_restart and volume_label is not None)
 
-        def selection(row):
-            valid = 0 <= row < len(runs)
-            run = runs[row] if valid else None
-            self.switch.setEnabled(valid and not run.active)
-            self.promote.setEnabled(valid and not run.main)
-            self.resume.setEnabled(valid and run.active)
-            self.restart.setEnabled(valid and run.active)
-            self.remove.setEnabled(valid and len(runs) > 1 and not run.main)
+        def selection(row: int) -> None:
+            run = runs[row] if 0 <= row < len(runs) else None
+            self.switch.setEnabled(run is not None and not run.active)
+            self.promote.setEnabled(run is not None and not run.main)
+            self.resume.setEnabled(run is not None and run.active)
+            self.restart.setEnabled(run is not None and run.active)
+            self.remove.setEnabled(run is not None and len(runs) > 1 and not run.main)
             if run is None:
                 self.selection_hint.setText('Chưa chọn phiên bản nào.')
                 return
@@ -112,7 +116,7 @@ class RunDialog(QDialog):
         else:
             selection(-1)
 
-        def confirm(action):
+        def confirm(action: str) -> None:
             row = self.rows.currentRow()
             if not (0 <= row < len(runs)):
                 return
@@ -152,7 +156,7 @@ class RunDialog(QDialog):
             box.button(QMessageBox.StandardButton.No).setText('Hủy')
             box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
-            def answered(result):
+            def answered(result: int) -> None:
                 if result == QMessageBox.StandardButton.Yes:
                     self.accept()
                     self.requested.emit(action, run.number)
@@ -169,7 +173,26 @@ class RunDialog(QDialog):
 class RunControlsMixin:
     _run_volume: int | None = None
 
-    def _manage_project_runs(self):
+    if TYPE_CHECKING:
+        project: Project | None
+        _chapters: list[Chapter]
+        _volume_titles: dict[int, str]
+        _quick_project: bool
+        _closing: bool
+
+        def _busy(self) -> bool: ...
+        def _current_chapter(self) -> Chapter | None: ...
+        def _set_progress(self, message: str) -> None: ...
+        def _refresh_all(self) -> None: ...
+        def _start_epub_prepare(self, *, retry_uncertain: bool = False, restart: bool = False) -> None: ...
+        def _advance_epub(self) -> None: ...
+        def _schedule_goal(self) -> None: ...
+        def _stop_browsing(self) -> None: ...
+        def _set_project(self, opened: Project | None) -> None: ...
+        def _select_chapter(self, chapter: Chapter) -> None: ...
+
+    def _manage_project_runs(self) -> None:
+        assert isinstance(self, QWidget)
         project = self.project
         if project is None or self._busy():
             return
@@ -186,7 +209,7 @@ class RunControlsMixin:
         dialog = RunDialog(label, runs, self._quick_project or project.setting('goal_mode') == '1', self,
                            volume_label=volume_label, can_restart=self._quick_project)
 
-        def requested(action, number):
+        def requested(action: str, number: int) -> None:
             if self.project is not project or self._busy() or self._closing:
                 return
             if action in {'resume', 'restart'}:

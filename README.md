@@ -59,6 +59,8 @@ Trong Quick, bật **Duyệt xưng hô đã lưu trước khi dịch** để xem
 
 Trong **Cài đặt → Kết nối AI**, bật hoặc tắt **Bật streaming** cho model đang dùng. Lựa chọn áp dụng cho cả **Thử kết nối** và các lượt chạy sau khi lưu, được giữ theo dự án và làm mặc định cho dự án Quick mới. Khi bật, app yêu cầu phản hồi từng phần qua SSE; khi tắt, app yêu cầu phản hồi JSON thông thường. Dự án chưa lưu lựa chọn này vẫn bật mặc định với `9router.sondoan.dev`, tắt với máy chủ khác. App chấp nhận `[DONE]` hoặc kết nối đóng sau `finish_reason: "stop"`, rồi kiểm tra đủ JSON trước khi lưu.
 
+Chọn **Cài đặt → Kết nối AI → Mức reasoning** để đặt `low`, `medium` hoặc `high`, mặc định `medium`. App gửi mức đã chọn bằng `reasoning_effort` cho các request chat, gồm cả **Thử kết nối**; model và máy chủ cần hỗ trợ tham số này. Mức cao hơn có thể dùng nhiều token và thời gian hơn. Bấm **Lưu** để áp dụng theo dự án và ghi nhớ cho dự án Quick mới; **Hủy** giữ cấu hình cũ.
+
 Đổi model, máy chủ, chế độ JSON hoặc streaming không làm mất bản pre-scan còn hợp lệ của phiên bản dự án đang mở, kể cả bản đã lưu từ phiên bản trước. Khi tiếp tục, app dùng model mới cho các yêu cầu còn dở; bản đang sửa trích dẫn vẫn chỉ gửi phần cần sửa. Nguồn thay đổi, tạo phiên bản dự án mới hoặc chọn **Chạy lại toàn phase 1** vẫn cần quét lại. Gửi dữ liệu đến máy chủ mới vẫn cần cấp quyền.
 
 Với streaming, app giới hạn riêng nội dung kết quả và dữ liệu truyền qua SSE. Các gói `reasoning_content` và thông tin bao ngoài không chiếm giới hạn 16 MiB của nội dung kết quả. Phản hồi vẫn bị chặn nếu vượt giới hạn truyền dữ liệu hoặc nội dung thực sự quá lớn; app không tự gửi lại lỗi này.
@@ -125,19 +127,23 @@ App nhận `runtime/venv/Scripts/python.exe` và snapshot VieNeu mà `runtime/mo
 
 Sau khi lưu, vào **Phân vai**, chọn bản gốc hoặc bản dịch rồi nạp danh mục. Mỗi engine giữ phân vai và khóa giọng riêng cho từng bản đọc. Chuyển sang OmniVoice không dùng hoặc ghi đè giọng VieNeu; chuyển lại VieNeu sẽ hiện phân vai VieNeu đã lưu. Dự án cũ tự tách các phân vai còn lưu theo engine khi mở. Nghe câu mẫu trước khi khóa giọng. Đổi model trong cùng engine mà model mới không có mã giọng đã lưu thì chọn lại giọng cho vai đó.
 
-OmniVoice không có giọng đặt tên sẵn. Trong **Phân vai**, chọn bản gốc hoặc bản dịch rồi bấm **AI tạo và gán giọng OmniVoice**. App gửi tên vai và vài câu mẫu cho máy chủ đã cấp quyền. OmniVoice tạo WAV trên máy, gán cho vai chưa có giọng trong tập đã chọn và giữ nguyên mọi giọng đã lưu. Nếu tạm dừng, bấm lại nút để tiếp tục từ vai còn thiếu; app dùng lại thiết kế đã nhận. Quick và GOAL cũng tự tạo giọng khi dùng OmniVoice, không cần tạo sẵn một giọng tiếng Việt. Quick vẫn chờ duyệt trước khi tạo MP3.
+Trong **Cài đặt → Whitelist giọng**, chọn engine và bản đọc, nạp danh mục rồi tích những giọng được phép dùng và bấm **Lưu**. **Hủy** bỏ các thay đổi chưa lưu. Danh sách lưu riêng theo dự án, engine và ngôn ngữ; cần mở dự án trước khi chỉnh whitelist. Tab **Phân vai** có nút **Whitelist giọng…** mở thẳng mục này. Bỏ chọn hết nghĩa là không cho phép gán thêm giọng. **Tự gán giọng**, **AI đề xuất giọng**, Quick và GOAL chỉ chọn giọng trong whitelist; các phân vai đã lưu vẫn được giữ nguyên. Bật **Cho phép dùng chung giọng khi thiếu** nếu muốn nhiều vai dùng cùng giọng khi danh sách đã chọn không đủ. Nếu tắt, app báo thiếu giọng thay vì tự dùng lặp hoặc lấy ngoài danh sách.
 
-Khi chọn một vai hoặc đổi giọng trong bảng **Phân vai**, khung **Giọng OmniVoice đang chọn** hiển thị mô tả dùng để tạo giọng và lời câu mẫu. Bấm **Nghe WAV mẫu** để phát đúng WAV đã lưu, không nạp model hoặc tổng hợp lại. Mô tả được lưu cùng giọng và vẫn xem được sau khi nạp lại danh mục. Giọng cũ chưa lưu mô tả hoặc giọng nhập từ WAV vẫn nghe được; app báo rõ khi không có mô tả, không tự gọi AI để đoán lại.
+**AI đề xuất giọng** nhận tên, ngôn ngữ và mô tả từng giọng trong whitelist, kèm giới tính/đặc điểm nhân vật và một số câu thoại mẫu. Mô tả giọng có thể ghi giới tính, độ tuổi, chất giọng và vùng giọng từ hồ sơ nguồn; app không tự nghe WAV để xác nhận các đặc điểm này. Thông tin thiếu hoặc mâu thuẫn được xem là chưa rõ, không đoán theo tên. **Tự gán giọng** chỉ phân bổ giọng còn dùng được và cân bằng lượt dùng khi cho phép dùng chung; không ghép theo mô tả nhân vật. Phân vai đã lưu vẫn được giữ nguyên.
 
-Dùng **Thêm giọng OmniVoice…** nếu muốn tự chọn nhãn như `female, middle-aged, low pitch` hoặc nhập WAV dài 1–20 giây và lời đúng như bản thu. Nghe thử, chọn giọng cho vai rồi lưu hoặc khóa. App dùng lại cùng mẫu qua các chương.
+Khi chọn một vai hoặc đổi giọng trong bảng **Phân vai**, khung **Giọng OmniVoice đang chọn** hiển thị mô tả giọng đã lưu và lời câu mẫu. Với thư viện ElevenLabs đã nhập, mô tả gồm nhãn và mô tả từ hồ sơ nguồn. Bấm **Nghe WAV mẫu** để phát đúng WAV đã lưu, không nạp model hoặc tổng hợp lại. Giọng cũ chưa lưu mô tả hoặc mẫu WAV tự nhập không có thông tin bổ sung vẫn nghe được; app báo rõ khi không có mô tả, không tự gọi AI để đoán lại.
+
+OmniVoice không có bộ preset đặt tên sẵn đi kèm model. Dùng **Thêm giọng OmniVoice…** để chuẩn bị preset trước khi chạy sách: nhập mô tả như `female, middle-aged, low pitch` hoặc WAV dài 1–20 giây cùng lời đúng như bản thu. Nghe duyệt mẫu rồi giữ giọng đó trong thư viện để dùng lại qua các sách và chương. Bảng danh mục cho nghe thử WAV đã lưu mà không tạo lại. Quick và GOAL chỉ dùng thư viện có sẵn, không tự sinh giọng mới. Nếu thư viện trống, app yêu cầu chuẩn bị giọng trước.
 
 Để dùng nhiều cảm xúc cho cùng một nhân vật, nhập giọng nền bằng **Thêm giọng OmniVoice… → Dùng WAV mẫu**, rồi gán giọng đó cho nhân vật. Chọn giọng nền trong **Phân vai** và bấm **Thêm mẫu cảm xúc…** để nhập lần lượt `neutral`, `angry`, `sad`, `happy`, mỗi mẫu kèm lời chép đúng bản thu. Nên dùng đoạn 5–10 giây, chỉ một người nói, không nhạc và không chồng giọng. Tất cả mẫu của một giọng phải là cùng người nói và bạn phải có quyền sử dụng; app không tự tải YouTube, podcast hay phim và không xác minh danh tính người nói.
 
 Khi tạo audio, chỉ lời thoại chọn mẫu theo `emotion` đã lưu trong kịch bản; người dẫn chuyện và độc thoại nội tâm giữ giọng đã gán. Nếu chưa có cảm xúc tương ứng, app báo trong nhật ký rồi dùng mẫu `neutral`, nếu chưa có `neutral` thì dùng giọng nền. Mẫu cảm xúc được lưu riêng, không thay WAV nền hay giọng đã gán. Chạy tạo audio lại để áp dụng mẫu mới; cache phân biệt từng mẫu nên không nhầm WAV giữa các cảm xúc. Kịch bản cũ giữ nhãn đã lưu, không tự gọi lại LLM. Chọn mẫu có diễn xuất có thể giúp chuyển sắc thái, nhưng không bảo đảm model diễn đúng mức hoặc giữ giọng tuyệt đối.
 
-Bản đóng gói hiện tại là `dist/FluentUI/StoryAudiobook.exe`, đã có tự điền và ghi nhớ cấu hình riêng cho từng engine. `StoryAudiobook-OmniVoice.exe` là bản sao cũ, không được cập nhật trong lần build này; hãy dùng EXE gốc. Tên EXE không chọn engine. Để dùng OmniVoice, chọn engine trong **Cài đặt** rồi lưu. Nếu đang ở giao diện Quick và muốn đổi sang **Bản gốc**, bật điều khiển thủ công để hiện lựa chọn bản đọc.
+Tác vụ chọn cảm xúc chạy tự động trong worker tạo audio, không mở hộp thoại và không thêm bước duyệt. Nhật ký từng chương ghi số đoạn khớp mẫu, dùng neutral hoặc dùng giọng gốc. Nút nhập mẫu chỉ là tùy chọn; thiếu mẫu không chặn xuất audio. OmniVoice hiện cài không hỗ trợ lệnh tạo mẫu `angry`, `sad`, `happy`; app không tự sinh mẫu rồi gắn nhãn cảm xúc không được model hỗ trợ.
 
-Giọng OmniVoice nằm trong `omnivoice-voices/` cạnh các thư mục dự án của thư viện mặc định (`Documents/StoryAudiobook`). Sao lưu thư mục này cùng dự án nếu muốn tạo thêm audio trên máy khác. Các WAV mẫu dùng ở máy, không gửi lên chat; nếu bật AI đề xuất giọng, máy chủ vẫn nhận tên giọng và thông tin phân vai như với engine khác.
+Bản đóng gói hiện tại là `dist/FluentUI/StoryAudiobook.exe`, có cấu hình clone tự nhiên, **Mức reasoning**, **Whitelist giọng** và gửi mô tả giọng khi AI đề xuất phân vai. App tự điền và ghi nhớ cấu hình riêng cho từng engine. Tên EXE không chọn engine. Để dùng OmniVoice, chọn engine trong **Cài đặt** rồi lưu. Nếu đang ở giao diện Quick và muốn đổi sang **Bản gốc**, bật điều khiển thủ công để hiện lựa chọn bản đọc.
+
+Giọng OmniVoice nằm trong `omnivoice-voices/` cạnh các thư mục dự án của thư viện mặc định (`Documents/StoryAudiobook`). Sao lưu thư mục này cùng dự án nếu muốn tạo thêm audio trên máy khác. Các WAV mẫu dùng ở máy, không gửi lên chat; nếu bật AI đề xuất giọng, máy chủ nhận tên, ngôn ngữ, mô tả giọng và thông tin phân vai, đặc điểm nhân vật, câu thoại mẫu cần cho đề xuất.
 
 Mã ngôn ngữ chung như `en` cho phép cả giọng `en-US` và `en-GB`. Nếu chọn `en-US` cho bản đọc, app không cho chọn hoặc đề xuất giọng khai báo `en-GB`. Nút nghe mẫu trong **Cài đặt** ưu tiên ngôn ngữ gốc rồi đến ngôn ngữ đích. Nếu model không hỗ trợ cả hai, app báo lỗi thay vì đọc mẫu bằng ngôn ngữ khác.
 
@@ -147,9 +153,11 @@ Khi tạo audio, OmniVoice gom các clip chưa có WAV theo độ dài văn bả
 
 OmniVoice giữ nguyên âm nhỏ ở đầu/cuối, không dùng bước cắt im lặng và fade của model vì có thể làm cụt âm cuối. WAV sinh bằng cấu hình cũ không được dùng lại; tạo audio lại để thay MP3 bị lỗi. App giữ nguyên giọng đã gán và không xóa WAV hay MP3 cũ trước khi xuất thành công.
 
+Với OmniVoice, app giữ khoảng nghỉ tự nhiên trong mẫu tham chiếu, tắt `denoise` và dùng `guidance_scale=2.3` khi đọc thử hoặc tạo audio đơn/batch. Cấu hình này dành cho mẫu giọng sạch; độ giống giọng và cảm xúc vẫn cần nghe đánh giá. Giọng và phân vai đã lưu được giữ nguyên. MP3 đã xuất không tự thay đổi; chọn chạy lại bước audio để áp dụng cấu hình mới.
+
 Đồng hồ **Thời gian** ở thanh trạng thái đo lần xử lý hiện tại, gồm cả nạp model và xuất file. Đồng hồ giữ kết quả khi xong, tạm dừng hoặc lỗi; lần chạy tiếp theo tính lại từ đầu. Thời gian cuối cũng có trong nhật ký tiến trình.
 
-Khi hoàn tất phase audio, app tự ghép MP3 các chương được chọn theo thứ tự truyện. Chạy theo tập tạo `audio/vi/tap-0001.mp3` tương ứng số tập; chạy cả bộ tạo `audio/vi/toan-bo.mp3`. Mở thư mục audio để lấy file, đường dẫn cũng được ghi trong nhật ký tiến trình. App giữ MP3 từng chương và ghép không mã hóa lại. Nếu ghép lỗi, file ghép cũ vẫn giữ nguyên; chạy lại phase audio để thử ghép lại từ MP3 chương đã có.
+Khi hoàn tất phase audio, app chỉ giữ một MP3 cho phạm vi đã chạy: theo tập là `audio/vi/tap-0001.mp3`, cả bộ là `audio/vi/toan-bo.mp3`. MP3 chương được xóa sau khi ghép và kiểm tra thành công; clip WAV được dọn sau khi xuất MP3 chương. Nếu tạm dừng hoặc lỗi, app giữ phần đã làm để tiếp tục và không xóa file cuối cũ. Bảng xuất và nút phát mở file ghép. Đổi giọng hoặc nội dung vẫn được, nhưng có thể phải tổng hợp lại cả phạm vi vì không còn cache clip và MP3 chương sau khi hoàn tất.
 
 ## Thao tác theo chương trong trình chỉnh sửa
 
@@ -175,10 +183,13 @@ Khi mở dự án cũ, app nâng cấu trúc dữ liệu và giữ các chương
 
 ## Kiểm tra và đóng gói
 
+Cài các công cụ kiểm tra bằng `.venv\Scripts\python -m pip install -e ".[dev]"`. Trong VS Code, chọn interpreter `.venv\Scripts\python.exe` để Pylance dùng đúng các thư viện của app. Các engine TTS được nạp động trong worker bằng Python riêng đã cấu hình cho từng engine; không cần cài PyTorch hoặc các engine vào `.venv` của app chỉ để kiểm tra kiểu.
+
 ```powershell
 .venv\Scripts\python -m pytest
 .venv\Scripts\python -m ruff check src tests
 .venv\Scripts\python -m mypy src
+.venv\Scripts\python -m pyright --pythonpath .venv\Scripts\python.exe src
 .venv\Scripts\python -m PyInstaller --distpath dist\FluentUI --workpath build\FluentUI packaging\story_audiobook.spec
 ```
 

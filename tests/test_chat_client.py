@@ -249,10 +249,11 @@ def test_output_limit_keeps_usage_and_response_with_one_request(monkeypatch, tmp
     assert row['request_id'] not in conn.request.call_args.kwargs['body'].decode()
 
 
+@pytest.mark.parametrize('effort', ['low', 'medium', 'high'])
 @pytest.mark.parametrize('hostname', ['9router.sondoan.dev', 'api.example.test'])
 @pytest.mark.parametrize('mode', ['prompt', 'json_schema'])
 @pytest.mark.parametrize('streaming', [False, True])
-def test_explicit_streaming_choice_overrides_endpoint_default(monkeypatch, hostname, mode, streaming):
+def test_explicit_streaming_choice_overrides_endpoint_default(monkeypatch, hostname, mode, streaming, effort):
     usage = {'prompt_tokens': 5, 'completion_tokens': 2}
     if streaming:
         events = [{'choices': [{'delta': {'content': '{"ok":true}'}, 'finish_reason': 'stop'}]},
@@ -263,12 +264,14 @@ def test_explicit_streaming_choice_overrides_endpoint_default(monkeypatch, hostn
                            'usage': usage}).encode()
     conn = _mock_chat_reply(monkeypatch, 'text/event-stream' if streaming else 'application/json', body)
     on_usage = Mock()
-    client = ChatClient(ChatConfig(f'https://{hostname}/v1', 'm', mode, streaming=streaming), on_usage=on_usage)
+    client = ChatClient(ChatConfig(f'https://{hostname}/v1', 'm', mode, streaming=streaming,
+                                 reasoning_effort=effort), on_usage=on_usage)
     schema = {'type': 'object', 'properties': {'ok': {'type': 'boolean'}}, 'required': ['ok']}
     assert client.complete('Classify', {}, schema, kind='scene') == {'ok': True}
     on_usage.assert_called_once_with('scene', 5, 2, ANY)
     request = json.loads(conn.request.call_args.kwargs['body'])
     assert request['stream'] is streaming
+    assert request['reasoning_effort'] == effort
     assert conn.request.call_args.kwargs['headers']['Accept'] == (
         'text/event-stream' if streaming else 'application/json')
     if streaming:
@@ -283,6 +286,12 @@ def test_explicit_streaming_choice_overrides_endpoint_default(monkeypatch, hostn
 def test_chat_config_rejects_non_boolean_streaming(streaming):
     with pytest.raises(ValueError, match='Streaming must be a boolean'):
         ChatConfig('http://127.0.0.1:8080', 'm', streaming=streaming)
+
+
+@pytest.mark.parametrize('effort', [None, '', 'minimal', 'HIGH', True, 1, [], {}])
+def test_chat_config_rejects_invalid_reasoning_effort(effort):
+    with pytest.raises(ValueError, match='Reasoning effort must be one of'):
+        ChatConfig('http://127.0.0.1:8080', 'm', reasoning_effort=effort)
 
 
 def test_normalize_base_url_valid_cases(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -357,6 +366,7 @@ def test_chat_config_is_frozen_and_validated() -> None:
     assert cfg.base_url == "http://127.0.0.1:8080/v1"
     assert cfg.model == "qwen2.5"
     assert cfg.mode == "prompt"
+    assert cfg.reasoning_effort == 'medium'
 
     with pytest.raises(FrozenInstanceError):
         cfg.model = "other"  # type: ignore[misc]
@@ -533,6 +543,7 @@ def test_chat_client_prompt_and_json_schema_modes() -> None:
         schema_client.probe()
 
     assert all(body["max_tokens"] == 131072 for _, _, body in captured)
+    assert all(body['reasoning_effort'] == 'medium' for _, _, body in captured)
     assert captured[0][0] == "/custom/v1/chat/completions"
     assert captured[0][1] is None
     assert "response_format" not in captured[0][2]

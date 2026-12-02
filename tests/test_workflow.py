@@ -159,7 +159,9 @@ def test_render_skips_symbol_only_clips_preserves_text_order_and_reuses_cache(tm
         saved = project.spans(1, 'vi')
         render_book(project, tts, lambda _: None, lambda: False)
         assert [value.strip() for value in calls] == ['Xin chào.', 'Tạm biệt!']
-        assert project.audio_path(1, 'vi').read_bytes() == b'MP3:' + ''.join(calls).encode('utf-8')
+        assert project.audio_playback_path(1, 'vi').read_bytes() == b'MP3:' + ''.join(calls).encode('utf-8')
+        assert not project.audio_path(1, 'vi').exists()
+        assert list((project.output_root / 'clips').iterdir()) == []
         assert project.spans(1, 'vi') == saved
         assert project.chapters()[0].text == text
         calls.clear()
@@ -250,20 +252,20 @@ def test_audio_batch_eight_groups_lengths_preserves_cache_order_tail_and_pause(t
         runner = Runner(project)
         if mode == 'failure':
             with pytest.raises(ValueError):
-                runner._audio_chapter(project.chapters()[0], 'vi', Session(), identity, 'vi', {'voice'}, lambda: stopped)
+                runner.audio_chapter(project.chapters()[0], 'vi', Session(), identity, 'vi', {'voice'}, lambda: stopped)
             row = json.loads((project.root / 'chat-errors.jsonl').read_text().splitlines()[-1])
             assert row['unit'] == unique.index(expected_jobs[1]) + 1
             assert row['audio']['batch_index'] == 1 and row['audio']['batch_size'] == 8
             assert list(cache.iterdir()) == [cached]
             return
-        done = runner._audio_chapter(project.chapters()[0], 'vi', Session(), identity, 'vi', {'voice'},
+        done = runner.audio_chapter(project.chapters()[0], 'vi', Session(), identity, 'vi', {'voice'},
                                      lambda: stopped, force=mode == 'force')
         assert calls[0] == expected_jobs[:8]
         if mode == 'pause':
             assert not done and len(calls) == 1
             assert not project.audio_path(1, 'vi').is_file()
             stopped = False
-            assert runner._audio_chapter(project.chapters()[0], 'vi', Session(), identity, 'vi', {'voice'}, lambda: False)
+            assert runner.audio_chapter(project.chapters()[0], 'vi', Session(), identity, 'vi', {'voice'}, lambda: False)
             assert calls[1:] == [expected_jobs[8:]]
             assert project.audio_path(1, 'vi').read_bytes() == b'MP3:' + text.replace(' ', '').replace('Two.', 'OLD').encode()
             return
@@ -272,7 +274,7 @@ def test_audio_batch_eight_groups_lengths_preserves_cache_order_tail_and_pause(t
         expected = text.replace(' ', '').encode() if mode == 'force' else text.replace(' ', '').replace('Two.', 'OLD').encode()
         assert project.audio_path(1, 'vi').read_bytes() == b'MP3:' + expected
         calls.clear()
-        assert runner._audio_chapter(project.chapters()[0], 'vi', Session(), identity, 'vi', {'voice'}, lambda: False)
+        assert runner.audio_chapter(project.chapters()[0], 'vi', Session(), identity, 'vi', {'voice'}, lambda: False)
         assert calls == []
 
 
@@ -467,7 +469,7 @@ def test_render_book_keeps_manual_translation_edits(
                                    (chapter.id, 'vi', 'stub'))
             return True
 
-        monkeypatch.setattr(Runner, '_audio_chapter', fake_audio)
+        monkeypatch.setattr(Runner, 'audio_chapter', fake_audio)
         messages: list[str] = []
         render_book(project, tts, messages.append, lambda: False)
         assert manual.read_text(encoding='utf-8') == 'bản dịch tự sửa'
@@ -569,15 +571,15 @@ def test_append_reuses_returning_voice_after_reopen(tmp_path, monkeypatch):
         project.set_setting('goal_mode', '1')
         run(project)
         saved = project.voice_assignments('vi', "kokoro")
-        first = project.audio_path(1, 'vi')
-        stamp = first.stat().st_mtime_ns
+        first = project.audio_playback_path(1, 'vi')
+        first_audio = first.read_bytes()
         export = (root / EXPORT_NAME).read_bytes()
     with Project(root) as project:
         project.append_volume(books[1], load_epub(books[1])[0])
         run(project)
         assert asked[-1] == ['Linh']
         assert saved.items() <= project.voice_assignments('vi', "kokoro").items()
-        assert first.stat().st_mtime_ns == stamp and project.audio_current(1, 'vi')
+        assert first.read_bytes().startswith(first_audio) and project.audio_current(1, 'vi')
         assert project.audio_current(2, 'vi')
         assert (root / EXPORT_NAME).read_bytes() == export
         assert 'Linh' in (root / 'ban-dich-bo.vi.txt').read_text(encoding='utf-8')
@@ -878,12 +880,12 @@ def test_full_phase_retries_refresh_outputs_without_losing_audio_on_failure(tmp_
         assert calls == ['First.', 'Second.']
         assert phase_state(project, 3, engine="kokoro") == 'done'
         approve_phase(project, 3, engine="kokoro")
-        saved = {c.id: project.audio_path(c.id, 'vi').read_bytes() for c in project.chapters()}
+        saved = {c.id: project.audio_playback_path(c.id, 'vi').read_bytes() for c in project.chapters()}
         clips = {p.name: p.read_bytes() for p in (project.root / 'clips').glob('*.wav')}
         fail = True
         with pytest.raises(RuntimeError, match='TTS stopped'):
             render_book(project, tts, lambda _: None, lambda: False, restart=True)
-        assert {c.id: project.audio_path(c.id, 'vi').read_bytes() for c in project.chapters()} == saved
+        assert {c.id: project.audio_playback_path(c.id, 'vi').read_bytes() for c in project.chapters()} == saved
         assert {p.name: p.read_bytes() for p in (project.root / 'clips').glob('*.wav')} == clips
 
         before = endpoint.calls
@@ -975,7 +977,7 @@ def test_single_chapter_prescan_uncertainty_is_anchored_to_the_whole_volume(tmp_
             prepare_book(project, endpoint, tts, lambda _: None, lambda: False, chapter_id=2)
         assert [kind for kind, _ in calls] == ['prescan']
         assert [chapter['id'] for chapter in calls[0][1]['chapters']] == [1, 2]
-        assert workflow._uncertain(project, [project.chapters()[1]]) == {(1, 'prescan', '', 0)}
+        assert workflow.uncertain_work(project, [project.chapters()[1]]) == {(1, 'prescan', '', 0)}
     fail = False
     with Project(root) as project:
         with pytest.raises(UncertainError):
@@ -986,7 +988,7 @@ def test_single_chapter_prescan_uncertainty_is_anchored_to_the_whole_volume(tmp_
         scripts = [payload for kind, payload in calls if kind == 'script']
         assert len(scripts) == 1 and scripts[0]['chapter'] == 'Two'
         assert project.spans(1) == [] and project.status(2, 'translate', TARGET) == 'done'
-        assert not workflow._uncertain(project, project.chapters())
+        assert not workflow.uncertain_work(project, project.chapters())
 
 
 @pytest.mark.parametrize('scope', [None, 1])
@@ -1026,8 +1028,13 @@ def test_render_merges_only_included_chapters_in_scope_and_retries_merge(tmp_pat
         monkeypatch.setattr(workflow, 'merge_chapters', lambda chapters, destination:
                             destination.write_bytes(b''.join(p.read_bytes() for p in chapters)))
         monkeypatch.setattr(workflow.TtsSession, 'synthesize', lambda *_: pytest.fail('Must reuse chapter audio'))
+        expected = b''.join(project.audio_path(c.id, 'vi').read_bytes() for c in selected)
         render_book(project, tts, lambda _: None, lambda: False, volume_id=scope)
-        assert output.read_bytes() == b''.join(project.audio_path(c.id, 'vi').read_bytes() for c in selected)
+        assert output.read_bytes() == expected
+        assert list(output.parent.glob('*.mp3')) == [output]
+        assert not list((project.output_root / 'clips').glob('*.wav'))
+        assert all(project.audio_current(c.id, 'vi') for c in selected)
+        assert all(project.audio_playback_path(c.id, 'vi') == output for c in selected)
         assert phase_state(project, 3, scope, engine='kokoro') == 'done'
         approve_phase(project, 3, scope, engine='kokoro')
         render_book(project, tts, lambda _: None, lambda: False, volume_id=scope)
@@ -1036,6 +1043,43 @@ def test_render_merges_only_included_chapters_in_scope_and_retries_merge(tmp_pat
         with pytest.raises(workflow.PausedError):
             render_book(project, tts, lambda _: None, lambda: True, volume_id=scope)
         assert output.read_bytes() == before
+
+
+def test_single_output_reopens_then_voice_change_regenerates(tmp_path, monkeypatch):
+    tts = _tts(tmp_path, monkeypatch)
+    endpoint = _Endpoint()
+    root = tmp_path / 'book'
+    with _project(tmp_path, 'First. Second.') as project:
+        project.allow_endpoint(endpoint.config.base_url)
+        prepare_book(project, endpoint, tts, lambda _: None, lambda: False)
+        approve_phase(project, 1, engine='kokoro')
+        translate_book(project, endpoint, lambda _: None, lambda: False, engine='kokoro')
+        approve_phase(project, 2, engine='kokoro')
+        render_book(project, tts, lambda _: None, lambda: False)
+        approve_phase(project, 3, engine='kokoro')
+        output = project.audio_playback_path(1, TARGET)
+        old = output.read_bytes()
+    with Project(root) as project:
+        assert project.audio_current(1, TARGET)
+        assert phase_state(project, 3, engine='kokoro') == 'approved'
+        model, voice, locked = project.voice_assignments(TARGET, 'kokoro')['narrator']
+        project.set_voice(TARGET, 'narrator', model, 'vi_chi' if voice != 'vi_chi' else 'vi_an', locked)
+        assert not project.audio_current(1, TARGET)
+        assert output.read_bytes() == old
+        calls = []
+
+        def synthesize(_self, text, voice, _language, path):
+            calls.append(text)
+            path.write_bytes(voice.encode())
+
+        monkeypatch.setattr(workflow.TtsSession, 'synthesize', synthesize)
+        render_book(project, tts, lambda _: None, lambda: False)
+        assert calls == ['First.', 'Second.']
+        assert project.audio_current(1, TARGET)
+        assert output.read_bytes() != old
+        assert list(output.parent.glob('*.mp3')) == [output]
+        output.unlink()
+        assert not project.audio_current(1, TARGET)
 
 
 @pytest.mark.parametrize('version', ['original', 'vi'])
@@ -1101,19 +1145,30 @@ def test_dialogue_selects_emotional_reference_without_changing_narration(tmp_pat
         assert project.audio_path(1, version).read_bytes() == b'MP3:' + b''.join(
             f'{voice}:{text}'.encode() for text, voice in expected)
         assert any('confused' in message for message in messages)
+        assert any('Cảm xúc: đang tự chọn mẫu' in message for message in messages)
+        assert any('4 đoạn khớp mẫu, 1 đoạn dùng neutral, 0 đoạn dùng giọng gốc' in message
+                   for message in messages)
+        assert any('confused' in message and 'dùng mẫu neutral.' in message for message in messages)
         calls.clear()
-        assert runner._audio_chapter(project.chapters()[0], version, Session(), identity, 'vi', voices,
+        assert runner.audio_chapter(project.chapters()[0], version, Session(), identity, 'vi', voices,
                                      lambda: False, emotion_voices=mapping)
         assert calls == []
         mapping[('base', 'angry')] = 'angry-new'
-        assert runner._audio_chapter(project.chapters()[0], version, Session(), identity, 'vi', voices | {'angry-new'},
+        assert runner.audio_chapter(project.chapters()[0], version, Session(), identity, 'vi', voices | {'angry-new'},
                                      lambda: False, emotion_voices=mapping)
-        assert calls == [(expected[1][0], 'angry-new')]
+        assert sorted(calls) == sorted([(text, 'angry-new' if voice == 'angry' else voice) for text, voice in expected])
         calls.clear()
+        messages.clear()
         # Removing emotion mappings returns dialogue to the original assigned sample, never another speaker.
-        assert runner._audio_chapter(project.chapters()[0], version, Session(), identity, 'vi', voices,
-                                     lambda: False, emotion_voices={})
+        assert runner.audio_chapter(project.chapters()[0], version, Session(), identity, 'vi', voices,
+                                     lambda: False, progress=messages.append, emotion_voices={})
         assert {voice for _, voice in calls} == {'base'}
+        assert any('0 đoạn khớp mẫu, 0 đoạn dùng neutral, 5 đoạn dùng giọng gốc' in message
+                   for message in messages)
+        calls.clear()
+        assert not runner.audio_chapter(project.chapters()[0], version, Session(), identity, 'vi', voices,
+                                         lambda: True, emotion_voices=mapping)
+        assert calls == []
 
 
 def test_voice_proposal_excludes_emotion_samples_from_default_assignment(tmp_path):

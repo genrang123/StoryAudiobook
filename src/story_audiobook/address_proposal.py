@@ -1,11 +1,13 @@
 """Seed address defaults for recurring dialogue partners in bounded requests."""
 from collections.abc import Callable
 from time import monotonic
+from typing import Any
 
 from .address_rules import DirectedPairCount, list_address_rules, scan_listener_pairs, seed_default_rules, upsert_address_rule
 from .backend import UncertainError, _array, _digest, _object, _STR, _INT
 from .chat_client import ChatClient, ChatError, MAX_SCHEMA_ATTEMPTS, complete_unit, is_retryable_output
 from .diagnostics import record_failure
+from .json_types import is_dict, is_list
 from .store import Chapter, Project
 
 _SCHEMA = _object(rules=_array(_object(pair=_INT, self_term=_STR, address_term=_STR)))
@@ -31,7 +33,7 @@ def propose_address(project: Project, chapters: list[Chapter], version: str, cha
                 if r.target_kind == 'character' and (r.scope == 'default' or (r.scope == 'from_marker'
                     and r.chapter_id is not None and (project.chapter_volume(r.chapter_id), r.chapter_id) <= (volume, chapter)))}
     recurring = scan_listener_pairs(project, [c.id for c in chapters], min_count=2)
-    pending = []
+    pending: list[tuple[DirectedPairCount, str]] = []
     for p in recurring:
         if p.target_kind != 'character' or (p.speaker_id, p.target_id) in existing:
             continue
@@ -55,15 +57,16 @@ def _propose_batch(project: Project, chapter: int, version: str, chat: ChatClien
                    texts: dict[int, str], batch: list[tuple[DirectedPairCount, str]], later_volume: bool) -> None:
     pairs = [p for p, _ in batch]
     keys = [(chapter, 'address', version, p.sample_span_ids[0]) for p in pairs]
-    data = []
-    for idx, p in enumerate(pairs):
-        samples = []
+    data: list[dict[str, object]] = []
+    for pair_index, p in enumerate(pairs):
+        assert p.target_id is not None
+        samples: list[dict[str, str]] = []
         for span_id in p.sample_span_ids[:2]:
             ch, lo, hi = project.db.execute('SELECT chapter,start,end FROM spans WHERE id=?', (span_id,)).fetchone()
             text = texts[ch]
             samples.append({'before': text[max(0, lo-100):lo], 'turn': text[lo:min(hi, lo+200)], 'after': text[hi:hi+100]})
-        data.append({'pair': idx, 'speaker': names[p.speaker_id], 'listener': names[p.target_id], 'samples': samples})
-    payload = {'target_language': version, 'pairs': data}
+        data.append({'pair': pair_index, 'speaker': names[p.speaker_id], 'listener': names[p.target_id], 'samples': samples})
+    payload: dict[str, Any] = {'target_language': version, 'pairs': data}
     records = [(*key, signature, 'uncertain') for key, (_, signature) in zip(keys, batch)]
     goal = project.setting('goal_mode') == '1'
     attempt = 0
@@ -74,21 +77,23 @@ def _propose_batch(project: Project, chapter: int, version: str, chat: ChatClien
             project.db.executemany('INSERT OR REPLACE INTO work VALUES (?,?,?,?,?,?)', records)
         started, response = monotonic(), None
         try:
+            result: dict[str, Any]
             result, response = complete_unit(chat, _PROMPT, payload, _SCHEMA, kind='address',
                                              chapter=chapter, unit=keys[0][3])
-            rows = result.get('rules') if isinstance(result, dict) else None
-            if not isinstance(rows, list):
+            rows = result.get('rules') if is_dict(result) else None
+            if not is_list(rows):
                 raise ValueError('Thiếu bảng xưng hô.')
-            entries = {}
+            entries: dict[int, tuple[int, str, int | None, str, str]] = {}
             for row in rows:
-                idx = row.get('pair') if isinstance(row, dict) else None
+                idx = row.get('pair') if is_dict(row) else None
                 if type(idx) is not int or not 0 <= idx < len(pairs) or idx in entries:
                     raise ValueError('Mã cặp xưng hô không khớp.')
-                terms = (row.get('self_term'), row.get('address_term'))
-                if not all(isinstance(t, str) and len(t) <= 80 for t in terms):
+                self_term, address_term = row.get('self_term'), row.get('address_term')
+                if (not isinstance(self_term, str) or len(self_term) > 80
+                        or not isinstance(address_term, str) or len(address_term) > 80):
                     raise ValueError('Cách xưng hô không hợp lệ.')
                 p = pairs[idx]
-                entries[idx] = (p.speaker_id, 'character', p.target_id, terms[0].strip(), terms[1].strip())
+                entries[idx] = (p.speaker_id, 'character', p.target_id, self_term.strip(), address_term.strip())
             if len(entries) != len(pairs):
                 raise ValueError('Thiếu cặp xưng hô.')
         except (ChatError, ValueError) as exc:

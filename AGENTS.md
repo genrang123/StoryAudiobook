@@ -1,0 +1,1 @@
+Sau khi chỉnh sửa bất kỳ file Python nào, luôn kiểm tra lỗi bằng `pyright <file>` (hoặc `ruff check <file>`) và xử lý hết các lỗi mới phát sinh trước khi kết thúc.

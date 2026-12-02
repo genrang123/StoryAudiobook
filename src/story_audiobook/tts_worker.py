@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import importlib.util
 import json
 import os
@@ -10,7 +11,7 @@ import re
 import sys
 import tempfile
 import wave
-from typing import Any
+from typing import Any, TypeGuard
 from uuid import uuid4
 
 _KOKORO_PREFIXES: dict[str, tuple[str, str]] = {
@@ -24,6 +25,18 @@ _KOKORO_PREFIXES: dict[str, tuple[str, str]] = {
     "p": ("pt-BR", "Brazilian Portuguese"),
     "z": ("zh", "Mandarin Chinese"),
 }
+
+
+def _is_dict(value: object) -> TypeGuard[dict[Any, Any]]:
+    return isinstance(value, dict)
+
+
+def _is_list(value: object) -> TypeGuard[list[Any]]:
+    return isinstance(value, list)
+
+
+def _is_voice_entry(value: object) -> TypeGuard[list[Any] | tuple[Any, ...]]:
+    return isinstance(value, (tuple, list))
 
 
 def _read_varint(stream: Any) -> int | None:
@@ -141,10 +154,10 @@ def _discover_kokoro_onnx_voices(model_dir: Path, model_file: Path) -> tuple[lis
     if raw_names:
         names = [part.strip() for part in raw_names.split(",") if part.strip()]
     elif (model_dir / "voices.json").is_file():
-        manifest = json.loads((model_dir / "voices.json").read_text(encoding="utf-8"))
-        if isinstance(manifest, list) and all(isinstance(x, str) for x in manifest):
+        manifest: Any = json.loads((model_dir / "voices.json").read_text(encoding="utf-8"))
+        if _is_list(manifest) and all(isinstance(x, str) for x in manifest):
             names = [x.strip() for x in manifest if x.strip()]
-        elif isinstance(manifest, dict) and all(isinstance(k, str) and isinstance(v, int) for k, v in manifest.items()):
+        elif _is_dict(manifest) and all(isinstance(k, str) and isinstance(v, int) for k, v in manifest.items()):
             ordered = sorted(manifest.items(), key=lambda kv: kv[1])
             if [sid for _, sid in ordered] != list(range(len(ordered))):
                 raise ValueError("voices.json speaker IDs must form a contiguous 0..N-1 range")
@@ -217,12 +230,12 @@ def _write_mono_wav(output: Path, samples: Any, sample_rate: int) -> None:
         arr = arr.reshape(-1)
     if arr.ndim != 1 or arr.size == 0 or not np.isfinite(arr).all():
         error = ValueError("TTS engine returned invalid mono audio samples")
-        error._tts_diagnostics = {
+        setattr(error, '_tts_diagnostics', {
             'problem': 'shape' if arr.ndim != 1 else 'empty' if arr.size == 0 else 'nonfinite',
             'shape': list(arr.shape), 'samples': int(arr.size), 'sample_rate': int(sample_rate),
             'nan_samples': int(np.count_nonzero(np.isnan(arr))),
             'inf_samples': int(np.count_nonzero(np.isinf(arr))),
-        }
+        })
         raise error
     if sample_rate <= 0:
         raise ValueError("TTS engine returned invalid sample_rate")
@@ -293,7 +306,7 @@ class Worker:
         return {"sample_rate": self.sample_rate, "device": self.device, "voices": list(self._voices)}
 
     def _load_vieneu(self, model_dir: Path, device: str) -> None:
-        from vieneu import Vieneu
+        Vieneu = importlib.import_module('vieneu').Vieneu
 
         if device == "cuda":
             model = Vieneu(
@@ -330,7 +343,7 @@ class Worker:
         voices: list[dict[str, str]] = []
         voice_langs: dict[str, str] = {}
         for item in model.list_preset_voices():
-            if not isinstance(item, (tuple, list)) or len(item) != 2:
+            if not _is_voice_entry(item) or len(item) != 2:
                 raise ValueError("Invalid VieNeu preset voice entry")
             label, voice_id = item
             if not isinstance(label, str) or not label.strip() or not isinstance(voice_id, str) or not voice_id.strip():
@@ -379,7 +392,7 @@ class Worker:
         device: str,
     ) -> None:
         if device == "cuda" and importlib.util.find_spec("onnxruntime") is not None:
-            import onnxruntime as ort
+            ort = importlib.import_module('onnxruntime')
 
             if "CUDAExecutionProvider" not in ort.get_available_providers():
                 raise RuntimeError("CUDAExecutionProvider unavailable for Kokoro ONNX; CPU fallback is disabled")
@@ -408,7 +421,7 @@ class Worker:
             if (model_dir / name).is_file()
         ]
 
-        import sherpa_onnx
+        sherpa_onnx = importlib.import_module('sherpa_onnx')
 
         kokoro_cfg = sherpa_onnx.OfflineTtsKokoroModelConfig(
             model=str(model_file),
@@ -455,8 +468,8 @@ class Worker:
         pth_files: list[Path],
         device: str,
     ) -> None:
-        import torch
-        from kokoro import KModel
+        torch = importlib.import_module('torch')
+        KModel = importlib.import_module('kokoro').KModel
 
         if device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA unavailable for native Kokoro PyTorch; CPU fallback is disabled")
@@ -502,8 +515,8 @@ class Worker:
             raise ValueError("OmniVoice cần thư mục lưu giọng.")
         self._omni_dir = Path(voice_dir).resolve()
         try:
-            import torch
-            from omnivoice import OmniVoice
+            torch = importlib.import_module('torch')
+            OmniVoice = importlib.import_module('omnivoice').OmniVoice
         except ImportError as exc:
             raise RuntimeError(f"Cài OmniVoice và PyTorch vào Python đã chọn: {exc}") from exc
 
@@ -517,7 +530,7 @@ class Worker:
             raise RuntimeError(f"OmniVoice nạp trên {model.device}, không phải {device}.")
         self.model = model
         self.sample_rate = int(model.sampling_rate)
-        variants = []
+        variants: list[tuple[int, Path, dict[str, Any], str, str, str]] = []
         for folder in sorted(self._omni_dir.glob("*")):
             if not re.fullmatch(r"[0-9a-f]{32}", folder.name) or not folder.is_dir():
                 continue
@@ -525,8 +538,8 @@ class Worker:
             if not wav.is_file():
                 continue
             try:
-                data = json.loads((folder / "voice.json").read_text(encoding="utf-8"))
-                if isinstance(data, dict):
+                data: Any = json.loads((folder / "voice.json").read_text(encoding="utf-8"))
+                if _is_dict(data):
                     label, lang, text = self._omni_metadata(data)
                     base_voice_id, emotion = (data.get(key, "") for key in ("base_voice_id", "emotion"))
                     if base_voice_id or emotion:
@@ -582,7 +595,7 @@ class Worker:
         return label.strip(), lang, text.strip()
 
     def _register_omni_voice(self, voice_id: str, label: str, language: str, wav: Path, text: str,
-                             description: str, base_voice_id: str = "", emotion: str = "") -> dict[str, str]:
+                             description: object, base_voice_id: str = "", emotion: str = "") -> dict[str, str]:
         if not isinstance(description, str):
             raise ValueError("Mô tả giọng phải là văn bản.")
         voice = {"id": voice_id, "label": f"{label} [{emotion}]" if emotion else label,
@@ -631,7 +644,7 @@ class Worker:
                 audio, = self.model.generate(text=text, language=self._omni_language_id(language),
                                              instruct=instruction.strip(), postprocess_output=False, fade_duration=0)
                 _write_mono_wav(wav, audio, self.sample_rate)
-            prompt = self.model.create_voice_clone_prompt(ref_audio=str(wav), ref_text=text)
+            prompt = self.model.create_voice_clone_prompt(ref_audio=str(wav), ref_text=text, preprocess_prompt=False)
             (folder / "voice.json").write_text(json.dumps({"label": label, "language": language, "text": text,
                                                          "description": instruction.strip(),
                                                          "base_voice_id": base_voice_id, "emotion": emotion},
@@ -679,14 +692,14 @@ class Worker:
         prompt = self._omni_prompts.get(voice_id)
         if prompt is None:
             wav, transcript = self._omni_refs[voice_id]
-            prompt = self.model.create_voice_clone_prompt(ref_audio=str(wav), ref_text=transcript)
+            prompt = self.model.create_voice_clone_prompt(ref_audio=str(wav), ref_text=transcript, preprocess_prompt=False)
             self._omni_prompts[voice_id] = prompt
         return prompt
 
     def synthesize_batch(self, request: dict[str, Any]) -> dict[str, Any]:
         clips = request.get('clips')
-        if (self.engine != 'omnivoice' or not isinstance(clips, list) or not 1 <= len(clips) <= 8
-                or not all(isinstance(item, dict) for item in clips)):
+        if (self.engine != 'omnivoice' or not _is_list(clips) or not 1 <= len(clips) <= 8
+                or not all(_is_dict(item) for item in clips)):
             raise ValueError('OmniVoice batch must contain 1 to 8 clips')
         items = [self._speech_request(item) for item in clips]
         if len({item[3] for item in items}) != len(items):
@@ -695,6 +708,7 @@ class Worker:
             text=[text for text, _, _, _ in items],
             language=[self._omni_language_id(lang.strip().lower().replace('_', '-')) for _, _, lang, _ in items],
             voice_clone_prompt=[self._omni_prompt(voice) for _, voice, _, _ in items],
+            denoise=False, guidance_scale=2.3,
             # Silence detection and fades can erase quiet terminal speech.
             postprocess_output=False, fade_duration=0,
         )
@@ -704,12 +718,13 @@ class Worker:
             try:
                 _write_mono_wav(output, audio, self.sample_rate)
             except ValueError as exc:
-                exc._tts_diagnostics = {**getattr(exc, '_tts_diagnostics', {}), 'batch_index': index}
+                setattr(exc, '_tts_diagnostics', {**getattr(exc, '_tts_diagnostics', {}), 'batch_index': index})
                 raise
         return {'outputs': [str(output) for _, _, _, output in items], 'sample_rate': self.sample_rate}
 
     def synthesize(self, request: dict[str, Any]) -> dict[str, Any]:
         text, voice_id, language, output = self._speech_request(request)
+        audio: Any
 
         if self.engine == "vieneu":
             audio = self.model.infer(text, voice=voice_id)
@@ -718,7 +733,7 @@ class Worker:
             prompt = self._omni_prompt(voice_id)
             locale = language.strip().lower().replace("_", "-")
             audio, = self.model.generate(text=text, language=self._omni_language_id(locale), voice_clone_prompt=prompt,
-                                         postprocess_output=False, fade_duration=0)
+                                         denoise=False, guidance_scale=2.3, postprocess_output=False, fade_duration=0)
             sr = self.sample_rate
         elif self._kokoro_mode == "sherpa":
             sid = self._kokoro_sids[voice_id]
@@ -727,15 +742,15 @@ class Worker:
             sr = int(generated.sample_rate)
         elif self._kokoro_mode == "native":
             import numpy as np
-            from kokoro import KPipeline
 
+            KPipeline = importlib.import_module('kokoro').KPipeline
             lang_code = voice_id[0].lower()
             pipeline = self._kokoro_pipelines.get(lang_code)
             if pipeline is None:
                 pipeline = KPipeline(lang_code=lang_code, repo_id=self._kokoro_repo_id, model=self.model)
                 self._kokoro_pipelines[lang_code] = pipeline
             pt_path = self._kokoro_pt_paths[voice_id]
-            parts = []
+            parts: list[np.ndarray[Any, np.dtype[Any]]] = []
             for result in pipeline(text, voice=str(pt_path)):
                 if result.audio is not None:
                     chunk = result.audio.detach().cpu().numpy() if hasattr(result.audio, "detach") else np.asarray(result.audio)
@@ -752,7 +767,7 @@ class Worker:
         return {"output_path": str(output), "sample_rate": sr}
 
     def dispatch(self, request: dict[str, Any]) -> Any:
-        if not isinstance(request, dict) or not isinstance(request.get("command"), str):
+        if not _is_dict(request) or not isinstance(request.get("command"), str):
             raise ValueError("Worker request must contain a string 'command'")
         cmd = request["command"]
         if cmd == "load":
@@ -785,12 +800,12 @@ def main() -> None:
         except ValueError as exc:
             reply = {"ok": False, "error_type": "ValueError", "error": str(exc)}
             if hasattr(exc, '_tts_diagnostics'):
-                reply['audio_diagnostics'] = exc._tts_diagnostics
+                reply['audio_diagnostics'] = getattr(exc, '_tts_diagnostics')
         except Exception as exc:
             reply = {"ok": False, "error_type": type(exc).__name__, "error": str(exc)}
         protocol.write(json.dumps(reply, ensure_ascii=False) + "\n")
         protocol.flush()
-        if isinstance(request, dict) and request.get("command") == "close":
+        if _is_dict(request) and request.get("command") == "close":
             break
     protocol.close()
 

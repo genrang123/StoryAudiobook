@@ -87,6 +87,7 @@ def test_omnivoice_cache_does_not_reuse_potentially_clipped_audio():
                                          ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
 
     assert audio.clip_key('Xin chào.', 'omnivoice:model', 'voice', 'vi') != previous_key('omnivoice:model')
+    assert audio.clip_key('Xin chào.', 'omnivoice:model', 'voice', 'vi') != previous_key('omnivoice:model:preserve-edges-v1')
     assert audio.clip_key('Xin chào.', 'kokoro:model', 'voice', 'vi') == previous_key('kokoro:model')
     assert audio.clip_key('Xin chào.', 'vieneu:model', 'voice', 'vi') == previous_key('vieneu:model')
 

@@ -13,7 +13,7 @@ from story_audiobook.importers import DraftChapter
 from story_audiobook.registry import register_character
 from story_audiobook.script_pipeline import voice_role_for_span
 from story_audiobook.store import AnalysisSpan, Project
-from story_audiobook.voice_selection import design_omni_voices, propose_voices, representative_dialogue
+from story_audiobook.voice_selection import propose_voices, representative_dialogue
 from story_audiobook.workflow import voice_roles
 
 
@@ -170,25 +170,8 @@ def test_multiple_points_of_view_and_third_person_keep_distinct_voices(tmp_path)
         assert len({value[1] for value in project.voice_assignments('vi', 'kokoro').values()}) == 3
 
 
-def test_omnivoice_design_creates_one_voice_for_character_narration_and_dialogue(tmp_path):
-    created = []
-
-    class Session:
-        def voices(self, language):
-            return created
-
-        def create_voice(self, label, language, sample, *, instruct):
-            voice = local_tts.Voice('one-voice', label, language)
-            created.append(voice)
-            return voice, tmp_path / 'reference.wav'
-
-    payloads = []
-
-    def respond(payload, kind):
-        assert kind == 'voice_design'
-        payloads.append(payload)
-        return {'designs': [{'role': role, 'gender': '', 'age': '', 'pitch': 'moderate pitch',
-                             'sample': 'Tôi nhớ ngày đầu tiên. Hôm ấy trời đẹp.'} for role in payload['roles']]}
+def test_omnivoice_preset_is_shared_by_character_narration_and_dialogue(tmp_path):
+    voice = local_tts.Voice('one-voice', 'Alice preset', 'vi')
 
     with Project(tmp_path / 'project', create=True) as project:
         text = 'I waited. “Hello.”'
@@ -196,13 +179,9 @@ def test_omnivoice_design_creates_one_voice_for_character_narration_and_dialogue
         with project.db:
             project.apply_analysis(1, 0, len(text), [AnalysisSpan(0, 10, 'narrator', 'Alice'),
                                                     AnalysisSpan(10, len(text), 'character', 'Alice')], [], {})
-        endpoint = Endpoint(respond)
-        project.allow_endpoint(endpoint.config.base_url)
-        design_omni_voices(project, 'vi', 'vi', 'omnivoice:fixture', Session(), voice_roles(project), chat=endpoint,
-                           retry_uncertain=False, pause=lambda: False, progress=lambda _: None, volume_id=None)
-        assert payloads[0]['roles'] == {'character:1': 'Alice'}
+        propose_voices(project, 'vi', 'omnivoice:fixture', [voice], voice_roles(project))
+        assert voice_roles(project) == {'character:1': 'Alice'}
         assert project.voice_assignments('vi', 'omnivoice') == {'character:1': ('omnivoice:fixture', 'one-voice', False)}
-        assert [v.id for v in created] == ['one-voice']
 
 
 def test_voice_change_invalidates_narration_and_manual_identity_survives_reanalysis(tmp_path):

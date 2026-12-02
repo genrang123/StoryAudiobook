@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
-from contextlib import ExitStack
 from pathlib import Path
 
 from .audio import merge_chapters
@@ -13,7 +12,7 @@ from .local_tts import TtsConfig, TtsSession, Voice, model_identity
 from .registry import SYSTEM_ROLES, SYSTEM_TO_ROLE
 from .script_pipeline import validate_chapter, voice_role_for_span
 from .store import Chapter, Project
-from .voice_selection import design_omni_voices, has_uncertain_voice, propose_voices
+from .voice_selection import has_uncertain_voice, propose_voices
 from .volume_prescan import volume_characters
 
 __all__ = [
@@ -127,7 +126,7 @@ def invalidate_phases(project: Project, phase: int, chapters: list[Chapter]) -> 
                 project.set_setting(voice_approval_key(project, vid), '0')
 
 
-def _uncertain(
+def uncertain_work(
     project: Project,
     chapters: list[Chapter],
     kinds: tuple[tuple[str, str], ...] = (('prescan', ''), ('script', TARGET), ('script_translation', TARGET),
@@ -266,7 +265,7 @@ def _run_analysis(project: Project, pending: list[Chapter], chat: ChatClient | N
         return
     if chat is None:
         raise ValueError('Sách còn phần chưa phân tích; cần máy chủ đã cấp quyền.')
-    retry = _uncertain(project, pending) if retry_uncertain else False
+    retry = uncertain_work(project, pending) if retry_uncertain else False
     Runner(project).analyze_chapters(pending, chat, retry, pause, progress, before_translate=before_translate)
     if pause():
         raise PausedError('Đã tạm dừng quá trình chuẩn bị sách.')
@@ -312,11 +311,11 @@ def _sync_other_phases(
                 invalidate_phases(project, 3, [other])
 
 
-def prepare_book(project: Project, chat: ChatClient | None, tts: TtsConfig,
+def prepare_book(project: Project, chat: ChatClient | None, tts: TtsConfig | None,
                  progress: Callable[[str], None], pause: Callable[[], bool],
                  retry_uncertain: bool = False, *, volume_id: int | None = None,
                  chapter_id: int | None = None, restart: bool = False) -> list[Voice]:
-    """Run the chapter passes, then assign/design voices before review."""
+    """Run the chapter passes, then assign existing voices before review."""
     if tts is None:
         raise ValueError('Chọn model và runtime TTS trước.')
     all_scope = included_chapters(project.chapters(), volume_id)
@@ -334,7 +333,7 @@ def prepare_book(project: Project, chat: ChatClient | None, tts: TtsConfig,
             and project.setting('quick_manual_address') == '1'
             and project.setting('quick_address_reviewed') != '1'):
         raise AddressReviewRequired('Xem quy tắc xưng hô đã lưu trước khi dịch và phân đoạn.')
-    if restart and not retry_uncertain and _uncertain(project, chosen):
+    if restart and not retry_uncertain and uncertain_work(project, chosen):
         raise UncertainError('Yêu cầu trước có thể đã tính phí. Xác nhận trước khi gửi lại.')
     if pause():
         raise PausedError('Đã tạm dừng quá trình chuẩn bị sách.')
@@ -393,30 +392,20 @@ def prepare_book(project: Project, chat: ChatClient | None, tts: TtsConfig,
     identity = model_identity(tts)
     before_voices = project.voice_assignments(TARGET, tts.engine)
     catalog: list[Voice] | None = None
-    omni_session: TtsSession | None = None
 
     def cast(roles: dict[str, str], scope: int | None) -> None:
-        nonlocal catalog, omni_session
+        nonlocal catalog
         if pause():
             raise PausedError('Đã tạm dừng phân vai giọng đọc.')
-        if tts.engine == 'omnivoice':
-            if omni_session is None:
-                progress('Đang nạp OmniVoice…')
-                omni_session = sessions.enter_context(TtsSession(tts))
-            catalog = design_omni_voices(
-                project, TARGET, TARGET, identity, omni_session, roles,
-                chat=chat, retry_uncertain=retry_uncertain, pause=pause, progress=progress, volume_id=scope,
-            )
-        else:
-            if catalog is None:
-                progress('Đang nạp danh mục giọng tiếng Việt…')
-                with TtsSession(tts) as session:
-                    catalog = session.voices(TARGET)
-                if not catalog:
-                    raise ValueError('Model này không có giọng tiếng Việt.')
-            progress('Đang đề xuất giọng đọc…')
-            propose_voices(project, TARGET, identity, catalog, roles, chat=chat, pause=pause,
-                           progress=progress, retry_uncertain=retry_uncertain, volume_id=scope)
+        if catalog is None:
+            progress('Đang nạp danh mục giọng tiếng Việt…')
+            with TtsSession(tts) as session:
+                catalog = session.voices(TARGET)
+            if not catalog:
+                raise ValueError('Chưa có giọng tiếng Việt. Chuẩn bị thư viện giọng trong Phân vai trước khi chạy sách.')
+        progress('Đang đề xuất giọng đọc…')
+        propose_voices(project, TARGET, identity, catalog, roles, chat=chat, pause=pause,
+                       progress=progress, retry_uncertain=retry_uncertain, volume_id=scope)
         if pause():
             raise PausedError('Đã tạm dừng phân vai giọng đọc.')
 
@@ -427,13 +416,12 @@ def prepare_book(project: Project, chat: ChatClient | None, tts: TtsConfig,
         if roles:
             cast(roles, volume)
 
-    with ExitStack() as sessions:
-        _run_analysis(project, pending_analysis, chat, retry_uncertain, pause, progress, cast_prescanned)
-        if pause():
-            raise PausedError('Đã tạm dừng quá trình chuẩn bị sách.')
-        for chapter in chosen:
-            validate_chapter(project, chapter.id, 'original')
-        cast(voice_roles(project, volume_id), volume_id)
+    _run_analysis(project, pending_analysis, chat, retry_uncertain, pause, progress, cast_prescanned)
+    if pause():
+        raise PausedError('Đã tạm dừng quá trình chuẩn bị sách.')
+    for chapter in chosen:
+        validate_chapter(project, chapter.id, 'original')
+    cast(voice_roles(project, volume_id), volume_id)
 
     voices_changed = project.voice_assignments(TARGET, tts.engine) != before_voices
     if voices_changed:
@@ -473,7 +461,7 @@ def translate_book(project: Project, chat: ChatClient | None,
     if pending_chapters and chat is None:
         raise ValueError('Sách còn phần chưa dịch; cần máy chủ đã cấp quyền.')
 
-    if restart and not retry_uncertain and _uncertain(project, chosen):
+    if restart and not retry_uncertain and uncertain_work(project, chosen):
         raise UncertainError('Yêu cầu trước có thể đã tính phí. Xác nhận trước khi gửi lại.')
     if pause():
         raise PausedError('Đã tạm dừng quá trình dịch.')
@@ -505,7 +493,7 @@ def translate_book(project: Project, chat: ChatClient | None,
     elif pending_chapters:
         invalidate_phases(project, 2, pending_chapters)
 
-    retry = _uncertain(project, chosen) if retry_uncertain else False
+    retry = uncertain_work(project, chosen) if retry_uncertain else False
     if pending_chapters:
         assert chat is not None
         Runner(project).analyze_chapters(pending_chapters, chat, retry, pause, progress, version=TARGET)
@@ -540,7 +528,7 @@ def _export(project: Project, progress: Callable[[str], None]) -> None:
     project.set_setting(key, _digest(path))
 
 
-def render_book(project: Project, tts: TtsConfig, progress: Callable[[str], None],
+def render_book(project: Project, tts: TtsConfig | None, progress: Callable[[str], None],
                 pause: Callable[[], bool], *, volume_id: int | None = None,
                 restart: bool = False) -> None:
     """Render approved chapters; only export a book-wide TXT for a complete scope."""
@@ -561,6 +549,8 @@ def render_book(project: Project, tts: TtsConfig, progress: Callable[[str], None
         raise ValueError('Bản dịch còn thiếu hoặc cần xem lại: ' + ', '.join(pending[:8]))
     for chapter in chapters:
         validate_chapter(project, chapter.id, TARGET)
+    output = project.audio_path(chapters[0].id, TARGET).with_name(
+        'toan-bo.mp3' if volume_id is None else f'tap-{volume_id:04d}.mp3')
 
     identity = model_identity(tts)
     roles = voice_roles(project, volume_id)
@@ -582,6 +572,9 @@ def render_book(project: Project, tts: TtsConfig, progress: Callable[[str], None
 
         if pause():
             raise PausedError('Đã tạm dừng quá trình tạo MP3.')
+        if not restart and all(project.audio_export_path(c.id, TARGET, current=True) == output for c in chapters):
+            progress(f'MP3 đã có: {output}')
+            return
         before_marks = _phase_markers(project, 3, chapters)
         if restart:
             invalidate_phases(project, 3, chapters)
@@ -608,24 +601,24 @@ def render_book(project: Project, tts: TtsConfig, progress: Callable[[str], None
                 raise PausedError('Đã tạm dừng quá trình tạo MP3.')
             prefix = _prefixed(index, len(chapters), chapter.title, progress)
 
-            def inner(message: str, own: Callable[[str], None] = prefix, title=chapter.title) -> None:
+            def inner(message: str, own: Callable[[str], None] = prefix, title: str = chapter.title) -> None:
                 own(message[len(title) + 3:] if message.startswith(f'{title} · ') else message)
 
             progress(f'{index}/{len(chapters)} · {chapter.title} · Tạo MP3')
             was_current = not restart and project.audio_current(chapter.id, TARGET)
             if restart:
-                done = runner._audio_chapter(
+                done = runner.audio_chapter(
                     chapter, TARGET, session, identity, TARGET, catalog, pause,
                     progress=inner, force=True, emotion_voices=emotions)
             else:
-                done = runner._audio_chapter(
+                done = runner.audio_chapter(
                     chapter, TARGET, session, identity, TARGET, catalog, pause,
                     progress=inner, emotion_voices=emotions)
             if not done or pause():
                 raise PausedError('Đã tạm dừng quá trình tạo MP3.')
             if not project.audio_current(chapter.id, TARGET):
                 raise ValueError(f'{chapter.title}: chưa tạo được MP3 hợp lệ.')
-            runner._chapter_state(chapter.id, 'audio', TARGET, 'done')
+            runner.chapter_state(chapter.id, 'audio', TARGET, 'done')
             if restart or not was_current or before_marks[chapter.id] != 'approved':
                 _set_phase_markers(project, 3, [chapter], 'done')
     missing = [chapter.title for chapter in chapters
@@ -634,12 +627,8 @@ def render_book(project: Project, tts: TtsConfig, progress: Callable[[str], None
         raise ValueError('MP3 còn thiếu: ' + ', '.join(missing[:8]))
     if pause():
         raise PausedError('Đã tạm dừng trước khi ghép MP3 các chương.')
-    output = project.audio_path(chapters[0].id, TARGET).with_name(
-        'toan-bo.mp3' if volume_id is None else f'tap-{volume_id:04d}.mp3')
     completed_marks = _phase_markers(project, 3, chapters)
     _set_phase_markers(project, 3, chapters, 'pending')
-    progress(f'Đang ghép {len(chapters)} chương thành {output.name}…')
-    merge_chapters([project.audio_path(chapter.id, TARGET) for chapter in chapters], output)
+    runner.merge_audio(chapters, TARGET, volume_id, progress, merge=merge_chapters)
     for state in ('done', 'approved'):
         _set_phase_markers(project, 3, [c for c in chapters if completed_marks[c.id] == state], state)
-    progress(f'Đã ghép MP3: {output}')

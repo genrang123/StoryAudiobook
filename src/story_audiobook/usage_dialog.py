@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import TableWidget
 
 from .design import apply_design, filter_table, heading, search_field, style_table
-from .token_usage import request_usage_rows, usage_rows
+from .token_usage import RequestUsageRow, request_usage_rows, usage_rows
 
 
 _LABELS = {'analyze': 'Phân tích cũ', 'scene': 'Xét người nói theo cảnh cũ', 'translate': 'Dịch cũ',
@@ -86,7 +86,7 @@ class UsageDialog(QDialog):
         self.requests.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.requests.itemSelectionChanged.connect(self._request_details)
         self.tabs.addTab(self.requests, '100 request tốn token nhất')
-        self.tabs.currentChanged.connect(lambda _: self._apply_filter(self.filter_edit.text()))
+        self.tabs.currentChanged.connect(lambda: self._apply_filter(self.filter_edit.text()))
         layout.addWidget(self.tabs, 1)
         self.details = QLabel()
         self.details.setTextFormat(Qt.TextFormat.PlainText)
@@ -94,7 +94,7 @@ class UsageDialog(QDialog):
         self.details.setWordWrap(True)
         self.details.hide()
         layout.addWidget(self.details)
-        self._requests = []
+        self._requests: list[RequestUsageRow] = []
 
         self.status = QLabel()
         self.status.setWordWrap(True)
@@ -145,7 +145,7 @@ class UsageDialog(QDialog):
         )
         self.details.setVisible(self.tabs.currentIndex() == 1)
 
-    def _refresh_requests(self, rows) -> None:
+    def _refresh_requests(self, rows: list[RequestUsageRow]) -> None:
         self.requests.clearSelection()
         self._requests = rows
         self.requests.setRowCount(len(rows))
@@ -153,9 +153,10 @@ class UsageDialog(QDialog):
         for index, row in enumerate(rows):
             known_total = (row.incoming or 0) + (row.outgoing or 0)
             total = _number(known_total) + (' + ?' if row.missing else '')
+            operation = row.operation or '—'
             values = (row.recorded_at, _LABELS.get(row.kind, row.kind),
                       '—' if row.chapter is None else str(row.chapter),
-                      operations.get(row.operation, row.operation or '—'), row.model or '—',
+                      operations.get(operation, operation), row.model or '—',
                       '—' if row.incoming is None else _number(row.incoming),
                       '—' if row.outgoing is None else _number(row.outgoing), total,
                       '—' if 'total' not in row.timings else f'{row.timings["total"] / 1000:.3f}',

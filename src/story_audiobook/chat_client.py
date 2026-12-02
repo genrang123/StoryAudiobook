@@ -11,29 +11,35 @@ import socket
 import ssl
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from contextvars import ContextVar
 from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from threading import Event, Lock
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 from uuid import uuid4
+
+from .json_types import is_dict, is_list
+from .token_usage import UsageContext
 
 __all__ = [
     "ChatClient",
     "ChatConfig",
     "ChatError",
     "ChatSchemaError",
+    "VALID_REASONING_EFFORTS",
     "endpoint_url",
     "get_secret",
     "normalize_base_url",
     "set_secret",
+    "_schema_mismatch",
 ]
 
 VALID_MODES = ("prompt", "json_schema")
+VALID_REASONING_EFFORTS = ("low", "medium", "high")
 _DEFAULT_TIMEOUT = 300.0
 _MAX_CONNECTION_RETRIES = 3
 _CONNECTION_RETRY_DELAY = 1.0
@@ -41,6 +47,15 @@ _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _MAX_STREAM_LINE_BYTES = 16 * 1024 * 1024
 _MAX_STREAM_BYTES = 128 * 1024 * 1024  # Per-token metadata and reasoning are not assistant output.
 _CAPTURE_LIMIT = 1024 * 1024
+
+
+def _model_name(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Model must be a non-empty string")
+    cleaned = value.strip()
+    if any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Model must not contain control characters")
+    return cleaned
 
 
 @dataclass
@@ -53,19 +68,19 @@ class RequestCapture:
     content: str | None = None
     diagnostic_content: str | None = None
     parsed: Any = None
-    timings: dict[str, float] = field(default_factory=dict)
+    timings: dict[str, float] = field(default_factory=dict[str, float])
     operation: str | None = None
     finish_reason: str | None = None
-    _usage: Any = field(default=None, repr=False)
-    transport: dict[str, Any] = field(default_factory=dict)
-    transport_error: dict[str, Any] = field(default_factory=dict)
+    usage: Any = field(default=None, repr=False)
+    transport: dict[str, Any] = field(default_factory=dict[str, Any])
+    transport_error: dict[str, Any] = field(default_factory=dict[str, Any])
 
 
 _capture: ContextVar[RequestCapture | None] = ContextVar('unit_response', default=None)
 
 
 @contextmanager
-def _measure(capture: RequestCapture, step: str):
+def _measure(capture: RequestCapture, step: str) -> Generator[None, None, None]:
     started = time.monotonic()
     capture.transport['phase'] = step
     try:
@@ -77,8 +92,8 @@ def _measure(capture: RequestCapture, step: str):
 def _capture_transport_error(capture: RequestCapture | None, exc: BaseException) -> None:
     if capture is None:
         return
-    error = {'type': next(cls.__name__ for cls in type(exc).__mro__
-                          if cls.__module__ in ('builtins', 'ssl', 'http.client'))}
+    error: dict[str, str | int] = {'type': next(cls.__name__ for cls in type(exc).__mro__
+                                               if cls.__module__ in ('builtins', 'ssl', 'http.client'))}
     for key in ('errno', 'winerror', 'verify_code'):
         value = getattr(exc, key, None)
         if type(value) is int:
@@ -151,12 +166,12 @@ def schema_guidance(schema: dict[str, Any] | None, exc: BaseException | None = N
     detail = getattr(exc, "schema_detail", None)
     if isinstance(detail, str) and detail:
         parts.append(f"Validation error: {detail}.")
-    if isinstance(schema, dict):
-        required = [k for k in schema.get("required", ()) if isinstance(k, str)] if isinstance(schema.get("required"), list) else []
+    if is_dict(schema):
+        required = [k for k in schema.get("required", ()) if isinstance(k, str)] if is_list(schema.get("required")) else []
         if required:
             parts.append(f"Required top-level keys: {', '.join(required)}.")
         props = schema.get("properties")
-        if isinstance(props, dict) and schema.get("additionalProperties") is False:
+        if is_dict(props) and schema.get("additionalProperties") is False:
             allowed = [k for k in props if isinstance(k, str)]
             if allowed and allowed != required:
                 parts.append(f"Allowed top-level keys: {', '.join(allowed)}.")
@@ -195,7 +210,7 @@ def _resolve_verified_loopback_ips(host: str, port: int) -> tuple[str, ...]:
     return tuple(ips)
 
 
-def normalize_base_url(raw: str) -> str:
+def normalize_base_url(raw: object) -> str:
     if not isinstance(raw, str):
         raise ValueError("Base URL must be a string")
     cleaned = raw.strip()
@@ -249,18 +264,17 @@ class ChatConfig:
     model: str
     mode: str = "prompt"
     streaming: bool | None = None
+    reasoning_effort: str = "medium"
 
     def __post_init__(self) -> None:
         normalized_url = normalize_base_url(self.base_url)
-        if not isinstance(self.model, str) or not self.model.strip():
-            raise ValueError("Model must be a non-empty string")
-        cleaned_model = self.model.strip()
-        if any(ord(ch) < 32 for ch in cleaned_model):
-            raise ValueError("Model must not contain control characters")
+        cleaned_model = _model_name(self.model)
         if self.mode not in VALID_MODES:
             raise ValueError(f"Mode must be one of {VALID_MODES}")
         if self.streaming is not None and type(self.streaming) is not bool:
             raise ValueError("Streaming must be a boolean")
+        if self.reasoning_effort not in VALID_REASONING_EFFORTS:
+            raise ValueError(f"Reasoning effort must be one of {VALID_REASONING_EFFORTS}")
         if self.streaming is None:
             object.__setattr__(self, "streaming", urlsplit(normalized_url).hostname == '9router.sondoan.dev')
         object.__setattr__(self, "base_url", normalized_url)
@@ -325,14 +339,14 @@ def _schema_mismatch(value: Any, schema: dict[str, Any], path: str = "$") -> str
     if isinstance(expected_type, str):
         if not _matches_type(value, expected_type):
             return f"at {path}: expected {expected_type}, got {_json_type_name(value)}"
-    elif isinstance(expected_type, list):
+    elif is_list(expected_type):
         allowed_types = [t for t in expected_type if isinstance(t, str)]
         if not any(_matches_type(value, t) for t in allowed_types):
             return f"at {path}: expected {' or '.join(allowed_types)}, got {_json_type_name(value)}"
 
     if "const" in schema and not _same_json_value(value, schema["const"]):
         return f"at {path}: value did not match constant"
-    if "enum" in schema and isinstance(schema["enum"], list):
+    if "enum" in schema and is_list(schema["enum"]):
         if not any(_same_json_value(value, option) for option in schema["enum"]):
             options = [str(opt) for opt in schema["enum"] if isinstance(opt, (str, int, float)) and not isinstance(opt, bool)]
             if options and len(options) <= 8:
@@ -343,19 +357,19 @@ def _schema_mismatch(value: Any, schema: dict[str, Any], path: str = "$") -> str
         min_len = schema.get("minLength")
         if isinstance(min_len, int) and len(value) < min_len:
             return f"at {path}: string shorter than minLength {min_len}"
-    elif isinstance(value, list):
+    elif is_list(value):
         min_items = schema.get("minItems")
         if isinstance(min_items, int) and len(value) < min_items:
             return f"at {path}: array shorter than minItems {min_items}"
         item_schema = schema.get("items")
-        if isinstance(item_schema, dict):
+        if is_dict(item_schema):
             for idx, item in enumerate(value):
                 mismatch = _schema_mismatch(item, item_schema, f"{path}[{idx}]")
                 if mismatch is not None:
                     return mismatch
-    elif isinstance(value, dict):
+    elif is_dict(value):
         required = schema.get("required")
-        if isinstance(required, list):
+        if is_list(required):
             missing = [k for k in required if k not in value]
             if missing:
                 names = [k for k in missing if isinstance(k, str)][:8]
@@ -363,16 +377,16 @@ def _schema_mismatch(value: Any, schema: dict[str, Any], path: str = "$") -> str
                     return f"at {path}: missing required keys: {', '.join(names)}"
                 return f"at {path}: missing required keys"
         properties = schema.get("properties")
-        prop_map = properties if isinstance(properties, dict) else {}
+        prop_map = properties if is_dict(properties) else {}
         additional = schema.get("additionalProperties", True)
         for key, item_val in value.items():
-            if key in prop_map and isinstance(prop_map[key], dict):
+            if key in prop_map and is_dict(prop_map[key]):
                 mismatch = _schema_mismatch(item_val, prop_map[key], f"{path}.{key}")
                 if mismatch is not None:
                     return mismatch
             elif additional is False:
                 return f"at {path}: unexpected property"
-            elif isinstance(additional, dict):
+            elif is_dict(additional):
                 mismatch = _schema_mismatch(item_val, additional, f"{path}.*")
                 if mismatch is not None:
                     return mismatch
@@ -381,33 +395,40 @@ def _schema_mismatch(value: Any, schema: dict[str, Any], path: str = "$") -> str
 
 def _has_optional_properties(schema: dict[str, Any]) -> bool:
     properties = schema.get("properties")
-    if isinstance(properties, dict):
+    if is_dict(properties):
         required = schema.get("required")
         if properties and (
-            not isinstance(required, list) or any(key not in required for key in properties)
+            not is_list(required) or any(key not in required for key in properties)
         ):
             return True
         if any(
             _has_optional_properties(child)
             for child in properties.values()
-            if isinstance(child, dict)
+            if is_dict(child)
         ):
             return True
     for key in ("items", "additionalProperties"):
         child = schema.get(key)
-        if isinstance(child, dict) and _has_optional_properties(child):
+        if is_dict(child) and _has_optional_properties(child):
             return True
     return False
 
 
-def _validate_against_schema(value: Any, schema: dict[str, Any]) -> bool:
-    return _schema_mismatch(value, schema) is None
+class _ReadTransport(Protocol):
+    cancelled: Event
+
+    def gettimeout(self) -> float | None: ...
+
+    def settimeout(self, timeout: float | None, /) -> None: ...
 
 
 class _InterruptibleRead:
+    cancelled: Event
+
     # Winsock shutdown does not wake Python's timed recv when the peer stays silent.
-    def recv_into(self, *args, **kwargs):
+    def recv_into(self: _ReadTransport, *args: Any, **kwargs: Any) -> int:
         timeout = self.gettimeout()
+        assert timeout is not None
         deadline = time.monotonic() + timeout
         try:
             while True:
@@ -418,7 +439,7 @@ class _InterruptibleRead:
                     raise TimeoutError("Chat response timed out")
                 self.settimeout(min(0.25, remaining))
                 try:
-                    return super().recv_into(*args, **kwargs)
+                    return getattr(super(), 'recv_into')(*args, **kwargs)
                 except TimeoutError:
                     continue
         finally:
@@ -464,8 +485,8 @@ def _stream_envelope(response: http.client.HTTPResponse, prefix: bytearray | Non
             capture.transport['done'] = True
             break
         try:
-            chunk = json.loads(data.decode('utf-8'))
-            if not isinstance(chunk, dict) or chunk.get('error'):
+            chunk: Any = json.loads(data.decode('utf-8'))
+            if not is_dict(chunk) or chunk.get('error'):
                 raise ChatError('Chat stream returned an error', uncertain=True)
             capture.transport['events'] = capture.transport.get('events', 0) + 1
             capture.transport['last_event_ms'] = (received_at - started) * 1000
@@ -475,7 +496,7 @@ def _stream_envelope(response: http.client.HTTPResponse, prefix: bytearray | Non
                     capture.transport['server_response_id'] = response_id
             if chunk.get('usage') is not None:
                 usage = chunk['usage']
-                capture._usage = usage
+                capture.usage = usage
             for choice in chunk['choices']:
                 if choice.get('index', 0) != 0:
                     continue
@@ -509,9 +530,9 @@ def _stream_envelope(response: http.client.HTTPResponse, prefix: bytearray | Non
     return {'choices': [{'message': {'content': ''.join(parts)}, 'finish_reason': finish_reason}], 'usage': usage}
 
 
-def complete_unit(chat: ChatClient, instruction: str, payload: dict, schema: dict, *, kind: str,
+def complete_unit(chat: ChatClient, instruction: str, payload: dict[str, Any], schema: dict[str, Any], *, kind: str,
                   chapter: int | None = None, unit: int | None = None,
-                  operation: str | None = None) -> tuple[dict, RequestCapture]:
+                  operation: str | None = None) -> tuple[dict[str, Any], RequestCapture]:
     captured = RequestCapture(chapter=chapter, unit=unit, operation=operation or 'generate')
     token = _capture.set(captured)
     try:
@@ -548,8 +569,8 @@ def complete_with_schema_retries(
 class ChatClient:
     """Chat completions client with bounded connection retries and no redirects."""
 
-    def __init__(self, config: ChatConfig, api_key: str = "", timeout: float = _DEFAULT_TIMEOUT, *,
-                 on_usage: Callable[[str, int | None, int | None, dict[str, Any]], None] | None = None) -> None:
+    def __init__(self, config: object, api_key: object = "", timeout: object = _DEFAULT_TIMEOUT, *,
+                 on_usage: Callable[[str, int | None, int | None, UsageContext], None] | None = None) -> None:
         if not isinstance(config, ChatConfig):
             raise ValueError("config must be a ChatConfig instance")
         if not isinstance(api_key, str) or any(ch in api_key for ch in ("\r", "\n", "\x00")):
@@ -649,8 +670,9 @@ class ChatClient:
         port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
         request_path = parsed.path or "/chat/completions"
 
-        hosts = (host,)
+        hosts: tuple[str, ...] = (host,)
         context = None
+        conn: http.client.HTTPConnection
         if scheme == "https":
             context = ssl.create_default_context()
             context.sslsocket_class = _ChatTLSSocket
@@ -676,7 +698,7 @@ class ChatClient:
             if context is not None:
                 self._check_cancelled()
                 tls_sock = context.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
-                tls_sock.cancelled = self._cancelled
+                setattr(tls_sock, 'cancelled', self._cancelled)
                 conn.sock = tls_sock
                 self._check_cancelled()
                 tls_sock.do_handshake()
@@ -705,7 +727,7 @@ class ChatClient:
             for attempt in range(_MAX_CONNECTION_RETRIES + 1):
                 self._check_cancelled()
                 captured.request_id, captured.body, captured.truncated = None, b'', False
-                captured.content, captured.parsed, captured._usage = None, None, None
+                captured.content, captured.parsed, captured.usage = None, None, None
                 captured.finish_reason = None
                 captured.timings = {}
                 captured.transport = {}
@@ -725,7 +747,7 @@ class ChatClient:
 
     def _complete_once(
         self,
-        instruction: str,
+        instruction: object,
         payload: dict[str, Any],
         schema: dict[str, Any] | None = None,
         *,
@@ -743,9 +765,9 @@ class ChatClient:
             with _measure(capture, 'prepare'):
                 if not isinstance(instruction, str) or not instruction.strip():
                     raise ValueError("instruction must be a non-empty string")
-                if not isinstance(payload, dict):
+                if not is_dict(payload):
                     raise ValueError("payload must be a dict")
-                if schema is not None and not isinstance(schema, dict):
+                if schema is not None and not is_dict(schema):
                     raise ValueError("schema must be a dict or None")
                 self._check_cancelled()
                 try:
@@ -767,6 +789,7 @@ class ChatClient:
                     system_content = instruction.strip()
                 request_obj: dict[str, Any] = {
                     "model": self.config.model,
+                    "reasoning_effort": self.config.reasoning_effort,
                     "max_tokens": 131072,
                     "messages": [
                         {"role": "system", "content": system_content},
@@ -796,7 +819,7 @@ class ChatClient:
             with _measure(capture, 'connect'):
                 conn, request_path = self._open_connection()
             raw_response = None
-            envelope = None
+            envelope: Any = None
             try:
                 self._check_cancelled()
                 with _measure(capture, 'send'):
@@ -863,16 +886,16 @@ class ChatClient:
                         envelope = json.loads(raw_response.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError):
                     raise ChatError("Chat server response was not valid UTF-8 JSON", uncertain=False) from None
-                if isinstance(envelope, dict):
-                    capture._usage = envelope.get('usage')
+                if is_dict(envelope):
+                    capture.usage = envelope.get('usage')
                 self._check_cancelled(uncertain=True)
-                if not isinstance(envelope, dict):
+                if not is_dict(envelope):
                     raise ChatError("Chat server response must be a JSON object", uncertain=False)
                 choices = envelope.get("choices")
-                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                if not is_list(choices) or not choices or not is_dict(choices[0]):
                     raise ChatError("Chat server response missing choices", uncertain=False)
                 message = choices[0].get("message")
-                if not isinstance(message, dict):
+                if not is_dict(message):
                     raise ChatError("Chat server response missing message", uncertain=False)
                 content = message.get("content")
                 if isinstance(content, str):
@@ -890,11 +913,11 @@ class ChatClient:
                     raise ChatError("Chat server response missing message content", uncertain=False)
                 content_text = _strip_markdown_fence(content) if prompt_schema else content.strip()
                 try:
-                    parsed = json.loads(content_text)
+                    parsed: Any = json.loads(content_text)
                 except ValueError:
                     raise ChatError("Chat response content was not valid JSON", uncertain=False) from None
                 capture.parsed = parsed
-                if not isinstance(parsed, dict):
+                if not is_dict(parsed):
                     raise ChatError("Chat response JSON must be an object", uncertain=False)
                 if schema is not None:
                     mismatch = _schema_mismatch(parsed, schema)
@@ -913,11 +936,11 @@ class ChatClient:
                                 del metadata[key]
                 capture.timings['total'] = (time.monotonic() - started) * 1000
                 if self._on_usage is not None:
-                    usage = capture._usage
+                    usage = capture.usage
 
                     def count(key: str, details: str | None = None) -> int | None:
-                        values = usage.get(details) if details and isinstance(usage, dict) else usage
-                        n = values.get(key) if isinstance(values, dict) else None
+                        values = usage.get(details) if details and is_dict(usage) else usage
+                        n = values.get(key) if is_dict(values) else None
                         return n if type(n) is int and 0 <= n < 2**53 else None
 
                     self._on_usage(kind, count('prompt_tokens'), count('completion_tokens'), {
@@ -958,13 +981,13 @@ class _CREDENTIALW(ctypes.Structure):
     ]
 
 
-_ADVAPI32_CACHE: Any = None
+_advapi32_cache: Any = None
 
 
 def _get_advapi32() -> Any:
-    global _ADVAPI32_CACHE
-    if _ADVAPI32_CACHE is not None:
-        return _ADVAPI32_CACHE
+    global _advapi32_cache
+    if _advapi32_cache is not None:
+        return _advapi32_cache
     if sys.platform != "win32":
         raise ChatError("Windows Credential Manager is only available on Windows", uncertain=False)
     dll = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -981,11 +1004,11 @@ def _get_advapi32() -> Any:
     dll.CredDeleteW.restype = wintypes.BOOL
     dll.CredFree.argtypes = [ctypes.c_void_p]
     dll.CredFree.restype = None
-    _ADVAPI32_CACHE = dll
+    _advapi32_cache = dll
     return dll
 
 
-def _validate_account(account: str) -> str:
+def _validate_account(account: object) -> str:
     if not isinstance(account, str) or not account.strip() or "\x00" in account:
         raise ValueError("account must be a non-empty string without NUL")
     return account.strip()
@@ -1018,7 +1041,7 @@ def get_secret(account: str) -> str:
         advapi32.CredFree(pcred)
 
 
-def set_secret(account: str, key: str) -> None:
+def set_secret(account: str, key: object) -> None:
     cleaned_account = _validate_account(account)
     target = f"{_TARGET_PREFIX}{cleaned_account}"
     if not isinstance(key, str) or "\x00" in key:

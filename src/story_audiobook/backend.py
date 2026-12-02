@@ -5,7 +5,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Iterator
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from itertools import groupby
 from pathlib import Path
 from threading import Event
@@ -13,14 +13,17 @@ from time import monotonic
 from typing import Any
 from uuid import uuid4
 
-from .audio import clip_key, encode_chapter
+from .audio import clip_key, encode_chapter, merge_chapters
 from .chat_client import ChatClient
 from .diagnostics import record_failure
 from .exports import format_profile, write_text
+from .json_types import is_dict
 from .local_tts import TtsConfig, TtsSession, Voice, model_identity
 from .reading import has_paragraph_break, pause_target, reading_breaks
 from .script_pipeline import prepare_chapter, validate_chapter, voice_role_for_span
 from .store import Chapter, Project, language_code
+
+__all__ = ['Runner', 'UncertainError', '_array', '_object', '_digest', '_STR', '_INT', '_VOICE_SCHEMA']
 
 
 class UncertainError(ValueError):
@@ -90,7 +93,7 @@ class Runner:
     def __init__(self, project: Project):
         self.project = project
 
-    def _chapter_state(self, chapter: int, kind: str, version: str, state: str) -> None:
+    def chapter_state(self, chapter: int, kind: str, version: str, state: str) -> None:
         with self.project.script_transaction():
             self.project.db.execute('INSERT OR REPLACE INTO chapter_runs VALUES (?,?,?,?)',
                                     (chapter, kind, version, state))
@@ -101,7 +104,7 @@ class Runner:
     def emotion_voices(catalog: list[Voice]) -> dict[tuple[str, str], str]:
         return {(voice.base_voice_id, voice.emotion): voice.id for voice in catalog if voice.base_voice_id}
 
-    def _audio_chapter(self, chapter: Chapter, version: str, session: TtsSession, identity: str,
+    def audio_chapter(self, chapter: Chapter, version: str, session: TtsSession, identity: str,
                        language: str, voices: set[str], pause: Callable[[], bool], *,
                        progress: Callable[[str], None] | None = None,
                        force: bool = False,
@@ -115,7 +118,13 @@ class Runner:
         pauses: list[int] = []
         previous: tuple[int, int, str, int, str, str, bool, str | None] | None = None
         missing_emotions: set[tuple[str, str]] = set()
+        emotion_task = identity.startswith('omnivoice:') and emotion_voices is not None
+        matched_emotions = neutral_fallbacks = base_fallbacks = 0
+        if emotion_task and progress is not None:
+            progress(f'{chapter.title} · Cảm xúc: đang tự chọn mẫu cho hội thoại…')
         for span in spans:
+            if pause():
+                return False
             if not span.text.strip():
                 continue
             if version == 'original':
@@ -130,14 +139,22 @@ class Runner:
             if assignment is None or assignment[0] != identity or assignment[1] not in voices:
                 raise ValueError(f'{chapter.title}: còn vai chưa có giọng hợp lệ cho model và ngôn ngữ này.')
             voice = assignment[1]
-            if span.segment_type == 'dialogue' and identity.startswith('omnivoice:') and emotion_voices is not None:
+            if span.segment_type == 'dialogue' and emotion_task and emotion_voices is not None:
                 emotion = (span.emotion or 'neutral').strip().lower()
                 selected = emotion_voices.get((voice, emotion))
+                neutral = emotion_voices.get((voice, 'neutral'))
+                if selected is not None:
+                    matched_emotions += 1
+                elif neutral is not None:
+                    neutral_fallbacks += 1
+                else:
+                    base_fallbacks += 1
                 if selected is None and emotion != 'neutral' and (voice, emotion) not in missing_emotions:
                     missing_emotions.add((voice, emotion))
                     if progress is not None:
-                        progress(f'{chapter.title} · Chưa có mẫu {emotion} cho giọng {voice}; dùng mẫu neutral/giọng gốc.')
-                voice = selected or emotion_voices.get((voice, 'neutral'), voice)
+                        fallback = 'mẫu neutral' if neutral is not None else 'giọng gốc'
+                        progress(f'{chapter.title} · Chưa có mẫu {emotion} cho giọng {voice}; dùng {fallback}.')
+                voice = selected or neutral or voice
             breaks = reading_breaks(text)
             source_end = span.start + len(span.text.rstrip())
             for lo, end, part in _speech_parts(text, breaks):
@@ -154,6 +171,10 @@ class Runner:
                 level = (original_hints.get(span.start + end) if version == 'original' else hints.get((span.id, end)))
                 previous = (span.id, source_end, text, end, part, pause_role, end in breaks, level)
                 recipes.append((clip_key(part, identity, voice, language), part, voice))
+        if emotion_task and progress is not None:
+            progress(f'{chapter.title} · Cảm xúc: {matched_emotions} đoạn khớp mẫu, '
+                     f'{neutral_fallbacks} đoạn dùng neutral, {base_fallbacks} đoạn dùng giọng gốc. '
+                     'Giữ nguyên giọng kể và độc thoại nội tâm.')
         fingerprint = _digest('mp3-mono-24k-128k-pause-v1', [key for key, _, _ in recipes], pauses)
         record = self.project.db.execute('SELECT fingerprint FROM audio WHERE chapter=? AND version=?',
                                          (chapter.id, version)).fetchone()
@@ -189,12 +210,14 @@ class Runner:
                         os.replace(path, clip)
                 except Exception as exc:
                     details = getattr(exc, '_tts_diagnostics', {})
-                    failed = details.get('batch_index') if isinstance(details, dict) else None
+                    failed = details.get('batch_index') if is_dict(details) else None
                     position = failed if type(failed) is int and 0 <= failed < len(pending) else 0
                     index, key, text, voice, _ = pending[position]
-                    exc._tts_context = {'clip_key': key, 'clip_index': index, 'batch_size': len(pending),
-                                        'engine': identity.partition(':')[0], 'voice_id': voice,
-                                        'device': getattr(getattr(session, 'config', None), 'device', None)}
+                    setattr(exc, '_tts_context', {
+                        'clip_key': key, 'clip_index': index, 'batch_size': len(pending),
+                        'engine': identity.partition(':')[0], 'voice_id': voice,
+                        'device': getattr(getattr(session, 'config', None), 'device', None),
+                    })
                     record_failure(self.project.root, exc, stage='audio', chapter=chapter.id,
                                    unit=index, text_chars=len(text), reason='TTS clip generation failed')
                     raise
@@ -218,7 +241,29 @@ class Runner:
         with self.project.script_transaction():
             self.project.db.execute('INSERT OR REPLACE INTO audio VALUES (?,?,?,1)',
                                     (chapter.id, version, fingerprint))
+        cache = self.project.output_root / 'clips'
+        if cache.resolve().parent != self.project.output_root:
+            raise ValueError('Thư mục WAV trỏ ra ngoài dự án.')
+        for key, _, _ in recipes:
+            (cache / f'{key}.wav').unlink(missing_ok=True)
         return True
+
+    def merge_audio(self, chapters: list[Chapter], version: str, volume_id: int | None,
+                    progress: Callable[[str], None], *, merge: Callable[[list[Path], Path], None] = merge_chapters) -> Path:
+        output = self.project.audio_path(chapters[0].id, version).with_name(
+            'toan-bo.mp3' if volume_id is None else f'tap-{volume_id:04d}.mp3')
+        paths = [self.project.audio_path(c.id, version) for c in chapters]
+        progress(f'Đang ghép {len(chapters)} chương thành {output.name}…')
+        merge(paths, output)
+        stat = output.stat()
+        self.project.set_setting(f'audio_export:{version}:{volume_id if volume_id is not None else "all"}',
+            json.dumps({'chapters': [[c.id, self.project.db.execute(
+                'SELECT fingerprint FROM audio WHERE chapter=? AND version=?', (c.id, version)).fetchone()[0]]
+                for c in chapters], 'file': [stat.st_size, stat.st_mtime_ns]}))
+        for path in paths:
+            path.unlink(missing_ok=True)
+        progress(f'Đã xuất MP3: {output}')
+        return output
 
     def analyze_chapters(
         self,
@@ -271,13 +316,13 @@ class Runner:
                 povs = {cid: volume_prescan.chapter_pov(self.project, cid)
                         for cid, in self.project.db.execute(
                             'SELECT id FROM active_chapters WHERE volume_id=?', (volume_id,))}
-                context = {
+                context: dict[str, Any] = {
                     'registry': [{key: row[key] for key in ('id', 'canonical_name', 'aliases', 'gender', 'traits')}
                                  for row in registry.registry(self.project, target)],
                     'background': earlier_background(self.project, volume_id),
                     'facts': [{'chapter': cid, 'title': title, 'kind': kind, 'claim': claim,
                                'quote': quote, 'provenance': provenance}
-                              for cid, title, _, kind, claim, quote, provenance in self.project._fact_rows()
+                              for cid, title, _, kind, claim, quote, provenance in self.project.fact_rows()
                               if cid in earlier],
                     'chapter_povs': povs,
                     'glossary': self.project.glossary(target),
@@ -292,7 +337,7 @@ class Runner:
                 return
 
     def _run_parallel_chapters(
-        self, chapters: list[Chapter], chat: ChatClient, version: str, concurrency: int, context: dict,
+        self, chapters: list[Chapter], chat: ChatClient, version: str, concurrency: int, context: dict[str, Any],
         retry_uncertain: bool | set[tuple[int, str, str, int]], pause: Callable[[], bool],
         progress: Callable[[str], None],
     ) -> bool:
@@ -305,21 +350,21 @@ class Runner:
                     if pause():
                         stopped.set()
                         return False
-                    runner._chapter_state(chapter.id, 'analyze', '', 'running')
+                    runner.chapter_state(chapter.id, 'analyze', '', 'running')
                     started = monotonic()
                     try:
                         done = prepare_chapter(worker, chapter, chat, version=version, context=context,
                             retry_uncertain=retry_uncertain, pause=pause, progress=progress)
                     except UncertainError:
                         stopped.set()
-                        runner._chapter_state(chapter.id, 'analyze', '', 'pending')
+                        runner.chapter_state(chapter.id, 'analyze', '', 'pending')
                         raise
                     except Exception as exc:
                         stopped.set()
                         record_failure(worker.root, exc, stage='analyze', chapter=chapter.id, started=started)
-                        runner._chapter_state(chapter.id, 'analyze', '', 'failed')
+                        runner.chapter_state(chapter.id, 'analyze', '', 'failed')
                         raise
-                    runner._chapter_state(chapter.id, 'analyze', '', 'done' if done else 'pending')
+                    runner.chapter_state(chapter.id, 'analyze', '', 'done' if done else 'pending')
                     if not done:
                         stopped.set()
                     return done
@@ -330,7 +375,7 @@ class Runner:
         pending = iter(enumerate(chapters, 1))
         first_error: BaseException | None = None
         with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix='chapter') as executor:
-            active = set()
+            active: set[Future[bool]] = set()
 
             def enqueue() -> bool:
                 if stopped.is_set() or pause():
@@ -384,6 +429,7 @@ class Runner:
                 raise ValueError('Chọn model và runtime TTS trước.')
             for c in chapters:
                 validate_chapter(self.project, c.id, version)
+            output = self.project.audio_path(chapters[0].id, version).with_name('toan-bo.mp3')
             reading_language = _language_for_role(version, language or self.project.setting('source_language', 'en'))
             identity = model_identity(tts)
             with TtsSession(tts) as session:
@@ -392,12 +438,20 @@ class Runner:
                 emotions = self.emotion_voices(entries) if tts.engine == 'omnivoice' else {}
                 if not catalog:
                     raise ValueError('Model này không có giọng đã khai báo cho ngôn ngữ đọc.')
+                assignments = self.project.voice_assignments(version, tts.engine)
+                if (chapter is None and all(model == identity and voice in catalog
+                                            for model, voice, _ in assignments.values())
+                        and all(self.project.audio_export_path(c.id, version, current=True) == output for c in chapters)):
+                    progress(f'MP3 đã có: {output}')
+                    return
 
                 def process_audio(c: Chapter) -> bool:
-                    return self._audio_chapter(c, version, session, identity, reading_language, catalog, pause,
+                    return self.audio_chapter(c, version, session, identity, reading_language, catalog, pause,
                                                progress=progress, emotion_voices=emotions)
 
                 self._run_chapters(chapters, kind, version, pause, progress, process_audio)
+                if chapter is None and not pause():
+                    self.merge_audio(chapters, version, None, progress)
             return
         if chat is None or not self.project.has_consent(chat.config.base_url):
             raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
@@ -412,21 +466,21 @@ class Runner:
             if pause():
                 return
             progress(f'{index}/{len(chapters)} · {chapter.title}')
-            self._chapter_state(chapter.id, kind, version, 'running')
+            self.chapter_state(chapter.id, kind, version, 'running')
             started = monotonic()
             try:
                 done = process(chapter)
-                self._chapter_state(chapter.id, kind, version, 'done' if done else 'pending')
+                self.chapter_state(chapter.id, kind, version, 'done' if done else 'pending')
                 if not done:
                     return
             except UncertainError:
-                self._chapter_state(chapter.id, kind, version, 'pending')
+                self.chapter_state(chapter.id, kind, version, 'pending')
                 raise
             except Exception as exc:
                 record_failure(self.project.root, exc, stage=kind, chapter=chapter.id, started=started)
                 if not isinstance(exc, (OSError, RuntimeError, ValueError)):
                     raise
-                self._chapter_state(chapter.id, kind, version, 'failed')
+                self.chapter_state(chapter.id, kind, version, 'failed')
                 if kind != 'audio' or len(chapters) == 1:
                     raise
                 failures.append((f'{chapter.title}: {exc}', exc))
@@ -479,14 +533,14 @@ class Runner:
 
     def export_translation(self, version: str, path: Path, allow_partial: bool = False) -> None:
         version = language_code(version)
-        chunks = []
-        missing = []
+        chunks: list[str] = []
+        missing: list[str] = []
         for chapter in self.project.chapters():
             if not chapter.included:
                 continue
             cursor = 0
             incomplete = False
-            text = []
+            text: list[str] = []
             for span in self.project.spans(chapter.id, version):
                 if span.start != cursor:
                     text.append('[Thiếu đoạn]\n')

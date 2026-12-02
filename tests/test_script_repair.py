@@ -92,6 +92,13 @@ def test_valid_real_identity_is_not_editable():
     {'addressee_kind': 'unknown', 'addressee_id': 'char_2'},
     {'addressee_kind': 'character'},
     {'addressee_id': 'char_2'},
+    {'addressee_kind': 'character', 'addressee_id': 'm'},
+    {'addressee_kind': 'character', 'addressee_id': 'f'},
+    {'addressee_kind': 'character', 'addressee_id': 'g'},
+    {'addressee_kind': 'character', 'addressee_id': 'SYS_EXTRA_MALE'},
+    {'addressee_kind': 'character', 'addressee_id': 'SYS_EXTRA_FEMALE'},
+    {'addressee_kind': 'character', 'addressee_id': 'c99'},
+    {'addressee_kind': 'character', 'addressee_id': 'TEMP_MISSING'},
 ])
 def test_semantic_listener_pairs_allow_both_targeted_fields_and_preserve_translation(pair):
     from story_audiobook.script_pipeline import _SCRIPT_SCHEMA

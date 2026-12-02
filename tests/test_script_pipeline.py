@@ -387,6 +387,90 @@ def test_system_listener_uses_targeted_identity_repair(tmp_path):
         assert [kind for kind, _, _ in chat.calls] == ['script', 'script', 'script_translation']
 
 
+@pytest.mark.parametrize('listener', ['m', 'f', 'SYS_EXTRA_MALE', 'SYS_EXTRA_FEMALE'])
+def test_extra_character_listener_repairs_pair_without_replaying_source(tmp_path, listener):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'Alice spoke to an unnamed man.\nUnrelated weather changed.')
+        with project.db:
+            register_character(project, 'Alice')
+
+        def respond(kind, payload):
+            if 'allowed_fields' in payload:
+                assert payload['allowed_fields'] == {
+                    '/segments/0/addressee_kind': 'character', '/segments/0/addressee_id': listener}
+                assert payload['sentences'] == [{'id': 1, 'text': 'Alice spoke to an unnamed man.\n'}]
+                assert 'source_text' not in payload
+                assert 'Unrelated weather' not in json.dumps(payload)
+                return {'patches': [{'path': '/segments/0/addressee_kind', 'value': 'unknown'},
+                                    {'path': '/segments/0/addressee_id', 'value': None}]}
+            code = payload['registry'][0]['id']
+            return _script(payload, [_segment(speaker=code, kind='dialogue', listener=listener), _segment(2, 2)])
+
+        chat = Endpoint(respond)
+        assert prepare_chapter(project, project.chapters()[0], chat)
+        validate_chapter(project, 1)
+        first = project.spans(1, 'vi')[0]
+        assert (first.addressee_kind, first.addressee_id) == ('unknown', None)
+        assert len(registry(project)) == 1
+        assert [kind for kind, _, _ in chat.calls] == ['script', 'script', 'script_translation']
+
+
+@pytest.mark.parametrize('attempt', [1, MAX_SCHEMA_ATTEMPTS, MAX_SCHEMA_ATTEMPTS + 1])
+def test_saved_wrong_type_listener_repairs_paid_translation_once(tmp_path, attempt):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'Alice spoke to an unnamed man.')
+        with project.db:
+            register_character(project, 'Alice')
+        chat = Endpoint(lambda kind, payload: _script(payload, [
+            _segment(speaker=payload['registry'][0]['id'], kind='dialogue', translation='Hãy đợi tôi.')]))
+        assert prepare_chapter(project, project.chapters()[0], chat)
+        saved = json.loads(project.db.execute('SELECT result FROM script_chunks WHERE unit=0').fetchone()[0])
+        saved['segments'][0].update(addressee_kind='character', addressee_id='m')
+        with project.script_transaction():
+            project.db.execute("UPDATE script_chunks SET state='failed',result=? WHERE unit=0",
+                               (json.dumps({'_repair_candidate': saved, '_repair_attempt': attempt}),))
+            project.db.execute("UPDATE work SET state='failed' WHERE kind='script'")
+            project.db.execute('DELETE FROM script_chunks WHERE unit < -1')
+            project.db.execute("DELETE FROM work WHERE kind='script_translation'")
+            project.db.execute("UPDATE chapter_runs SET state='failed'")
+
+        def repair(kind, payload):
+            assert kind == 'script' and 'allowed_fields' in payload
+            assert payload['allowed_fields'] == {
+                '/segments/0/addressee_kind': 'character', '/segments/0/addressee_id': 'm'}
+            assert 'Hãy đợi tôi.' not in json.dumps(payload, ensure_ascii=False)
+            return {'patches': [{'path': '/segments/0/addressee_kind', 'value': 'unknown'},
+                                {'path': '/segments/0/addressee_id', 'value': None}]}
+
+        endpoint = Endpoint(repair)
+        assert prepare_chapter(project, project.chapters()[0], endpoint)
+        validate_chapter(project, 1)
+        assert [kind for kind, _, _ in endpoint.calls] == ['script']
+        span, = project.spans(1, 'vi')
+        assert (span.translation, span.addressee_kind, span.addressee_id) == ('Hãy đợi tôi.', 'unknown', None)
+
+
+def test_exhausted_listener_repair_stays_bounded_after_reopen(tmp_path):
+    root = tmp_path / 'book'
+    with Project(root, create=True) as project:
+        _create(project, 'A boy spoke.')
+
+        def no_repair(kind, payload):
+            if 'allowed_fields' in payload:
+                return {'patches': []}
+            return _script(payload, [_segment(listener='m')])
+
+        endpoint = Endpoint(no_repair)
+        with pytest.raises(ValueError, match='tham chiếu sai loại'):
+            prepare_chapter(project, project.chapters()[0], endpoint)
+        assert len(endpoint.calls) == MAX_SCHEMA_ATTEMPTS
+    with Project(root) as project:
+        blocked = Endpoint(lambda *_: pytest.fail('Exhausted repair must not auto-retry again'))
+        with pytest.raises(ValueError, match='tham chiếu sai loại'):
+            prepare_chapter(project, project.chapters()[0], blocked)
+        assert not blocked.calls
+
+
 @pytest.mark.parametrize('attempt', [1, MAX_SCHEMA_ATTEMPTS, MAX_SCHEMA_ATTEMPTS + 1])
 def test_saved_self_listener_candidate_recovers_without_any_llm_request(tmp_path, attempt):
     with Project(tmp_path / 'book', create=True) as project:

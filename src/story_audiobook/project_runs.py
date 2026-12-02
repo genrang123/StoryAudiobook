@@ -4,7 +4,6 @@ from __future__ import annotations
 import shutil
 import sqlite3
 import uuid
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -13,6 +12,9 @@ from . import volume_prescan
 
 if TYPE_CHECKING:
     from .store import Project
+
+__all__ = ['Run', 'list_runs', 'select_run', 'set_main', 'new_run', 'delete_run',
+           '_open_catalog', '_active_paths', '_paths']
 
 
 @dataclass(frozen=True)
@@ -76,14 +78,14 @@ def _open_catalog(root: Path) -> sqlite3.Connection:
 
 
 def _active_paths(project: Project) -> tuple[Path, Path]:
-    number, = project._run_catalog.execute('SELECT number FROM runs WHERE active=1').fetchone()
+    number, = project.run_catalog.execute('SELECT number FROM runs WHERE active=1').fetchone()
     return _paths(project.root, number)
 
 
 def list_runs(project: Project) -> list[Run]:
     with project.script_lock:
         return [Run(n, created, bool(active), bool(main)) for n, created, active, main in
-                project._owner._run_catalog.execute('SELECT number,created,active,main FROM runs ORDER BY number')]
+                project.run_catalog.execute('SELECT number,created,active,main FROM runs ORDER BY number')]
 
 
 def _require(project: Project, number: int) -> Run:
@@ -94,28 +96,6 @@ def _require(project: Project, number: int) -> Run:
     raise ValueError('Lượt chạy không tồn tại trong dự án.')
 
 
-@contextmanager
-def _exclusive(project: Project):
-    with project.script_lock, project._binding_lock:
-        if project._owner is not project or project._lock is None:
-            raise ValueError('Cần mở dự án chính để thay đổi lượt chạy.')
-        if project._binding_handles or project.db.in_transaction:
-            raise ValueError('Hãy dừng tác vụ và đóng bộ đọc trước khi thay đổi lượt chạy.')
-        old = project.db
-        timeout, = old.execute('PRAGMA busy_timeout').fetchone()
-        old.execute('PRAGMA busy_timeout=0')
-        try:
-            old.execute('BEGIN IMMEDIATE')
-        except sqlite3.OperationalError as exc:
-            raise ValueError('Dự án đang có tác vụ ghi dữ liệu.') from exc
-        finally:
-            old.execute(f'PRAGMA busy_timeout={timeout}')
-        try:
-            yield
-        finally:
-            old.rollback()
-            if project.db is not old:
-                old.close()
 
 
 def _connect(project: Project, number: int) -> sqlite3.Connection:
@@ -139,32 +119,29 @@ def _connect(project: Project, number: int) -> sqlite3.Connection:
         raise
 
 
-def _bind(project: Project, number: int, db: sqlite3.Connection) -> None:
-    project.database_path, project._output_root = _paths(project.root, number)
-    project.db = db
 
 
 def select_run(project: Project, number: int) -> None:
-    with _exclusive(project):
+    with project.exclusive_run_change():
         if _require(project, number).active:
             return
         db = _connect(project, number)
         try:
-            with project._run_catalog:
-                project._run_catalog.execute('UPDATE runs SET active=0 WHERE active=1')
-                project._run_catalog.execute('UPDATE runs SET active=1 WHERE number=?', (number,))
-            _bind(project, number, db)
+            with project.run_catalog:
+                project.run_catalog.execute('UPDATE runs SET active=0 WHERE active=1')
+                project.run_catalog.execute('UPDATE runs SET active=1 WHERE number=?', (number,))
+            project.bind_run(number, db)
         except BaseException:
             db.close()
             raise
 
 
 def set_main(project: Project, number: int) -> None:
-    with _exclusive(project):
+    with project.exclusive_run_change():
         _require(project, number)
-        with project._run_catalog:
-            project._run_catalog.execute('UPDATE runs SET main=0 WHERE main=1')
-            project._run_catalog.execute('UPDATE runs SET main=1 WHERE number=?', (number,))
+        with project.run_catalog:
+            project.run_catalog.execute('UPDATE runs SET main=0 WHERE main=1')
+            project.run_catalog.execute('UPDATE runs SET main=1 WHERE number=?', (number,))
 
 
 def _sources_only(db: sqlite3.Connection) -> None:
@@ -182,7 +159,7 @@ def _sources_only(db: sqlite3.Connection) -> None:
         db.execute('''DELETE FROM settings WHERE name LIKE 'approved:%'
             OR name LIKE 'analysis_background:%' OR name LIKE 'volume_summary:%'
             OR name LIKE 'registry_legacy_%' OR name LIKE 'omni_voice_design:%'
-            OR name LIKE 'voice_work:%' OR name LIKE 'quick_voice_approved%'
+            OR name LIKE 'voice_work:%' OR name LIKE 'quick_voice_approved%' OR name LIKE 'audio_export:%'
             OR name IN ('quick_address_reviewed','quick_export_sha256','series_export_sha256')''')
     if db.execute('PRAGMA foreign_key_check').fetchone():
         raise ValueError('Dữ liệu nguồn của dự án không hợp lệ.')
@@ -206,14 +183,14 @@ def _copy_sources(project: Project, db: sqlite3.Connection, stage: Path, output:
 
 
 def new_run(project: Project) -> None:
-    with _exclusive(project):
-        catalog = project._run_catalog
+    with project.exclusive_run_change():
+        catalog = project.run_catalog
         with catalog:
             number, = catalog.execute('SELECT highest+1 FROM allocation WHERE id=1').fetchone()
             while _paths(project.root, number)[1].exists():
                 number += 1
             catalog.execute('UPDATE allocation SET highest=? WHERE id=1', (number,))
-        filename, output = _paths(project.root, number)
+        _, output = _paths(project.root, number)
         stage = _safe(project.root, output.with_name('.creating-' + uuid.uuid4().hex))
         stage.mkdir()
         db = None
@@ -237,7 +214,7 @@ def new_run(project: Project) -> None:
                 catalog.execute('UPDATE runs SET active=0 WHERE active=1')
                 catalog.execute('INSERT INTO runs(number,active,main) VALUES (?,1,0)', (number,))
             published = True
-            _bind(project, number, db)
+            project.bind_run(number, db)
         finally:
             if not published:
                 if db is not None:
@@ -256,7 +233,7 @@ def _remove_directory(root: Path, folder: Path) -> None:
 
 
 def delete_run(project: Project, number: int) -> None:
-    with _exclusive(project):
+    with project.exclusive_run_change():
         target = _require(project, number)
         if target.main:
             raise ValueError('Không thể xóa lượt chạy chính.')
@@ -267,12 +244,12 @@ def delete_run(project: Project, number: int) -> None:
         main = next(run.number for run in list_runs(project) if run.main)
         db = _connect(project, main) if target.active else None
         try:
-            with project._run_catalog:
-                project._run_catalog.execute('DELETE FROM runs WHERE number=?', (number,))
+            with project.run_catalog:
+                project.run_catalog.execute('DELETE FROM runs WHERE number=?', (number,))
                 if target.active:
-                    project._run_catalog.execute('UPDATE runs SET active=1 WHERE number=?', (main,))
+                    project.run_catalog.execute('UPDATE runs SET active=1 WHERE number=?', (main,))
             if db is not None:
-                _bind(project, main, db)
+                project.bind_run(main, db)
         except BaseException:
             if db is not None:
                 db.close()

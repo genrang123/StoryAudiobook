@@ -1,18 +1,24 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 import re
 import sqlite3
 from typing import TYPE_CHECKING, Any
 
+from .json_types import is_dict, is_list
+
 if TYPE_CHECKING:
     from .store import Project
 
 ADDRESSEE_KINDS = frozenset({'character', 'group', 'self', 'unknown'})
 RULE_SCOPES = frozenset({'default', 'scene', 'from_marker'})
+_RULE_COLUMNS = (
+    'id,version,speaker,target_kind,target,scope,chapter,start_offset,end_offset,'
+    'self_term,address_term,note,manual,approved'
+)
 
 
 @dataclass(frozen=True)
@@ -61,7 +67,7 @@ class ImportRulesResult:
 
 
 @contextmanager
-def _transaction(db: sqlite3.Connection) -> Iterator[None]:
+def _transaction(db: sqlite3.Connection) -> Generator[None, None, None]:
     if db.in_transaction:
         yield
     else:
@@ -82,38 +88,19 @@ def _name_key(name: str) -> str:
 
 
 def _row_to_rule(row: tuple[Any, ...]) -> AddressRule:
-    (
-        rule_id,
-        version,
-        speaker_id,
-        target_kind,
-        target_id,
-        scope,
-        chapter_id,
-        start_offset,
-        end_offset,
-        self_term,
-        address_term,
-        note,
-        manual,
-        approved,
-    ) = row
+    (rule_id, version, speaker_id, target_kind, target_id, scope, chapter_id,
+     start_offset, end_offset, self_term, address_term, note, manual, approved) = row
     return AddressRule(
-        id=rule_id,
-        version=version,
-        speaker_id=speaker_id,
-        target_kind=target_kind,
-        target_id=target_id,
-        scope=scope,
-        chapter_id=chapter_id,
-        start_offset=start_offset,
-        end_offset=end_offset,
-        self_term=self_term,
-        address_term=address_term,
-        note=note,
-        manual=bool(manual),
-        approved=bool(approved),
+        id=rule_id, version=version, speaker_id=speaker_id, target_kind=target_kind,
+        target_id=target_id, scope=scope, chapter_id=chapter_id,
+        start_offset=start_offset, end_offset=end_offset, self_term=self_term,
+        address_term=address_term, note=note, manual=bool(manual), approved=bool(approved),
     )
+
+
+def _rule_by_id(db: sqlite3.Connection, rule_id: int) -> AddressRule | None:
+    row = db.execute(f'SELECT {_RULE_COLUMNS} FROM address_rules WHERE id=?', (rule_id,)).fetchone()
+    return _row_to_rule(row) if row is not None else None
 
 
 def _pref_key(rule: AddressRule | None) -> tuple[str, str, str] | None:
@@ -227,9 +214,7 @@ def _find_slot_rule(
     end_offset: int | None,
 ) -> AddressRule | None:
     row = db.execute(
-        '''SELECT id,version,speaker,target_kind,target,scope,chapter,start_offset,end_offset,
-                  self_term,address_term,note,manual,approved
-           FROM address_rules
+        f'''SELECT {_RULE_COLUMNS} FROM address_rules
            WHERE version=? AND speaker=? AND target_kind=? AND coalesce(target,-1)=coalesce(?,-1)
              AND scope=? AND coalesce(chapter,-1)=coalesce(?,-1)
              AND coalesce(start_offset,-1)=coalesce(?,-1)
@@ -239,8 +224,8 @@ def _find_slot_rule(
     return _row_to_rule(row) if row is not None else None
 
 
-def _candidate_spans_for_pair(
-    db: sqlite3.Connection,
+def _rule_impact(
+    project: Project,
     version: str,
     speaker_id: int,
     target_kind: str,
@@ -250,7 +235,7 @@ def _candidate_spans_for_pair(
     chapter_id: int | None = None,
     start_offset: int | None = None,
     end_offset: int | None = None,
-) -> list[tuple[int, int, int, int]]:
+) -> tuple[list[tuple[int, int, int, int]], dict[int, tuple[str, str, str] | None]]:
     where = [
         's.character=?',
         's.addressee_kind=?',
@@ -274,7 +259,17 @@ def _candidate_spans_for_pair(
         'JOIN translations t ON t.span=s.id '
         f'WHERE {" AND ".join(where)}'
     )
-    return db.execute(sql, params).fetchall()
+    spans = project.db.execute(sql, params).fetchall()
+    rules = list_address_rules(
+        project, version, speaker_id=speaker_id, target_kind=target_kind,
+        target_id=target_id, approved_only=True,
+    )
+    order = _chapter_order(project)
+    before = {
+        sid: _pref_key(_pick_rule(order, rules, chapter, start, end))
+        for sid, chapter, start, end in spans
+    }
+    return spans, before
 
 
 def _invalidate_changed_spans(
@@ -311,7 +306,7 @@ def _invalidate_changed_spans(
             )
             dirty_chapters.add(chapter_id)
     for chapter_id in dirty_chapters:
-        project._invalidate_audio(chapter_id, version)
+        project.invalidate_audio(chapter_id, version)
 
 
 def set_listener(
@@ -399,9 +394,7 @@ def list_address_rules(
         clauses.append('approved=1')
     where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
     rows = project.db.execute(
-        f'''SELECT id,version,speaker,target_kind,target,scope,chapter,start_offset,end_offset,
-                   self_term,address_term,note,manual,approved
-            FROM address_rules {where}
+        f'''SELECT {_RULE_COLUMNS} FROM address_rules {where}
             ORDER BY version,speaker,target_kind,coalesce(target,-1),scope,
                      coalesce(chapter,-1),coalesce(start_offset,-1),id''',
         params,
@@ -479,30 +472,10 @@ def upsert_address_rule(
         if existing is not None:
             if not overwrite_existing or (existing.manual and not overwrite_manual):
                 return existing
-        candidates = _candidate_spans_for_pair(
-            project.db,
-            version,
-            speaker_id,
-            target_kind,
-            target_id,
-            scope=scope,
-            chapter_id=chapter_id,
-            start_offset=start_offset,
-            end_offset=end_offset,
+        candidates, before = _rule_impact(
+            project, version, speaker_id, target_kind, target_id,
+            scope=scope, chapter_id=chapter_id, start_offset=start_offset, end_offset=end_offset,
         )
-        before_rules = list_address_rules(
-            project,
-            version,
-            speaker_id=speaker_id,
-            target_kind=target_kind,
-            target_id=target_id,
-            approved_only=True,
-        )
-        order = _chapter_order(project)
-        before = {
-            sid: _pref_key(_pick_rule(order, before_rules, chap, s_start, s_end))
-            for sid, chap, s_start, s_end in candidates
-        }
         if existing is None:
             rule_id = project.db.execute(
                 '''INSERT INTO address_rules(
@@ -535,51 +508,21 @@ def upsert_address_rule(
                 (clean_self, clean_addr, clean_note, int(manual), int(approved), rule_id),
             )
         _invalidate_changed_spans(project, version, candidates, before, speaker_id, target_kind, target_id)
-        row = project.db.execute(
-            '''SELECT id,version,speaker,target_kind,target,scope,chapter,start_offset,end_offset,
-                      self_term,address_term,note,manual,approved
-               FROM address_rules WHERE id=?''',
-            (rule_id,),
-        ).fetchone()
-        assert row is not None
-        return _row_to_rule(row)
+        rule = _rule_by_id(project.db, rule_id)
+        assert rule is not None
+        return rule
 
 
 def delete_address_rule(project: Project, rule_id: int) -> bool:
-    row = project.db.execute(
-        '''SELECT id,version,speaker,target_kind,target,scope,chapter,start_offset,end_offset,
-                  self_term,address_term,note,manual,approved
-           FROM address_rules WHERE id=?''',
-        (rule_id,),
-    ).fetchone()
-    if row is None:
+    rule = _rule_by_id(project.db, rule_id)
+    if rule is None:
         return False
-    rule = _row_to_rule(row)
     with _transaction(project.db):
-        candidates = _candidate_spans_for_pair(
-            project.db,
-            rule.version,
-            rule.speaker_id,
-            rule.target_kind,
-            rule.target_id,
-            scope=rule.scope,
-            chapter_id=rule.chapter_id,
-            start_offset=rule.start_offset,
-            end_offset=rule.end_offset,
+        candidates, before = _rule_impact(
+            project, rule.version, rule.speaker_id, rule.target_kind, rule.target_id,
+            scope=rule.scope, chapter_id=rule.chapter_id,
+            start_offset=rule.start_offset, end_offset=rule.end_offset,
         )
-        before_rules = list_address_rules(
-            project,
-            rule.version,
-            speaker_id=rule.speaker_id,
-            target_kind=rule.target_kind,
-            target_id=rule.target_id,
-            approved_only=True,
-        )
-        order = _chapter_order(project)
-        before = {
-            sid: _pref_key(_pick_rule(order, before_rules, chap, s_start, s_end))
-            for sid, chap, s_start, s_end in candidates
-        }
         project.db.execute('DELETE FROM address_rules WHERE id=?', (rule_id,))
         _invalidate_changed_spans(
             project,
@@ -594,42 +537,17 @@ def delete_address_rule(project: Project, rule_id: int) -> bool:
 
 
 def set_rule_approved(project: Project, rule_id: int, approved: bool) -> AddressRule:
-    row = project.db.execute(
-        '''SELECT id,version,speaker,target_kind,target,scope,chapter,start_offset,end_offset,
-                  self_term,address_term,note,manual,approved
-           FROM address_rules WHERE id=?''',
-        (rule_id,),
-    ).fetchone()
-    if row is None:
+    rule = _rule_by_id(project.db, rule_id)
+    if rule is None:
         raise ValueError('Quy tắc xưng hô không tồn tại.')
-    rule = _row_to_rule(row)
     if rule.approved == approved:
         return rule
     with _transaction(project.db):
-        candidates = _candidate_spans_for_pair(
-            project.db,
-            rule.version,
-            rule.speaker_id,
-            rule.target_kind,
-            rule.target_id,
-            scope=rule.scope,
-            chapter_id=rule.chapter_id,
-            start_offset=rule.start_offset,
-            end_offset=rule.end_offset,
+        candidates, before = _rule_impact(
+            project, rule.version, rule.speaker_id, rule.target_kind, rule.target_id,
+            scope=rule.scope, chapter_id=rule.chapter_id,
+            start_offset=rule.start_offset, end_offset=rule.end_offset,
         )
-        before_rules = list_address_rules(
-            project,
-            rule.version,
-            speaker_id=rule.speaker_id,
-            target_kind=rule.target_kind,
-            target_id=rule.target_id,
-            approved_only=True,
-        )
-        order = _chapter_order(project)
-        before = {
-            sid: _pref_key(_pick_rule(order, before_rules, chap, s_start, s_end))
-            for sid, chap, s_start, s_end in candidates
-        }
         project.db.execute('UPDATE address_rules SET approved=? WHERE id=?', (int(approved), rule_id))
         _invalidate_changed_spans(
             project,
@@ -640,14 +558,9 @@ def set_rule_approved(project: Project, rule_id: int, approved: bool) -> Address
             rule.target_kind,
             rule.target_id,
         )
-        updated = project.db.execute(
-            '''SELECT id,version,speaker,target_kind,target,scope,chapter,start_offset,end_offset,
-                      self_term,address_term,note,manual,approved
-               FROM address_rules WHERE id=?''',
-            (rule_id,),
-        ).fetchone()
+        updated = _rule_by_id(project.db, rule_id)
         assert updated is not None
-        return _row_to_rule(updated)
+        return updated
 
 
 def scan_listener_pairs(
@@ -761,7 +674,7 @@ def apply_address_rules(
 ) -> dict[str, Any]:
     version = _language_code(version)
     spans = payload.get('spans')
-    if not isinstance(spans, list):
+    if not is_list(spans):
         return payload
 
     span_rows = {
@@ -773,12 +686,12 @@ def apply_address_rules(
     }
     char_names = dict(project.db.execute('SELECT id,name FROM characters').fetchall())
     rules_by_pair: dict[tuple[int, str, int | None], list[AddressRule]] = defaultdict(list)
-    for rule in list_address_rules(project, version, approved_only=True):
-        rules_by_pair[(rule.speaker_id, rule.target_kind, rule.target_id)].append(rule)
+    for saved_rule in list_address_rules(project, version, approved_only=True):
+        rules_by_pair[(saved_rule.speaker_id, saved_rule.target_kind, saved_rule.target_id)].append(saved_rule)
 
     order = _chapter_order(project)
     for item in spans:
-        if not isinstance(item, dict):
+        if not is_dict(item):
             continue
         span_id = item.get('span_id')
         db_row = span_rows.get(span_id) if isinstance(span_id, int) else None
@@ -1047,9 +960,7 @@ def merge_character_rules(
     source_rules = [
         _row_to_rule(row)
         for row in project.db.execute(
-            '''SELECT id,version,speaker,target_kind,target,scope,chapter,start_offset,end_offset,
-                      self_term,address_term,note,manual,approved
-               FROM address_rules WHERE speaker=? OR target=? ORDER BY id''',
+            f'SELECT {_RULE_COLUMNS} FROM address_rules WHERE speaker=? OR target=? ORDER BY id',
             (source, source),
         )
     ]
@@ -1183,4 +1094,4 @@ def merge_character_rules(
                 )
                 dirty_audio.add((chap, lang))
         for chap, lang in dirty_audio:
-            project._invalidate_audio(chap, lang)
+            project.invalidate_audio(chap, lang)

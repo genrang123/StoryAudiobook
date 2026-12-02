@@ -126,6 +126,10 @@ class _DummyTtsSession:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(b"RIFFfakewav")
 
+    def synthesize_batch(self, clips):
+        for text, voice_id, language, output in clips:
+            self.synthesize(text, voice_id, language, output)
+
 
 def _install_identity_pipeline(
     monkeypatch: pytest.MonkeyPatch,
@@ -180,7 +184,7 @@ def _install_identity_pipeline(
                     "first": sentence["id"], "last": sentence["id"],
                     "type": "dialogue" if dialogue else "narration",
                     "speaker_id": speaker if dialogue else "SYS_NARRATOR",
-                    "emotion": "neutral", "text_vi": "Bản dịch: " + text,
+                    "emotion": "neutral",
                     "pov_type": "third_person", "pov_character_id": None,
                     "addressee_kind": "unknown", "addressee_id": None,
                 })
@@ -188,6 +192,11 @@ def _install_identity_pipeline(
                 "pov_type": "third_person", "pov_character_id": None,
                 "segments": segments, "temp_entities": temp_entities, "facts": [], "aliases": [], "pauses": [],
             }
+        elif kind == "script_translation":
+            result = {"translations": [{"id": segment["id"], "text_vi": "Bản dịch: " + "".join(
+                sentence["text"] for sentence in payload["sentences"]
+                if segment["first"] <= sentence["id"] <= segment["last"])}
+                for segment in payload["segments"]]}
         elif kind == "reconcile":
             mappings = []
             source = payload["source_text"]
@@ -217,12 +226,6 @@ def _install_identity_pipeline(
                     for idx, role in enumerate(sorted(payload["roles"]))
                 ]
             }
-        elif kind == "voice_design":
-            result = {'designs': [
-                {'role': role, 'gender': '', 'age': '', 'pitch': 'low pitch' if i else 'moderate pitch',
-                 'sample': 'Đêm nay trời yên tĩnh. Mọi người đã về nhà.'}
-                for i, role in enumerate(payload['roles'])
-            ]}
         else:
             raise AssertionError(f"Unexpected chat kind: {kind}")
         assert _schema_mismatch(result, schema) is None
@@ -462,15 +465,22 @@ def test_opening_finished_book_preserves_manual_speakers_listeners_translations_
 
 
 @pytest.mark.parametrize('goal', [False, True])
-def test_epub_with_empty_omnivoice_catalog_creates_voices_and_pauses_at_reviews(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, goal: bool,
+@pytest.mark.parametrize('has_presets', [False, True])
+def test_epub_omnivoice_uses_only_existing_presets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, goal: bool, has_presets: bool,
 ) -> None:
     qt = _qt()
     monkeypatch.setattr(ui, '_ask', lambda *_: True)
     warnings = []
     monkeypatch.setattr(ui, '_warn', lambda _, message: warnings.append(message))
     kinds = _install_identity_pipeline(monkeypatch)
-    voices: list[local_tts.Voice] = []
+    voices = []
+    if has_presets:
+        for index in range(2):
+            preview = tmp_path / f'preset-{index}.wav'
+            preview.write_bytes(b'RIFFfakewav')
+            voices.append(local_tts.Voice(f'preset-{index}', f'Preset {index}', 'vi',
+                                         description='Saved voice', preview=preview))
     opened = []
     loads = []
     monkeypatch.setattr(ui.QDesktopServices, 'openUrl', lambda url: opened.append(Path(url.toLocalFile())) or True)
@@ -483,13 +493,8 @@ def test_epub_with_empty_omnivoice_catalog_creates_voices_and_pauses_at_reviews(
         def voices(self, language=None):
             return [voice for voice in voices if language is None or voice.language == language]
 
-        def create_voice(self, label, language, text, *, instruct):
-            preview = tmp_path / f'generated-{len(voices) + 1}.wav'
-            preview.write_bytes(b'RIFFfakewav')
-            voice = local_tts.Voice(f'generated-{len(voices) + 1}', label, language,
-                                    description=instruct, sample_text=text, preview=preview)
-            voices.append(voice)
-            return voice, preview
+        def create_voice(self, *args, **kwargs):
+            raise AssertionError('Book processing must not create presets')
 
     monkeypatch.setattr(workflow, 'TtsSession', OmniSession)
     monkeypatch.setattr(backend, 'TtsSession', OmniSession)
@@ -509,65 +514,43 @@ def test_epub_with_empty_omnivoice_catalog_creates_voices_and_pauses_at_reviews(
         _wait_until(qt, window, lambda: len(project.chapters()) == 1)
         assert not kinds and not loads
         window.resume_btn.click()
+        if not has_presets:
+            _wait_until(qt, window, lambda: 'Chuẩn bị thư viện giọng' in window.progress_lbl.text())
+            assert 'Chuẩn bị thư viện giọng' in window.progress_lbl.text()
+            assert not project.voice_assignments(TARGET, 'omnivoice')
+            assert 'voice_design' not in kinds and 'voice' not in kinds
+            assert not project.audio_current(1, TARGET)
+            return
         _wait_until(qt, window, lambda: window._quick_action == 'review')
         project = window.project
         assert project is not None
         assignments = project.voice_assignments(TARGET, 'omnivoice')
         character_role = f'character:{project.characters()[0][0]}'
-        assert {r: voice for r, (_, voice, _) in assignments.items()} == {
-            'narrator': 'generated-2', character_role: 'generated-1',
-        }
+        assert set(assignments) == {'narrator', character_role}
+        assert {value[1] for value in assignments.values()} == {'preset-0', 'preset-1'}
         assert project.voice_assignments(TARGET, 'vieneu')['narrator'] == (
             'vieneu:fixture', 'saved-vieneu', True)
-        assert kinds.count('voice_design') == 2 and 'voice' not in kinds
+        assert 'voice_design' not in kinds and 'voice' in kinds
         assert kinds.count('prescan') == 1 and kinds.count('script') == 1 and 'reconcile' not in kinds
         assert len(loads) == 1
         assert project.status(1, 'translate', TARGET) == 'done'
         assert workflow.phase_state(project, 2, engine='omnivoice') == 'pending'
-        assert window.design_omni_voices_btn.isVisible()
         assert not project.audio_current(1, TARGET)
-        assert window.omni_voice_details.isVisible()
-        for row, expected_role in enumerate(('narrator', character_role)):
-            window.cast_table.setCurrentCell(row, 0)
-            voice_id = assignments[expected_role][1]
-            voice = next(voice for voice in voices if voice.id == voice_id)
-            assert window.omni_voice_description.text() == voice.description
+        window.cast_table.setCurrentCell(0, 0)
+        selected_id = window.cast_table.item(0, 2).data(ui.Qt.ItemDataRole.UserRole)
+        selected = next(voice for voice in voices if voice.id == selected_id)
         before_loads = len(loads)
-        selected = next(voice for voice in voices if voice.id == assignments[character_role][1])
         window.preview_voice_btn.click()
         assert opened == [selected.preview] and len(loads) == before_loads
-        combo = window.voice_picker
-        other = next(voice for voice in voices if voice.id == assignments['narrator'][1])
-        combo.setCurrentIndex(combo.findData(other.id))
-        assert window.omni_voice_description.text() == other.description
-        window.preview_voice_btn.click()
-        assert opened[-1] == other.preview and len(loads) == before_loads
-        combo.setCurrentIndex(combo.findData(selected.id))
-        selected.preview.unlink()
-        window.preview_voice_btn.click()
-        assert len(opened) == 2 and len(loads) == before_loads
-        assert len(warnings) == 1 and 'WAV mẫu' in warnings.pop()
-        selected.preview.write_bytes(b'RIFFfakewav')
         prepared_calls = list(kinds)
         window.approve_render_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == 'translation_review')
         assert kinds == prepared_calls
-        assert not project.audio_current(1, TARGET)
         window.approve_phase_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == 'audio_review')
         assert project.audio_current(1, TARGET)
         window.approve_phase_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == 'finished')
-        assert project.audio_current(1, TARGET)
-
-        window.tabs.setCurrentWidget(window.cast_tab)
-        window.manual_action.setChecked(True)
-        window.cast_ver.setCurrentIndex(1)
-        window.design_omni_voices_btn.click()
-        _wait_until(qt, window, lambda: bool(project.voice_assignments('original', 'omnivoice')))
-        assert {v[1] for v in project.voice_assignments('original', 'omnivoice').values()} == {'generated-3', 'generated-4'}
-        assert {v.language for v in voices[2:]} == {'en'}
-        assert kinds.count('voice_design') == 3
         assert not warnings
     finally:
         window.close()

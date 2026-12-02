@@ -1,9 +1,23 @@
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
+
+
+class UsageContext(TypedDict, total=False):
+    request_id: str | None
+    chapter: int | None
+    unit: int | None
+    model: str | None
+    host: str | None
+    operation: str | None
+    reasoning_tokens: int | None
+    cached_tokens: int | None
+    timings: dict[str, float] | None
+    sent: bool
 
 
 @dataclass(frozen=True)
@@ -44,7 +58,7 @@ class RequestUsageRow:
 
 
 @contextmanager
-def _open(path: Path) -> Iterator[sqlite3.Connection]:
+def _open(path: Path) -> Generator[sqlite3.Connection]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as db, db:
         # Keep the old schema so an older app can still read and increment these totals.
@@ -127,5 +141,6 @@ def request_usage_rows(path: Path, limit: int = 100) -> list[RequestUsageRow]:
             'ORDER BY COALESCE(input,0)+COALESCE(output,0) DESC, '
             '(input IS NULL OR output IS NULL), (sent IS 0), rowid DESC LIMIT ?', (limit,)
         ).fetchall()
-    return [RequestUsageRow(*row[:10], None if row[10] is None else bool(row[10]),
-                            *row[11:-1], json.loads(row[-1]) if row[-1] is not None else {}) for row in values]
+    return [RequestUsageRow(row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9],
+                            None if row[10] is None else bool(row[10]), row[11], row[12],
+                            json.loads(row[13]) if row[13] is not None else {}) for row in values]

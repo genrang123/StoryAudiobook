@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 import re
-from typing import Any
+from typing import Any, overload
 
 from .chat_client import ChatSchemaError, _schema_mismatch
+from .json_types import is_dict, is_list
 
 _SYSTEM_CODES = {'n': 'SYS_NARRATOR', 'g': 'SYS_CROWD',
                  'm': 'SYS_EXTRA_MALE', 'f': 'SYS_EXTRA_FEMALE'}
@@ -29,7 +30,7 @@ def normalized_listener_id(kind: Any, listener: Any, speaker: Any) -> Any:
     return listener
 
 
-def script_schema(full: dict, *, fixed_pov: bool = False) -> dict:
+def script_schema(full: dict[str, Any], *, fixed_pov: bool = False) -> dict[str, Any]:
     schema = deepcopy(full)
     schema['required'] = [key for key in schema['required'] if key not in {'facts', 'aliases', 'pauses'}]
     segment = schema['properties']['segments']['items']
@@ -42,8 +43,8 @@ def script_schema(full: dict, *, fixed_pov: bool = False) -> dict:
 
 
 class ScriptWire:
-    def __init__(self, roster: list[dict]) -> None:
-        self.roster: dict[str, dict] = {}
+    def __init__(self, roster: list[dict[str, Any]]) -> None:
+        self.roster: dict[str, dict[str, Any]] = {}
         for row in roster:
             identity = row.get('id')
             if (not isinstance(identity, str) or not identity.startswith('char_') or len(identity) <= 5
@@ -67,10 +68,10 @@ class ScriptWire:
             return identity
         raise ScriptValidationError('Mã hoặc ID không có trong request, hoặc tham chiếu sai loại.', 'identity')
 
-    def payload(self, payload: dict) -> dict:
+    def payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         referenced: set[str] = set()
 
-        def encode_id(value):
+        def encode_id(value: object) -> str | None:
             if value is not None and (not isinstance(value, str) or value not in self.reverse and not _TEMP.fullmatch(value)):
                 raise ScriptValidationError('Ngữ cảnh phải chứa ID thật, không phải mã cục bộ.', 'identity')
             identity = self._id(value)
@@ -80,10 +81,20 @@ class ScriptWire:
                 referenced.add(identity)
             return self.reverse.get(identity, identity)
 
-        def encode(value):
-            if isinstance(value, list):
-                return [encode(item) for item in value]
-            if not isinstance(value, dict):
+        @overload
+        def encode(value: dict[str, Any]) -> dict[str, Any]: ...
+
+        @overload
+        def encode(value: list[Any]) -> list[Any]: ...
+
+        @overload
+        def encode(value: object) -> object: ...
+
+        def encode(value: object) -> object:
+            if is_list(value):
+                items: list[object] = value
+                return [encode(item) for item in items]
+            if not is_dict(value):
                 return value
             result: dict[str, Any] = {}
             for key, item in value.items():
@@ -101,33 +112,34 @@ class ScriptWire:
             return result
 
         result = encode(payload)
-        present = {row['id'] for row in result['registry']}
+        registry: list[dict[str, Any]] = result['registry']
+        present = {row['id'] for row in registry}
         for identity in sorted(referenced):
             code = self.reverse[identity]
             if code not in present:
-                result['registry'].append({**self.roster[identity], 'id': code})
-        result['registry'].sort(key=lambda row: row['id'])
+                registry.append({**self.roster[identity], 'id': code})
+        registry.sort(key=lambda row: row['id'])
         self.allowed = referenced
         return result
 
-    def _pov(self, row: dict) -> None:
+    def _pov(self, row: dict[str, Any]) -> None:
         if 'pov_character_id' in row:
             row['pov_character_id'] = self._id(row['pov_character_id'], character=True)
 
-    def script(self, raw: Any, full_schema: dict, chapter_pov: dict | None = None,
-               *, metadata: bool = False) -> dict:
+    def script(self, raw: Any, full_schema: dict[str, Any], chapter_pov: dict[str, Any] | None = None,
+               *, metadata: bool = False) -> dict[str, Any]:
         if metadata:
             full_schema = deepcopy(full_schema)
             segment = full_schema['properties']['segments']['items']
             segment['properties'].pop('text_vi', None)
             segment['required'] = [key for key in segment['required'] if key != 'text_vi']
-        if not isinstance(raw, dict):
+        if not is_dict(raw):
             raise ChatSchemaError('at $: expected object')
         if issue := _schema_mismatch(raw, script_schema(full_schema, fixed_pov=chapter_pov is not None)):
             raise ChatSchemaError(issue)
-        result = deepcopy(raw)
+        result: dict[str, Any] = deepcopy(raw)
         rows = result.get('segments')
-        nodes = [result, *(row for row in rows if isinstance(row, dict))] if isinstance(rows, list) else [result]
+        nodes = [result, *(row for row in rows if is_dict(row))] if is_list(rows) else [result]
         for node in nodes:
             self._pov(node)
             if chapter_pov is not None:
@@ -137,9 +149,9 @@ class ScriptWire:
                 node.update(chapter_pov)
         for key in ('facts', 'aliases', 'pauses'):
             result.setdefault(key, [])
-        if isinstance(rows, list):
+        if is_list(rows):
             for row in rows:
-                if not isinstance(row, dict):
+                if not is_dict(row):
                     continue
                 row.setdefault('emotion', 'neutral')
                 pair = {key for key in ('addressee_kind', 'addressee_id') if key in row}
@@ -162,18 +174,18 @@ class ScriptWire:
                       and row.get('type') in {'narration', 'inner_thought'}):
                     row['speaker_id'] = 'SYS_NARRATOR'
         aliases = result.get('aliases')
-        if isinstance(aliases, list):
+        if is_list(aliases):
             for alias in aliases:
-                if isinstance(alias, dict) and 'canonical_id' in alias:
+                if is_dict(alias) and 'canonical_id' in alias:
                     alias['canonical_id'] = self._id(alias['canonical_id'], character=True, temp=False)
         if issue := _schema_mismatch(result, full_schema):
             raise ChatSchemaError(issue)
         return result
 
-    def reconciliation(self, raw: Any, schema: dict) -> dict:
+    def reconciliation(self, raw: Any, schema: dict[str, Any]) -> dict[str, Any]:
         if issue := _schema_mismatch(raw, schema):
             raise ChatSchemaError(issue)
-        result = deepcopy(raw)
+        result: dict[str, Any] = deepcopy(raw)
         for row in result['mappings']:
             row['speaker_id'] = self._id(row['speaker_id'], character=row['action'] == 'merge', temp=False)
             if row['action'] == 'fallback' and row['speaker_id'] not in {

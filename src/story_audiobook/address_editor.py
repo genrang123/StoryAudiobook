@@ -56,6 +56,7 @@ from .design import (
     search_field,
     style_table,
 )
+from .json_types import is_dict, is_list
 from .store import Chapter, Project, Span, language_code
 _SCENE_BREAK = re.compile(r'(?m)^[^\S\n]*(?:\*(?:[^\S\n]*\*){2,}|(?:[-=_~•·◆◇—][^\S\n]*){3,}|⁂)[^\S\n]*$')
 _LISTENER_LABELS = (
@@ -151,19 +152,23 @@ def import_approved_defaults_file(
 ) -> ImportRulesResult:
     """Read exported default rules JSON and import exact canonical-name matches."""
     raw = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(raw, dict):
+    if is_dict(raw):
         items = raw.get("rules")
-    elif isinstance(raw, list):
+    elif is_list(raw):
         items = raw
     else:
         raise ValueError("Tệp quy tắc xưng hô không đúng định dạng JSON.")
-    if not isinstance(items, list) or any(not isinstance(item, Mapping) for item in items):
+    if not is_list(items) or any(not isinstance(item, Mapping) for item in items):
         raise ValueError("Danh sách quy tắc trong tệp không hợp lệ.")
     return import_default_rules(project, language_code(version), items, overwrite_manual=overwrite_manual)
 
 
 class AddressEditorDialog(QDialog):
     """Dialog for inspecting dialogue neighbors, fixing listeners, setting rules, and reviewing drift."""
+
+    turns_table: TableWidget
+    drift_table: TableWidget
+    rules_table: TableWidget
 
     def __init__(self, project: Project, version: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -300,7 +305,7 @@ class AddressEditorDialog(QDialog):
             ("untranslated", "Chưa dịch"),
         ):
             self.turns_filter_combo.addItem(label, key)
-        self.turns_filter_combo.currentIndexChanged.connect(lambda *_: self._refresh_turns())
+        self.turns_filter_combo.currentIndexChanged.connect(self._refresh_turns)
 
         self.dialogue_only_chk = CheckBox("Chỉ hiện lời thoại")
         self.dialogue_only_chk.setAccessibleName("Chỉ hiện lời thoại")
@@ -351,7 +356,7 @@ class AddressEditorDialog(QDialog):
         header.setStretchLastSection(True)
         for column, width in ((0, 42), (1, 80), (2, 95), (3, 95), (4, 85), (5, 120), (6, 150), (7, 150)):
             header.resizeSection(column, width)
-        self.turns_table.currentCellChanged.connect(lambda *_: self._on_turn_selected())
+        self.turns_table.currentCellChanged.connect(self._on_turn_selected)
         splitter.addWidget(self.turns_table)
 
         inspector_scroll = QScrollArea()
@@ -555,7 +560,7 @@ class AddressEditorDialog(QDialog):
         self.drift_chapter_combo = QComboBox()
         self.drift_chapter_combo.setAccessibleName("Lọc lệch xưng hô theo chương")
         self.drift_chapter_combo.setFixedHeight(CONTROL_HEIGHT)
-        self.drift_chapter_combo.currentIndexChanged.connect(lambda *_: self._refresh_drift())
+        self.drift_chapter_combo.currentIndexChanged.connect(self._refresh_drift)
 
         bar.addWidget(QLabel("Lý do:"))
         self.drift_reason_combo = QComboBox()
@@ -564,7 +569,7 @@ class AddressEditorDialog(QDialog):
         self.drift_reason_combo.addItem("Tất cả lý do", "all")
         for reason_key, reason_label in _DRIFT_REASONS.items():
             self.drift_reason_combo.addItem(reason_label, reason_key)
-        self.drift_reason_combo.currentIndexChanged.connect(lambda *_: self._refresh_drift())
+        self.drift_reason_combo.currentIndexChanged.connect(self._refresh_drift)
 
         self.drift_search_edit = search_field("Tìm cặp xưng hô, từ xung đột, bản dịch…")
         self.drift_search_edit.textChanged.connect(self._on_drift_search_changed)
@@ -584,7 +589,7 @@ class AddressEditorDialog(QDialog):
         self.refresh_drift_btn = PushButton("Làm mới")
         self.refresh_drift_btn.setAccessibleName("Làm mới danh sách lệch xưng hô")
         self.refresh_drift_btn.setFixedHeight(CONTROL_HEIGHT)
-        self.refresh_drift_btn.clicked.connect(lambda *_: self._refresh_drift())
+        self.refresh_drift_btn.clicked.connect(self._refresh_drift)
 
         bar.addWidget(self.drift_chapter_combo, 1)
         bar.addWidget(self.drift_reason_combo)
@@ -612,8 +617,8 @@ class AddressEditorDialog(QDialog):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
-        self.drift_table.currentCellChanged.connect(lambda *_: self._on_drift_selected())
-        self.drift_table.cellDoubleClicked.connect(lambda *_: self._jump_to_drift())
+        self.drift_table.currentCellChanged.connect(self._on_drift_selected)
+        self.drift_table.cellDoubleClicked.connect(self._jump_to_drift)
         splitter.addWidget(self.drift_table)
 
         bottom_pane = QWidget()
@@ -674,7 +679,7 @@ class AddressEditorDialog(QDialog):
             ("suggested", "Nguồn: Đề xuất"),
         ):
             self.rules_filter_combo.addItem(label, key)
-        self.rules_filter_combo.currentIndexChanged.connect(lambda *_: self._refresh_rules())
+        self.rules_filter_combo.currentIndexChanged.connect(self._refresh_rules)
 
         self.rules_search_edit = search_field("Tìm theo người nói, người nghe, từ xưng hô, ghi chú…")
         self.rules_search_edit.textChanged.connect(self._on_rules_search_changed)
@@ -713,7 +718,7 @@ class AddressEditorDialog(QDialog):
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(8, QHeaderView.ResizeMode.ResizeToContents)
-        self.rules_table.currentCellChanged.connect(lambda *_: self._sync_rules_buttons())
+        self.rules_table.currentCellChanged.connect(self._sync_rules_buttons)
         layout.addWidget(self.rules_table, 1)
 
         self.rule_detail_lbl = QLabel("Chọn một quy tắc để xem phạm vi và trạng thái duyệt.")
@@ -742,10 +747,12 @@ class AddressEditorDialog(QDialog):
         return tab
 
     def _reload_all(self, *, keep_chapter_id: int | None = None, keep_span_id: int | None = None) -> None:
-        if keep_chapter_id is None and self._current_chapter() is not None:
-            keep_chapter_id = self._current_chapter().id
-        if keep_span_id is None and self._current_span() is not None:
-            keep_span_id = self._current_span().id
+        chapter = self._current_chapter()
+        if keep_chapter_id is None and chapter is not None:
+            keep_chapter_id = chapter.id
+        span = self._current_span()
+        if keep_span_id is None and span is not None:
+            keep_span_id = span.id
 
         self._characters = self.project.characters()
         self._char_names = {char_id: name for char_id, name, _ in self._characters}
@@ -967,8 +974,9 @@ class AddressEditorDialog(QDialog):
         prev_row = self.turns_table.currentRow()
         if fallback_row is None and prev_row >= 0:
             fallback_row = prev_row
-        if keep_span_id is None and self._current_span() is not None:
-            keep_span_id = self._current_span().id
+        span = self._current_span()
+        if keep_span_id is None and span is not None:
+            keep_span_id = span.id
         self._refresh_scenes(chapter)
         if chapter is None:
             self._all_spans = []
@@ -1276,7 +1284,7 @@ class AddressEditorDialog(QDialog):
         self.save_rule_btn.setEnabled(has_chars and (scope == "default" or has_chapter))
 
     def _on_scene_selected(self) -> None:
-        bounds = self.scene_combo.currentData()
+        bounds: tuple[int, int] | None = self.scene_combo.currentData()
         if isinstance(bounds, tuple) and len(bounds) == 2:
             lo, hi = bounds
             self.rule_start_spin.setValue(lo)
@@ -1299,7 +1307,8 @@ class AddressEditorDialog(QDialog):
         except ValueError as exc:
             _warn(self, str(exc))
             return
-        keep_drift = self._current_drift().span_id if self._current_drift() is not None else None
+        drift = self._current_drift()
+        keep_drift = drift.span_id if drift is not None else None
         drift_row = self.drift_table.currentRow()
         self._refresh_turns(keep_span_id=span.id)
         self._refresh_drift(keep_span_id=keep_drift, fallback_row=drift_row)
@@ -1347,8 +1356,10 @@ class AddressEditorDialog(QDialog):
         except ValueError as exc:
             _warn(self, str(exc))
             return
-        keep_id = self._current_span().id if self._current_span() is not None else None
-        keep_drift = self._current_drift().span_id if self._current_drift() is not None else None
+        span = self._current_span()
+        keep_id = span.id if span is not None else None
+        drift = self._current_drift()
+        keep_drift = drift.span_id if drift is not None else None
         drift_row = self.drift_table.currentRow()
         self._refresh_rules(keep_rule_id=saved.id)
         self._refresh_turns(keep_span_id=keep_id)
@@ -1364,7 +1375,8 @@ class AddressEditorDialog(QDialog):
         except ValueError as exc:
             _warn(self, str(exc))
             return
-        keep_drift = self._current_drift().span_id if self._current_drift() is not None else None
+        drift = self._current_drift()
+        keep_drift = drift.span_id if drift is not None else None
         drift_row = self.drift_table.currentRow()
         self._refresh_turns(keep_span_id=span.id)
         self._refresh_drift(keep_span_id=keep_drift, fallback_row=drift_row)
@@ -1375,7 +1387,8 @@ class AddressEditorDialog(QDialog):
         if span is None or not span.translation:
             return
         self.project.confirm_translation(span.id, self.version)
-        keep_drift = self._current_drift().span_id if self._current_drift() is not None else None
+        drift = self._current_drift()
+        keep_drift = drift.span_id if drift is not None else None
         drift_row = self.drift_table.currentRow()
         self._refresh_turns(keep_span_id=span.id)
         self._refresh_drift(keep_span_id=keep_drift, fallback_row=drift_row)
@@ -1390,8 +1403,9 @@ class AddressEditorDialog(QDialog):
         prev_row = self.rules_table.currentRow()
         if fallback_row is None and prev_row >= 0:
             fallback_row = prev_row
-        if keep_rule_id is None and self._selected_rule() is not None:
-            keep_rule_id = self._selected_rule().id
+        rule = self._selected_rule()
+        if keep_rule_id is None and rule is not None:
+            keep_rule_id = rule.id
 
         self._rules = list_address_rules(self.project, self.version)
         mode = self.rules_filter_combo.currentData()
@@ -1484,8 +1498,10 @@ class AddressEditorDialog(QDialog):
             return
         prev_row = self.rules_table.currentRow()
         set_rule_approved(self.project, rule.id, not rule.approved)
-        keep_id = self._current_span().id if self._current_span() is not None else None
-        keep_drift = self._current_drift().span_id if self._current_drift() is not None else None
+        span = self._current_span()
+        keep_id = span.id if span is not None else None
+        drift = self._current_drift()
+        keep_drift = drift.span_id if drift is not None else None
         drift_row = self.drift_table.currentRow()
         self._refresh_rules(keep_rule_id=rule.id, fallback_row=prev_row)
         self._refresh_turns(keep_span_id=keep_id)
@@ -1498,8 +1514,10 @@ class AddressEditorDialog(QDialog):
             return
         prev_row = self.rules_table.currentRow()
         delete_address_rule(self.project, rule.id)
-        keep_id = self._current_span().id if self._current_span() is not None else None
-        keep_drift = self._current_drift().span_id if self._current_drift() is not None else None
+        span = self._current_span()
+        keep_id = span.id if span is not None else None
+        drift = self._current_drift()
+        keep_drift = drift.span_id if drift is not None else None
         drift_row = self.drift_table.currentRow()
         self._refresh_rules(fallback_row=prev_row)
         self._refresh_turns(keep_span_id=keep_id)
@@ -1552,8 +1570,9 @@ class AddressEditorDialog(QDialog):
         prev_row = self.drift_table.currentRow()
         if fallback_row is None and prev_row >= 0:
             fallback_row = prev_row
-        if keep_span_id is None and self._current_drift() is not None:
-            keep_span_id = self._current_drift().span_id
+        drift = self._current_drift()
+        if keep_span_id is None and drift is not None:
+            keep_span_id = drift.span_id
 
         chap_filter = self.drift_chapter_combo.currentData()
         self._drift_items = review_address_drift(
@@ -1696,7 +1715,8 @@ class AddressEditorDialog(QDialog):
         if item is None:
             return
         prev_row = self.drift_table.currentRow()
-        keep_turn = self._current_span().id if self._current_span() is not None else None
+        span = self._current_span()
+        keep_turn = span.id if span is not None else None
         self.project.confirm_translation(item.span_id, self.version)
         self._refresh_turns(keep_span_id=keep_turn)
         self._refresh_drift(keep_span_id=item.span_id, fallback_row=prev_row)
@@ -1762,8 +1782,10 @@ class AddressEditorDialog(QDialog):
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             _warn(self, str(exc))
             return
-        keep_chap = self._current_chapter().id if self._current_chapter() is not None else None
-        keep_span = self._current_span().id if self._current_span() is not None else None
+        chapter = self._current_chapter()
+        keep_chap = chapter.id if chapter is not None else None
+        span = self._current_span()
+        keep_span = span.id if span is not None else None
         self._reload_all(keep_chapter_id=keep_chap, keep_span_id=keep_span)
         lines = [f"Đã nhập {result.imported} quy tắc mặc định theo đúng tên nhân vật chuẩn."]
         if result.skipped:

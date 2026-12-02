@@ -225,6 +225,33 @@ def _project_with_fallback(tmp_path: Path) -> Project:
     return project
 
 
+def test_exports_play_merged_file_after_chapter_audio_is_removed(tmp_path, monkeypatch):
+    qt = _qt()
+    project = _project_with_fallback(tmp_path)
+    chapter = project.chapters()[0]
+    chapter_audio = project.audio_path(chapter.id, TARGET)
+    chapter_audio.parent.mkdir(parents=True, exist_ok=True)
+    chapter_audio.write_bytes(b'MP3')
+    with project.db:
+        project.db.execute('INSERT INTO audio VALUES (?,?,?,1)', (chapter.id, TARGET, 'rendered'))
+    output = backend.Runner(project).merge_audio([chapter], TARGET, None, lambda _: None,
+        merge=lambda chapters, destination: destination.write_bytes(b''.join(p.read_bytes() for p in chapters)))
+    window = _isolated_window(tmp_path, monkeypatch)
+    opened = []
+    monkeypatch.setattr(ui.QDesktopServices, 'openUrl', lambda url: opened.append(url.toLocalFile()) or True)
+    window._set_project(project)
+    window.show()
+    qt.processEvents()
+    try:
+        window._refresh_exports()
+        assert not chapter_audio.exists()
+        assert window.audio_table.item(0, 4).text() == output.name
+        window._play_selected_audio(0)
+        assert [Path(path) for path in opened] == [output]
+    finally:
+        window.close()
+
+
 def test_settings_dialog_goal_checkbox_warning_and_persistence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -499,7 +526,7 @@ def test_imported_book_waits_for_start_and_each_phase_for_approval(
         assert workflow.phase_state(project, 3, engine="kokoro") == "approved"
 
         completed_calls = list(kinds)
-        first_audio = project.audio_path(1, TARGET).read_bytes()
+        first_audio = project.audio_playback_path(1, TARGET).read_bytes()
         next_epub = _build_epub(tmp_path / "next.epub", ["en"], [("Next", "Another volume.")])
         _append_epub(window, monkeypatch, next_epub)
         _wait_until(qt, window, lambda: len(project.volumes()) == 2)
@@ -507,7 +534,7 @@ def test_imported_book_waits_for_start_and_each_phase_for_approval(
         added = project.chapters()[-1]
         assert added.volume_id == 2 and not project.spans(added.id)
         assert not project.audio_current(added.id, TARGET)
-        assert project.audio_path(1, TARGET).read_bytes() == first_audio
+        assert project.audio_playback_path(1, TARGET).read_bytes() == first_audio
         assert window.volume_combo.currentData() == 2 and window.resume_btn.isEnabled()
     finally:
         window.close()

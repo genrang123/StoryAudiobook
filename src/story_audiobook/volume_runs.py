@@ -83,7 +83,7 @@ def add_import_run(project: Project, volume_id: int, chapters: list[DraftChapter
         raise ValueError('Cần mở giao dịch trước khi nhập lượt chạy.')
     _check_chapters(chapters)
     number = _add(project, volume_id, created)
-    project._insert_chapters(volume_id, chapters, number)
+    project.insert_chapters(volume_id, chapters, number)
     ids = project.db.execute('SELECT id FROM chapters WHERE volume_id=? AND run_number=? ORDER BY id',
                              (volume_id, number))
     return number, [cid for cid, in ids]

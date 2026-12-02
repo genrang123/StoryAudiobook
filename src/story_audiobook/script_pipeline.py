@@ -6,14 +6,15 @@ import re
 from collections.abc import Callable
 from copy import deepcopy
 from time import monotonic
-from typing import Any
+from typing import Any, TypedDict
 
 from . import registry as identities
 from .chat_client import (
-    ChatError, ChatSchemaError, MAX_SCHEMA_ATTEMPTS, _schema_mismatch,
+    ChatClient, ChatError, ChatSchemaError, MAX_SCHEMA_ATTEMPTS, _schema_mismatch,
     complete_unit, is_retryable_output,
 )
 from .diagnostics import record_failure
+from .json_types import is_dict, is_list
 from .sentences import numbered_sentences
 from .script_wire import ScriptValidationError as _InvalidScript, ScriptWire, script_schema
 from .script_repair import (PATCH_SCHEMA, SYNTAX_SCHEMA, apply_patches, repair_fields,
@@ -32,13 +33,16 @@ _STR = {'type': 'string'}
 _INT = {'type': 'integer'}
 _NULL_ID = {'type': ['string', 'null']}
 
+_JsonObject = dict[str, Any]
+_JsonValue = _JsonObject | list[Any] | str | int | float | None
 
-def _object(**properties: dict) -> dict:
+
+def _object(**properties: _JsonObject) -> _JsonObject:
     return {'type': 'object', 'properties': properties, 'required': list(properties),
             'additionalProperties': False}
 
 
-def _array(items: dict) -> dict:
+def _array(items: _JsonObject) -> _JsonObject:
     return {'type': 'array', 'items': items}
 
 
@@ -191,7 +195,7 @@ def _quote(text: str, quote: object, path: str | None = None) -> str:
     return quote
 
 
-def _anchor(sentences: list[dict], row: dict, field: str = 'quote',
+def _anchor(sentences: list[_SourceSentence], row: _JsonObject, field: str = 'quote',
             path: str | None = None) -> tuple[int, int]:
     sid, quote = row.get('sentence'), row.get(field)
     if (type(sid) is not int or not 1 <= sid <= len(sentences)
@@ -214,7 +218,20 @@ def _anchor(sentences: list[dict], row: dict, field: str = 'quote',
     return sentence['start'] + pos, sentence['start'] + pos + len(quote)
 
 
-def _plan(text: str, protected: list[tuple[int, int]]) -> list[dict]:
+class _SourceSentence(TypedDict):
+    id: int
+    text: str
+    start: int
+    end: int
+
+class _Chunk(TypedDict):
+    start: int
+    end: int
+    sentences: list[_SourceSentence]
+    protected_boundaries: list[int]
+
+
+def _plan(text: str, protected: list[tuple[int, int]]) -> list[_Chunk]:
     cuts = {0, len(text), *(point for pair in protected for point in pair)}
     offset = 0
     for sentence in numbered_sentences(text):
@@ -222,27 +239,27 @@ def _plan(text: str, protected: list[tuple[int, int]]) -> list[dict]:
         cuts.add(offset)
     protected_cuts = {point for pair in protected for point in pair}
     selected = sorted(cuts)
-    sentences = [{'id': index, 'text': text[lo:hi], 'start': lo, 'end': hi}
-                 for index, (lo, hi) in enumerate(zip(selected, selected[1:]), 1)]
+    sentences: list[_SourceSentence] = [{'id': index, 'text': text[lo:hi], 'start': lo, 'end': hi}
+                                        for index, (lo, hi) in enumerate(zip(selected, selected[1:]), 1)]
     return [{'start': 0, 'end': len(text), 'sentences': sentences,
              'protected_boundaries': [row['id'] for row in sentences
                  if row['id'] > 1 and row['start'] in protected_cuts]}] if sentences else []
 
 
-def _script_result(project: Project, raw: Any, chunk: dict, chapter_text: str,
-                   prior_temps: dict[str, dict], chapter_pov: dict | None = None, *, metadata: bool = False) -> dict:
-    if not isinstance(raw, dict):
+def _script_result(project: Project, raw: _JsonValue, chunk: _Chunk, chapter_text: str,
+                   prior_temps: dict[str, _JsonObject], chapter_pov: dict[str, str | None] | None = None, *, metadata: bool = False) -> _JsonObject:
+    if not is_dict(raw):
         raise ChatSchemaError('at $: expected object')
-    result = deepcopy(raw)
+    result: _JsonObject = deepcopy(raw)
     for key in ('facts', 'aliases', 'pauses'):
         result.setdefault(key, [])
-    if isinstance(result.get('segments'), list):
+    if is_list(result.get('segments')):
         for row in result['segments']:
-            if isinstance(row, dict) and 'addressee_kind' not in row and 'addressee_id' not in row:
+            if is_dict(row) and 'addressee_kind' not in row and 'addressee_id' not in row:
                 row.update(addressee_kind='unknown', addressee_id=None)
-    if isinstance(result.get('temp_entities'), list):
+    if is_list(result.get('temp_entities')):
         for row in result['temp_entities']:
-            if isinstance(row, dict):
+            if is_dict(row):
                 row.setdefault('gender', 'unknown')
                 row.setdefault('canonical_name', '')
     if issue := _schema_mismatch(result, _METADATA_SCHEMA if metadata else _SCRIPT_SCHEMA):
@@ -264,7 +281,7 @@ def _script_result(project: Project, raw: Any, chunk: dict, chapter_text: str,
         row['temp_id'] == top_pov for row in result['temp_entities']
     ):
         raise _InvalidScript('POV TEMP phải được khai báo với bằng chứng nguồn.', 'temp_identity')
-    temps: dict[str, dict] = {}
+    temps: dict[str, _JsonObject] = {}
     for index, row in enumerate(result['temp_entities']):
         path = f'/temp_entities/{index}'
         temp = row['temp_id']
@@ -326,7 +343,7 @@ def _script_result(project: Project, raw: Any, chunk: dict, chapter_text: str,
     return result
 
 
-def _translated_result(raw: Any, metadata: dict) -> dict:
+def _translated_result(raw: Any, metadata: _JsonObject) -> _JsonObject:
     if issue := _schema_mismatch(raw, _TRANSLATION_SCHEMA):
         raise ChatSchemaError(issue)
     rows = raw['translations']
@@ -350,13 +367,18 @@ def _translated_result(raw: Any, metadata: dict) -> dict:
 def _check_pov(pov: str, character: str | None) -> None:
     if pov == 'third_person' and character is not None:
         raise _InvalidScript('POV ngôi ba phải để pov_character_id=null.', 'pov')
-    if pov == 'first_person' and character is not None and (not isinstance(character, str) or not character.strip()):
+    if pov == 'first_person' and character is not None and not character.strip():
         raise _InvalidScript('ID người kể ngôi một phải là danh tính hoặc null khi chưa rõ.', 'pov')
 
 
-def _segments(result: dict, chunk: dict) -> list[dict]:
-    return [dict(row, start=chunk['sentences'][row['first'] - 1]['start'],
-                 end=chunk['sentences'][row['last'] - 1]['end']) for row in result['segments']]
+def _segments(result: _JsonObject, chunk: _Chunk) -> list[_JsonObject]:
+    segments: list[_JsonObject] = []
+    for row in result['segments']:
+        first: int = row['first']
+        last: int = row['last']
+        segments.append(dict(row, start=chunk['sentences'][first - 1]['start'],
+                             end=chunk['sentences'][last - 1]['end']))
+    return segments
 
 
 def _legacy_metadata(project: Project, span: Span) -> tuple[str, str, str, str | None]:
@@ -367,11 +389,11 @@ def _legacy_metadata(project: Project, span: Span) -> tuple[str, str, str, str |
     return 'dialogue', speaker or 'SYS_EXTRA_MALE', 'third_person', None
 
 
-def _persist_chunk(project: Project, chapter: Chapter, version: str, chunk: dict, result: dict) -> None:
+def _persist_chunk(project: Project, chapter: Chapter, version: str, chunk: _Chunk, result: _JsonObject) -> None:
     rows = _segments(result, chunk)
     protected = protected_ranges(project, chapter.id)
     cursor = chunk['start']
-    gaps = []
+    gaps: list[tuple[int, int]] = []
     for lo, hi in protected:
         if hi <= cursor or lo >= chunk['end']:
             continue
@@ -384,7 +406,7 @@ def _persist_chunk(project: Project, chapter: Chapter, version: str, chunk: dict
                       'explicit' if item['provenance'] == 'stated' else item['provenance'])
              for item in result['facts']]
     for lo, hi in gaps:
-        proposed = []
+        proposed: list[AnalysisSpan] = []
         for row in rows:
             start, end = max(lo, row['start']), min(hi, row['end'])
             if start >= end:
@@ -447,7 +469,7 @@ def _persist_chunk(project: Project, chapter: Chapter, version: str, chunk: dict
     project.save_generated(chapter.id, version, generated)
 
 
-def _prescan_name_parts(project: Project, chapter_id: int | None, temps: dict[str, dict], roster: dict) -> dict[str, str]:
+def _prescan_name_parts(project: Project, chapter_id: int | None, temps: dict[str, _JsonObject], roster: dict[str, _JsonObject]) -> dict[str, str]:
     if chapter_id is None:
         return {}
     from . import volume_prescan
@@ -465,7 +487,7 @@ def _prescan_name_parts(project: Project, chapter_id: int | None, temps: dict[st
         volume_prescan._evidence_problem(item, texts) is None
         and volume_prescan._label_position(roster[row['id']]['canonical_name'], item['quote']) >= 0
         for item in row['evidence'])}
-    names = {}
+    names: dict[str, str] = {}
     for entity in temps.values():
         label = entity['description']
         if entity.get('canonical_name') != label or not label.isalpha() or identities._generic(label):
@@ -478,16 +500,16 @@ def _prescan_name_parts(project: Project, chapter_id: int | None, temps: dict[st
     return names
 
 
-def _reconciliation(project: Project, raw: Any, temps: dict[str, dict], source: str,
-                    chapter_id: int | None = None) -> dict:
+def _reconciliation(project: Project, raw: Any, temps: dict[str, _JsonObject], source: str,
+                    chapter_id: int | None = None) -> _JsonObject:
     if issue := _schema_mismatch(raw, _RECONCILE_SCHEMA):
         raise ChatSchemaError(issue)
-    result = {'mappings': []}
+    result: dict[str, list[_JsonObject]] = {'mappings': []}
     seen: set[str] = set()
     roster = {item['id']: item for item in identities.registry(project)}
     name_parts = _prescan_name_parts(project, chapter_id, temps, roster)
     for original in raw['mappings']:
-        row = dict(original)
+        row: _JsonObject = dict(original)
         temp = row['temp_id']
         if temp not in temps or temp in seen:
             raise _InvalidScript('Đối soát phải ánh xạ mỗi TEMP đúng một lần.', 'temp_identity')
@@ -540,13 +562,13 @@ def _reconciliation(project: Project, raw: Any, temps: dict[str, dict], source: 
                         and row['gender'] != 'unknown' and target['gender'] != row['gender']):
                     raise _InvalidScript('Giới tính TEMP mâu thuẫn nhân vật đã xác nhận.', 'temp_identity')
             elif row['action'] == 'merge':
-                target = roster.get(row['speaker_id'])
-                if target is None or not quotes or entity['description'] not in evidence or not any(
-                    label and label in evidence for label in [target['canonical_name'], *target['aliases']]
+                merge_target = roster.get(row['speaker_id'])
+                if merge_target is None or not quotes or entity['description'] not in evidence or not any(
+                    label and label in evidence for label in [merge_target['canonical_name'], *merge_target['aliases']]
                 ) and name_parts.get(entity['description']) != row['speaker_id']:
                     raise _InvalidScript('Gộp TEMP cần ID nhân vật và bằng chứng xác nhận cả hai danh tính.', 'evidence')
-                if (target['gender'] in _GENDERS and target['gender'] != 'unknown'
-                        and row['gender'] != 'unknown' and target['gender'] != row['gender']):
+                if (merge_target['gender'] in _GENDERS and merge_target['gender'] != 'unknown'
+                        and row['gender'] != 'unknown' and merge_target['gender'] != row['gender']):
                     raise _InvalidScript('Giới tính TEMP mâu thuẫn nhân vật đã xác nhận.', 'temp_identity')
                 if row['canonical_name'] is not None:
                     raise _InvalidScript('Gộp danh tính không được đổi tên riêng.', 'identity')
@@ -575,8 +597,8 @@ def _reconciliation(project: Project, raw: Any, temps: dict[str, dict], source: 
     return result
 
 
-def _apply_reconciliation(project: Project, chapter: Chapter, temps: dict[str, dict], result: dict,
-                          segments: list[dict], protected: set[tuple[int, int]]) -> None:
+def _apply_reconciliation(project: Project, chapter: Chapter, temps: dict[str, _JsonObject], result: _JsonObject,
+                          segments: list[_JsonObject], protected: set[tuple[int, int]]) -> None:
     mapping: dict[str, str] = {}
     for row in result['mappings']:
         clean = {key: row[key] for key in _MAPPING['properties']}
@@ -601,9 +623,9 @@ def _apply_reconciliation(project: Project, chapter: Chapter, temps: dict[str, d
         mapping[row['temp_id']] = chosen
         row['speaker_id'] = chosen
         if row.get('review') or chosen in {'SYS_EXTRA_MALE', 'SYS_EXTRA_FEMALE'}:
-            for span in segments:
-                if row['temp_id'] in (span['speaker_id'], span['pov_character_id'], span['addressee_id']):
-                    _warning(project, chapter.id, span['start'], span['end'], 'unresolved_temp',
+            for segment in segments:
+                if row['temp_id'] in (segment['speaker_id'], segment['pov_character_id'], segment['addressee_id']):
+                    _warning(project, chapter.id, segment['start'], segment['end'], 'unresolved_temp',
                              row.get('review') or 'Cá nhân chưa được xác nhận; dùng vai phụ cố định để duyệt lại.')
     for span in project.spans(chapter.id):
         if (span.start, span.end) in protected:
@@ -620,9 +642,10 @@ def _apply_reconciliation(project: Project, chapter: Chapter, temps: dict[str, d
         if row['pov_type'] == 'first_person' and pov is None and row['type'] in {'narration', 'inner_thought'}:
             speaker = 'SYS_NARRATOR'
         role = 'narrator' if row['type'] == 'narration' else (
-            'character' if _character_id(project, speaker) else identities.SYSTEM_TO_ROLE.get(speaker, 'extra_male'))
+            'character' if _character_id(project, speaker) else identities.SYSTEM_TO_ROLE.get(speaker or '', 'extra_male'))
         char = identities.internal_id(project, speaker) if isinstance(speaker, str) else None
-        if row['type'] == 'narration' and row['pov_type'] == 'first_person' and _character_id(project, pov):
+        if (row['type'] == 'narration' and row['pov_type'] == 'first_person'
+                and isinstance(pov, str) and _character_id(project, pov)):
             char = identities.internal_id(project, pov)
         akind = row['addressee_kind']
         aid = identities.internal_id(project, listener) if isinstance(listener, str) else None
@@ -638,12 +661,12 @@ def _apply_reconciliation(project: Project, chapter: Chapter, temps: dict[str, d
                            (role, char, speaker, pov, akind, aid if akind == 'character' else None, span.id))
 
 
-def _request(project: Project, chapter: Chapter, chat: Any, kind: str, version: str, unit: int,
-             end: int, fingerprint: str, payload: dict, schema: dict, instruction: str,
-             parse: Callable[[Any], dict], pause: Callable[[], bool], progress: Callable[[str], None],
+def _request(project: Project, chapter: Chapter, chat: ChatClient, kind: str, version: str, unit: int,
+             end: int, fingerprint: str, payload: _JsonObject, schema: _JsonObject, instruction: str,
+             parse: Callable[[Any], _JsonObject], pause: Callable[[], bool], progress: Callable[[str], None],
              repair_fingerprint: str | None = None, real_ids: set[str] | None = None,
              receipt_unit: int | None = None, require_candidate: bool = False,
-             field_repair: bool = True) -> dict | None:
+             field_repair: bool = True) -> _JsonObject | None:
     from .backend import UncertainError
 
     repair_fingerprint = _digest(repair_fingerprint, payload, schema, instruction) if repair_fingerprint is not None else None
@@ -651,15 +674,17 @@ def _request(project: Project, chapter: Chapter, chat: Any, kind: str, version: 
         receipt_unit = unit if kind in {'script', 'script_translation'} else -1
     saved = project.db.execute('''SELECT result,fingerprint FROM script_chunks WHERE chapter=? AND version=?
         AND unit=?''', (chapter.id, version, receipt_unit)).fetchone()
-    envelope = json.loads(saved[0]) if saved and saved[0] else {}
+    envelope: _JsonObject = json.loads(saved[0]) if saved and saved[0] else {}
     if saved and saved[1] != fingerprint and (repair_fingerprint is None or envelope.get('_repair_fingerprint') != repair_fingerprint):
         envelope = {}
     candidate = envelope.get('_repair_candidate')
     if require_candidate and candidate is None:
         raise ValueError('Kết quả đã nhận không khớp ngữ cảnh hiện tại; giữ nguyên, không tự gửi lại chương.')
     attempt = envelope.get('_repair_attempt', 0)
+    listener_pair_repair = envelope.get('_listener_pair_repair', False)
     current_payload, current_schema, current = payload, schema, instruction
     operation = 'generate'
+    fields: _JsonObject = {}
     while True:
         if pause():
             return None
@@ -676,9 +701,16 @@ def _request(project: Project, chapter: Chapter, chat: Any, kind: str, version: 
                     progress(f'{chapter.title} · kiểm tra {(monotonic() - checked) * 1000:.0f} ms')
                     return result
             except (ChatError, ValueError) as problem:
+                fields = repair_fields(candidate, schema, payload, real_ids, problem) if field_repair else {}
+                # Old exhausted receipts could not repair both fields of a wrong-type listener.
+                if (attempt >= MAX_SCHEMA_ATTEMPTS and not listener_pair_repair
+                        and getattr(problem, 'code', None) == 'identity'
+                        and any(path.endswith('/addressee_kind') and
+                                path.removesuffix('addressee_kind') + 'addressee_id' in fields for path in fields)):
+                    attempt = 0
+                    listener_pair_repair = True
                 if attempt >= MAX_SCHEMA_ATTEMPTS:
                     raise
-                fields = repair_fields(candidate, schema, payload, real_ids, problem) if field_repair else {}
                 if not fields:
                     with project.script_transaction():
                         project.db.execute('UPDATE work SET state=? WHERE chapter=? AND kind=? AND version=? AND unit=?',
@@ -708,7 +740,8 @@ def _request(project: Project, chapter: Chapter, chat: Any, kind: str, version: 
                 (chapter,version,unit,end_offset,fingerprint,state,result) VALUES (?,?,?,?,?,?,?)''',
                                (chapter.id, version, receipt_unit, end, fingerprint, 'uncertain',
                                 json.dumps({'_repair_candidate': candidate, '_repair_attempt': attempt - 1,
-                                            '_repair_fingerprint': repair_fingerprint}, ensure_ascii=False)))
+                                            '_repair_fingerprint': repair_fingerprint,
+                                            '_listener_pair_repair': True}, ensure_ascii=False)))
         started = monotonic()
         response = None
         raw = None
@@ -718,6 +751,7 @@ def _request(project: Project, chapter: Chapter, chat: Any, kind: str, version: 
             if operation == 'field_repair':
                 raw = apply_patches(candidate, raw, fields)
             elif operation == 'json_repair':
+                assert isinstance(candidate, str)
                 raw = syntax_result(candidate, raw)
             candidate = raw
             checked = monotonic()
@@ -745,7 +779,8 @@ def _request(project: Project, chapter: Chapter, chat: Any, kind: str, version: 
                 with project.script_transaction():
                     project.db.execute('''UPDATE script_chunks SET result=? WHERE chapter=? AND version=? AND unit=?''',
                         (json.dumps({'_repair_candidate': candidate, '_repair_attempt': attempt,
-                                     '_repair_fingerprint': repair_fingerprint}, ensure_ascii=False),
+                                     '_repair_fingerprint': repair_fingerprint,
+                                     '_listener_pair_repair': True}, ensure_ascii=False),
                          chapter.id, version, receipt_unit))
             exhausted = attempt == MAX_SCHEMA_ATTEMPTS
             reason = ('Schema retries exhausted' if isinstance(exc, ChatSchemaError) and exhausted else
@@ -772,20 +807,20 @@ def _request(project: Project, chapter: Chapter, chat: Any, kind: str, version: 
             progress(f'{chapter.title} · {kind} · thử lại {attempt}/{MAX_SCHEMA_ATTEMPTS - 1}')
 
 
-def _receipt(project: Project, chapter: int, version: str, unit: int, fingerprint: str) -> dict | None:
+def _receipt(project: Project, chapter: int, version: str, unit: int, fingerprint: str) -> _JsonObject | None:
     row = project.db.execute('''SELECT result FROM script_chunks WHERE chapter=? AND version=?
         AND unit=? AND fingerprint=? AND state='done' ''', (chapter, version, unit, fingerprint)).fetchone()
     if not row:
         return None
     try:
-        value = json.loads(row[0])
+        value: _JsonValue = json.loads(row[0])
     except (ValueError, TypeError):
         return None
     return value if isinstance(value, dict) else None
 
 
 def _save_receipt(project: Project, chapter: int, kind: str, version: str, unit: int,
-                  end: int, fingerprint: str, result: dict) -> None:
+                  end: int, fingerprint: str, result: _JsonObject) -> None:
     project.db.execute('''INSERT OR REPLACE INTO script_chunks
         (chapter,version,unit,end_offset,fingerprint,state,result) VALUES (?,?,?,?,?,'done',?)''',
                        (chapter, version, unit if kind in {'script', 'script_translation'} else -1, end, fingerprint,
@@ -794,7 +829,7 @@ def _save_receipt(project: Project, chapter: int, kind: str, version: str, unit:
                        (chapter, kind, version, unit, fingerprint, 'done'))
 
 
-def _address_context(project: Project, chapter: Chapter, version: str) -> list[dict]:
+def _address_context(project: Project, chapter: Chapter, version: str) -> list[_JsonObject]:
     from .address_rules import list_address_rules
 
     return [{'speaker_id': identities.public_id(project, rule.speaker_id),
@@ -805,10 +840,11 @@ def _address_context(project: Project, chapter: Chapter, version: str) -> list[d
             for rule in list_address_rules(project, version, approved_only=True)]
 
 
-def prepare_chapter(project: Project, chapter: Chapter, chat: Any, *, version: str = 'vi',
-                    retry_uncertain=False, pause: Callable[[], bool] = lambda: False,
+def prepare_chapter(project: Project, chapter: Chapter, chat: ChatClient, *, version: str = 'vi',
+                    retry_uncertain: bool | set[tuple[int, str, str, int]] = False,
+                    pause: Callable[[], bool] = lambda: False,
                     progress: Callable[[str], None] = lambda _: None, force: bool = False,
-                    context: dict | None = None) -> bool:
+                    context: _JsonObject | None = None) -> bool:
     from .backend import UncertainError
 
     version = language_code(version)
@@ -831,7 +867,7 @@ def prepare_chapter(project: Project, chapter: Chapter, chat: Any, *, version: s
         with project.script_transaction():
             background = earlier_background(project, chapter.volume_id)
         facts = [{'chapter': cid, 'title': title, 'kind': kind, 'claim': claim, 'quote': quote, 'provenance': provenance}
-                 for cid, title, _, kind, claim, quote, provenance in project._fact_rows() if cid < chapter.id]
+                 for cid, title, _, kind, claim, quote, provenance in project.fact_rows() if cid < chapter.id]
         chapter_pov = stored_chapter_pov(project, chapter.id)
         glossary = project.glossary(version)
     else:
@@ -877,8 +913,8 @@ def prepare_chapter(project: Project, chapter: Chapter, chat: Any, *, version: s
                                (chapter.id, kind, target, 'pending'))
         project.db.execute('''INSERT OR IGNORE INTO work VALUES (?,?,?,?,?,?)''',
                            (chapter.id, 'reconcile', version, 0, '', 'pending'))
-    temps: dict[str, dict] = {}
-    all_segments: list[dict] = []
+    temps: dict[str, _JsonObject] = {}
+    all_segments: list[_JsonObject] = []
     protected_snapshot = set(protected)
     for index, (chunk, fingerprint) in enumerate(zip(chunks, fingerprints), 1):
         if pause():
@@ -886,11 +922,12 @@ def prepare_chapter(project: Project, chapter: Chapter, chat: Any, *, version: s
         roster = context['registry'] if context is not None else identities.registry(project, version)
         nearby = (' '.join(re.findall(r'\S+', chapter.text[:chunk['start']])[-250:])
                   + chapter.text[chunk['start']:chunk['end']]).casefold()
-        prior_povs = (set(context['prior_pov_character_ids']) if context is not None else
+        prior_povs: set[str] = (set(context['prior_pov_character_ids']) if context is not None else
                       {row[0] for row in project.db.execute('''SELECT DISTINCT pov_character_id FROM spans
                        WHERE chapter<=? AND pov_type='first_person' AND pov_character_id IS NOT NULL''', (chapter.id,))})
-        if chapter_pov and chapter_pov['pov_character_id'] is not None:
-            prior_povs.add(chapter_pov['pov_character_id'])
+        pov_character_id = chapter_pov['pov_character_id'] if chapter_pov else None
+        if pov_character_id is not None:
+            prior_povs.add(pov_character_id)
         reduced = [{key: row[key] for key in ('id', 'canonical_name', 'aliases', 'gender', 'traits')}
                    for row in roster if row['id'] in prior_povs or any(label and label.casefold() in nearby
                        for label in [row['canonical_name'], *row['aliases']]) or context is None and project.db.execute(
@@ -899,7 +936,7 @@ def prepare_chapter(project: Project, chapter: Chapter, chat: Any, *, version: s
         if not reduced:
             reduced = [{key: row[key] for key in ('id', 'canonical_name', 'aliases', 'gender', 'traits')}
                        for row in roster]
-        payload = {'chapter': chapter.title, 'target_language': version,
+        payload: _JsonObject = {'chapter': chapter.title, 'target_language': version,
                    'sentences': [{'id': row['id'], 'text': row['text']}
                     for row in chunk['sentences']], 'registry': reduced, 'system_roles': identities.SYSTEM_ROLES,
                    'previous_context': ' '.join(re.findall(r'\S+', chapter.text[:chunk['start']])[-250:]),
@@ -926,11 +963,11 @@ def prepare_chapter(project: Project, chapter: Chapter, chat: Any, *, version: s
         if parsed is None and not force:
             saved = project.db.execute('SELECT result FROM script_chunks WHERE chapter=? AND version=? AND unit=?',
                                        (chapter.id, version, chunk['start'])).fetchone()
-            envelope = json.loads(saved[0]) if saved and saved[0] else {}
-            candidate = envelope.get('_repair_candidate')
+            envelope: _JsonObject = json.loads(saved[0]) if saved and saved[0] else {}
+            candidate: _JsonValue = envelope.get('_repair_candidate')
             # Repair paid combined output in place; never translate it a second time.
-            legacy_candidate = (isinstance(candidate, dict) and isinstance(candidate.get('segments'), list) and any(
-                'text_vi' in row for row in candidate['segments'] if isinstance(row, dict)))
+            legacy_candidate = (is_dict(candidate) and is_list(candidate.get('segments')) and any(
+                'text_vi' in row for row in candidate['segments'] if is_dict(row)))
             legacy_syntax = isinstance(candidate, str) and not project.db.execute(
                 "SELECT 1 FROM work WHERE chapter=? AND version=? AND kind='script_translation' AND unit=?",
                 (chapter.id, version, chunk['start'])).fetchone()
@@ -973,10 +1010,14 @@ def prepare_chapter(project: Project, chapter: Chapter, chat: Any, *, version: s
             translation_payload = wire.payload({**payload, 'segments': [dict(row, id=index)
                 for index, row in enumerate(metadata['segments'], 1)], 'temp_entities': metadata['temp_entities']})
             progress(f'{chapter.title} · Dịch {index}/{len(chunks)}')
+
+            def parse_translation(value: Any, metadata: _JsonObject = metadata) -> _JsonObject:
+                return _translated_result(value, metadata)
+
             parsed = _request(project, chapter, chat, 'script_translation', version, chunk['start'], chunk['end'],
                 _digest(fingerprint, metadata, _TRANSLATION_INSTRUCTION), translation_payload,
                 _TRANSLATION_SCHEMA, _TRANSLATION_INSTRUCTION,
-                lambda value: _translated_result(value, metadata), pause, progress,
+                parse_translation, pause, progress,
                 repair_fingerprint=_digest(repair_seed, metadata, _TRANSLATION_INSTRUCTION), field_repair=False)
             if parsed is None:
                 return False
@@ -991,14 +1032,14 @@ def prepare_chapter(project: Project, chapter: Chapter, chat: Any, *, version: s
         all_segments.extend(_segments(parsed, chunk))
     if pause():
         return False
-    reconcile_payload = {'chapter': chapter.title, 'source_text': chapter.text,
+    reconcile_payload: _JsonObject = {'chapter': chapter.title, 'source_text': chapter.text,
         'temp_entities': list(temps.values()), 'segments': all_segments,
         'registry': [{key: row[key] for key in ('id', 'canonical_name', 'aliases', 'gender', 'traits')}
                      for row in (context['registry'] if context is not None else identities.registry(project, version))],
         'system_roles': identities.SYSTEM_ROLES}
     reconcile_fingerprint = _digest(config, version, fingerprints, temps, _RECONCILE_INSTRUCTION)
     raw = None if force else _receipt(project, chapter.id, version, -1, reconcile_fingerprint)
-    reconciled = {'mappings': []} if not temps else None
+    reconciled: _JsonObject | None = {'mappings': []} if not temps else None
     if temps and raw is not None:
         try:
             clean = {'mappings': [{key: row[key] for key in _MAPPING['properties']} for row in raw['mappings']]}
@@ -1033,7 +1074,7 @@ def prepare_chapter(project: Project, chapter: Chapter, chat: Any, *, version: s
                 project.db.execute("DELETE FROM work WHERE chapter=? AND kind IN ('script','script_translation') AND version=? AND unit=?",
                                    (chapter.id, version, unit if unit >= 0 else -2 - unit))
         validate_chapter(project, chapter.id, version)
-        project._invalidate_audio(chapter.id)
+        project.invalidate_audio(chapter.id)
         _mark_done(project, chapter.id, version)
         refresh_volume_summary(project, chapter.volume_id)
     return True
@@ -1112,13 +1153,13 @@ def validate_chapter(project: Project, chapter_id: int, version: str = 'vi') -> 
             character = identities.internal_id(project, speaker)
             if segment_type == 'narration':
                 role = 'narrator'
-                character = identities.internal_id(project, pov) if pov_type == 'first_person' else None
+                character = identities.internal_id(project, pov) if pov_type == 'first_person' and pov is not None else None
             else:
                 role = 'character' if character is not None else identities.SYSTEM_TO_ROLE[speaker]
             if (speaker, pov_type, pov, role, character) != (
                 span.speaker_id, span.pov_type, span.pov_character_id, span.role, span.character_id
             ):
-                project._invalidate_audio(chapter_id)
+                project.invalidate_audio(chapter_id)
             project.db.execute('''UPDATE spans SET segment_type=?,speaker_id=?,emotion=?,pov_type=?,
                 pov_character_id=?,role=?,character=? WHERE id=?''',
                                (segment_type, speaker, span.emotion or 'neutral', pov_type, pov,

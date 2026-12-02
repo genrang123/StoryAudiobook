@@ -2,12 +2,15 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
+from PySide6.QtCore import QThread
+
 from PySide6.QtWidgets import QApplication
 
 from story_audiobook import app as ui
 from story_audiobook.importers import DraftChapter
 from story_audiobook.store import Project
-from test_goal_ui import _isolated_window
+from test_goal_ui import _isolated_window, _wait_until
 
 
 def test_close_after_pause_releases_project_without_waiting_for_server(tmp_path, monkeypatch):
@@ -81,3 +84,21 @@ def test_close_when_paused_worker_finishes_in_confirmation(tmp_path, monkeypatch
     assert not window.isVisible()
     with Project(root) as reopened:
         assert reopened.chapters() == []
+
+
+@pytest.mark.parametrize('result', [None, object()])
+def test_worker_completion_preserves_result_after_thread_finishes(tmp_path, monkeypatch, result):
+    qt = QApplication.instance() or QApplication([])
+    window = _isolated_window(tmp_path, monkeypatch)
+    received = []
+
+    def completed(value):
+        received.append((value, window._busy(), QThread.currentThread() == window.thread()))
+
+    try:
+        window._start_worker(lambda _progress: result, completed, stage='preview')
+        _wait_until(qt, window, lambda: len(received) == 1)
+        value, busy, gui_thread = received[0]
+        assert value is result and not busy and gui_thread
+    finally:
+        window.close()

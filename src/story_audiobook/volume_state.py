@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import volume_delete
 
@@ -24,8 +24,8 @@ def _install(project: Project) -> None:
     project.db.execute('''CREATE TABLE IF NOT EXISTS tracked_volumes (
         volume INTEGER PRIMARY KEY REFERENCES volumes(id) ON DELETE CASCADE)''')
 
-def _snapshot(project: Project) -> dict:
-    result = {}
+def _snapshot(project: Project) -> dict[tuple[str, str], dict[str, object]]:
+    result: dict[tuple[str, str], dict[str, object]] = {}
     for table, keys in _KEYS.items():
         cursor = project.db.execute(f'SELECT * FROM {table}')
         columns = [column[0] for column in cursor.description]
@@ -114,7 +114,7 @@ def _restore(project: Project, volume: int) -> bool:
 
 def _legacy_registry(project: Project, volume: int, candidates: set[str]) -> None:
     # Legacy writes lack provenance; only remove identities evidenced in the EPUB being reset.
-    retained = {}
+    retained: dict[str, dict[str, Any]] = {}
     for result, in project.db.execute('''SELECT p.result FROM volume_prescans p JOIN volume_runs r
         ON (p.volume_id,p.run_number)=(r.volume_id,r.number) WHERE p.volume_id!=? AND r.active AND p.state='done' ''',
                                       (volume,)):

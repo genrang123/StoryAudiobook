@@ -144,6 +144,24 @@ def test_reverse_merge_preserves_full_display_name_edits_voices_and_scope(tmp_pa
             assert project.audio_current(3, version)
 
 
+@pytest.mark.parametrize('foreign_role', ['source', 'target'])
+def test_merge_rejects_character_from_another_novel(tmp_path: Path, foreign_role: str) -> None:
+    with Project(tmp_path / 'book', create=True) as project:
+        _chapters(project, 2)
+        source = _speaker(project, 1, 'Alice')
+        target = _speaker(project, 2, 'Alicia')
+        foreign = source if foreign_role == 'source' else target
+        project.db.execute('UPDATE characters SET novel_id=? WHERE id=?', ('another-novel', foreign))
+        characters = project.characters()
+        spans = [project.spans(chapter) for chapter in (1, 2)]
+
+        with pytest.raises(ValueError, match='hai nhân vật'):
+            project.merge_characters(source, target)
+
+        assert project.characters() == characters
+        assert [project.spans(chapter) for chapter in (1, 2)] == spans
+
+
 def test_conflicting_locked_voices_block_the_entire_merge(tmp_path: Path) -> None:
     with Project(tmp_path / 'book', create=True) as project:
         _chapters(project, 2)

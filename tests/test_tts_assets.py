@@ -285,7 +285,7 @@ def test_omnivoice_batch_preserves_voice_order_and_reports_failed_item(tmp_path,
     worker.dispatch(dict(command='synthesize_batch', clips=clips))
     assert calls == [dict(text=[f'Clip {n}' for n in range(8)], language=['vi'] * 8,
                           voice_clone_prompt=['prompt-one', 'prompt-two'] * 4,
-                          postprocess_output=False, fade_duration=0)]
+                          denoise=False, guidance_scale=2.3, postprocess_output=False, fade_duration=0)]
     assert [(tmp_path / f'{n}.wav').read_text() for n in range(8)] == [str(n) for n in range(11, 19)]
 
 
@@ -379,7 +379,8 @@ def test_omnivoice_description_and_sample_survive_catalog_reload(tmp_path: Path,
             assert postprocess_output is False and fade_duration == 0
             return ([0.0],)
 
-        def create_voice_clone_prompt(self, *, ref_audio, ref_text):
+        def create_voice_clone_prompt(self, *, ref_audio, ref_text, preprocess_prompt):
+            assert preprocess_prompt is False
             assert Path(ref_audio).is_file()
             return object()
 
@@ -441,7 +442,8 @@ def omni_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         def generate(self, **kwargs):
             raise AssertionError("Reference imports must not generate or download voices")
 
-        def create_voice_clone_prompt(self, *, ref_audio, ref_text):
+        def create_voice_clone_prompt(self, *, ref_audio, ref_text, preprocess_prompt):
+            assert preprocess_prompt is False
             assert Path(ref_audio).is_file()
             return (Path(ref_audio).read_bytes(), ref_text)
 

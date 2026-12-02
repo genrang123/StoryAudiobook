@@ -42,7 +42,7 @@ def _escape_blockquote(text: str, indent: str = "  > ") -> list[str]:
     return lines
 
 
-def write_text(path: Path, content: str) -> None:
+def write_text(path: Path, content: object) -> None:
     if not isinstance(content, str):
         raise TypeError("Nội dung xuất phải là chuỗi văn bản.")
     target = Path(path)

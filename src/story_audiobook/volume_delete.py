@@ -4,13 +4,16 @@ from __future__ import annotations
 import hashlib
 import re
 import stat
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .store import Project
+
+__all__ = ['check_interrupted', 'collect_exports', 'file_transaction', 'delete_chapters',
+           'delete', '_owned_files']
 
 _STAGE = '.volume-delete'
 
@@ -31,7 +34,7 @@ def _mode(path: Path) -> int:
 
 
 def _owned_files(root: Path, volume: int, source: str | None, chapters: set[str]) -> list[Path]:
-    paths = []
+    paths: list[Path] = []
     if source is not None:
         path = root / source
         stem = 'original' if volume == 1 else f'volume-{volume:04d}'
@@ -47,7 +50,7 @@ def _owned_files(root: Path, volume: int, source: str | None, chapters: set[str]
                 continue
             if stat.S_ISDIR(_mode(folder)):
                 paths.extend(p for p in folder.iterdir() if p.name in chapters)
-    files = []
+    files: list[Path] = []
     for path in paths:
         mode = _mode(path)
         if stat.S_ISREG(mode):
@@ -72,7 +75,7 @@ def collect_exports(project: Project, include_single: bool, files: dict[Path, st
 
 
 @contextmanager
-def file_transaction(project: Project, volume: int) -> Iterator[dict[Path, str | None]]:
+def file_transaction(project: Project, volume: int) -> Generator[dict[Path, str | None], None, None]:
     db, root = project.db, project.root
     if db.in_transaction:
         raise ValueError('Không thể thay đổi tập khi còn thay đổi chưa lưu.')

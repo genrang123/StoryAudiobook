@@ -1,20 +1,25 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import shutil
 import sqlite3
 import sys
 import threading
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 from . import project_runs, registry as character_registry, volume_delete, volume_prescan, volume_runs
 
 if TYPE_CHECKING:
     from .importers import DraftChapter
+
+__all__ = ['Volume', 'Chapter', 'Span', 'AnalysisSpan', 'StoryFact', 'Project',
+           'language_code', '_name_key', '_check_chapters']
 
 
 _READING_PAUSES = '''CREATE TABLE reading_pauses (
@@ -210,7 +215,7 @@ class Project:
         filename = _portable_path(self.root, 'project.db')
         if (not create and not filename.is_file()) or (create and any(self.root.iterdir())):
             raise ValueError('Chọn thư mục trống để tạo dự án.' if create else 'Không tìm thấy project.db trong dự án.')
-        self._lock = _portable_path(self.root, '.project.lock').open('a+b')
+        self._lock: BinaryIO | None = _portable_path(self.root, '.project.lock').open('a+b')
         try:
             if sys.platform == 'win32':
                 import msvcrt
@@ -235,7 +240,7 @@ class Project:
                 self.db.executescript('BEGIN;\n' + _SCHEMA + '\nCOMMIT;')
             version = self.db.execute('PRAGMA user_version').fetchone()[0]
             if version in (1, 2, 3, 4):
-                steps = []
+                steps: list[str] = []
                 if version == 1:
                     steps.append(_READING_PAUSES + ';\nUPDATE audio SET current=0;')
                 if version in (1, 2):
@@ -326,6 +331,37 @@ class Project:
     @property
     def output_root(self) -> Path:
         return self._output_root
+
+    @property
+    def run_catalog(self) -> sqlite3.Connection:
+        return self._owner._run_catalog
+
+    def bind_run(self, number: int, db: sqlite3.Connection) -> None:
+        self.database_path, self._output_root = project_runs._paths(self.root, number)
+        self.db = db
+
+    @contextmanager
+    def exclusive_run_change(self) -> Generator[None]:
+        with self.script_lock, self._binding_lock:
+            if self._owner is not self or self._lock is None:
+                raise ValueError('Cần mở dự án chính để thay đổi lượt chạy.')
+            if self._binding_handles or self.db.in_transaction:
+                raise ValueError('Hãy dừng tác vụ và đóng bộ đọc trước khi thay đổi lượt chạy.')
+            old = self.db
+            timeout, = old.execute('PRAGMA busy_timeout').fetchone()
+            old.execute('PRAGMA busy_timeout=0')
+            try:
+                old.execute('BEGIN IMMEDIATE')
+            except sqlite3.OperationalError as exc:
+                raise ValueError('Dự án đang có tác vụ ghi dữ liệu.') from exc
+            finally:
+                old.execute(f'PRAGMA busy_timeout={timeout}')
+            try:
+                yield
+            finally:
+                old.rollback()
+                if self.db is not old:
+                    old.close()
 
     def _open_bound(self, read_only: bool) -> Project:
         with self._owner._binding_lock:
@@ -440,7 +476,7 @@ class Project:
                 self.db.execute('INSERT INTO volumes(id,title,source_name,source_path,source_sha256) '
                                 'VALUES (?,?,?,?,?)', (volume, source.stem, source.name,
                                                        copy.relative_to(self.root).as_posix(), digest))
-                self._insert_chapters(volume, chapters)
+                self.insert_chapters(volume, chapters)
         except BaseException:
             copy.unlink()
             raise
@@ -450,7 +486,7 @@ class Project:
         """Remove one volume and its owned files. The caller must stop project workers first."""
         volume_delete.delete(self, volume_id)
 
-    def _insert_chapters(self, volume: int, chapters: list[DraftChapter], run: int = 1) -> None:
+    def insert_chapters(self, volume: int, chapters: list[DraftChapter], run: int = 1) -> None:
         self.db.executemany('INSERT INTO chapters(volume_id,run_number,title,text,included) VALUES (?,?,?,?,?)',
                             ((volume, run, c.title, c.text, c.included) for c in chapters))
 
@@ -468,7 +504,7 @@ class Project:
                 self.db.execute("INSERT INTO volumes(id,title) VALUES (1,'Tập 1')")
             volume = volumes[0].id if volumes else 1
             run, = self.db.execute('SELECT number FROM volume_runs WHERE volume_id=? AND active', (volume,)).fetchone()
-            self._insert_chapters(volume, chapters, run)
+            self.insert_chapters(volume, chapters, run)
 
     def spans(self, chapter: int, target: str = '') -> list[Span]:
         text = self.db.execute('SELECT text FROM chapters WHERE id=?', (chapter,)).fetchone()[0]
@@ -543,17 +579,17 @@ class Project:
         return [(i, name, ', '.join(a for a in names.get(i, []) if a != name)) for i, name in
                 self.db.execute('SELECT id,name FROM characters ORDER BY id')]
 
-    def _fact_rows(self) -> sqlite3.Cursor:
+    def fact_rows(self) -> sqlite3.Cursor:
         return self.db.execute('''SELECT c.id,c.title,f.start,f.kind,f.claim,
             substr(c.text,f.start+1,f.end-f.start),f.provenance FROM facts f
             JOIN active_chapters c ON f.chapter=c.id ORDER BY c.volume_id,c.id,f.start,f.rowid''')
 
     def facts(self) -> list[tuple[str, str, str, str, str]]:
         return [(title, kind, claim, quote, provenance)
-                for _, title, _, kind, claim, quote, provenance in self._fact_rows()]
+                for _, title, _, kind, claim, quote, provenance in self.fact_rows()]
 
     def fact_locations(self) -> list[tuple[int, int]]:
-        return [(chapter, start) for chapter, _, start, *_ in self._fact_rows()]
+        return [(chapter, start) for chapter, _, start, *_ in self.fact_rows()]
 
     def merge_suggestions(self) -> list[tuple[int, int]]:
         names = {i: _name_key(name) for i, name in self.db.execute('SELECT id,name FROM characters')}
@@ -764,7 +800,7 @@ class Project:
             role = 'review' if role == 'character' and char is None else role
             akind, aid = self._resolve_addressee(role, char, item.addressee_kind, item.addressee)
             cursor = item.start
-            pieces = []
+            pieces: list[tuple[int, int]] = []
             for lo, hi in protected:
                 if hi <= cursor or lo >= item.end:
                     continue
@@ -782,7 +818,7 @@ class Project:
                         'VALUES (?,?,?,?,?,?,?)',
                         (chapter, lo, hi, role, char, akind, aid),
                     )
-                    self._invalidate_audio(chapter)
+                    self.invalidate_audio(chapter)
                 else:
                     prev_id, prev_role, prev_char, prev_akind, prev_aid, prev_amanual = previous
                     if (prev_role, prev_char) != (role, char):
@@ -807,7 +843,7 @@ class Project:
                 self.db.execute('DELETE FROM spans WHERE id=?', (i,))
                 self.db.execute('DELETE FROM reading_pauses WHERE chapter=? AND version<>? AND unit=?',
                                 (chapter, 'original', i))
-                self._invalidate_audio(chapter)
+                self.invalidate_audio(chapter)
         self.db.execute('DELETE FROM facts WHERE chapter=? AND unit=?', (chapter, start))
         self.db.executemany('INSERT OR IGNORE INTO facts VALUES (?,?,?,?,?,?,?)',
                            ((chapter, start, f.start, f.end, f.kind, f.claim, f.provenance) for f in facts))
@@ -825,9 +861,9 @@ class Project:
         self.db.execute('DELETE FROM reading_pauses WHERE chapter=? AND version=? AND unit=?', key)
         self.db.executemany('INSERT INTO reading_pauses VALUES (?,?,?,?,?)',
                             ((*key, offset, level) for offset, level in pauses.items()))
-        self._invalidate_audio(chapter, version)
+        self.invalidate_audio(chapter, version)
 
-    def _invalidate_audio(self, chapter: int, version: str | None = None) -> None:
+    def invalidate_audio(self, chapter: int, version: str | None = None) -> None:
         if version is None:
             self.db.execute('UPDATE audio SET current=0 WHERE chapter=?', (chapter,))
         else:
@@ -856,7 +892,7 @@ class Project:
         self.db.execute('UPDATE translations SET stale=1 WHERE span=?', (span,))
         self.db.execute('DELETE FROM reading_pauses WHERE chapter=? AND version<>? AND unit=?',
                         (chapter, 'original', span))
-        self._invalidate_audio(chapter)
+        self.invalidate_audio(chapter)
 
     def set_speaker(self, span: int, role: str, character: int | None) -> None:
         roles = {'narrator', 'character', 'unknown', 'review', 'crowd', 'extra_male', 'extra_female'}
@@ -892,7 +928,7 @@ class Project:
         source_public = character_registry.public_id(self, source)
         target_public = character_registry.public_id(self, target)
         names = dict(self.db.execute('SELECT id,name FROM characters WHERE id IN (?,?)', (source, target)))
-        if len(names) != 2:
+        if len(names) != 2 or source_public is None or target_public is None:
             raise ValueError('Chọn hai nhân vật khác nhau để gộp.')
         source_role, target_role = f'character:{source}', f'character:{target}'
         with self.script_transaction():
@@ -977,7 +1013,7 @@ class Project:
             chapter = self.db.execute('SELECT chapter FROM spans WHERE id=?', (span,)).fetchone()[0]
             if previous != (text,):
                 self.replace_reading_pauses(chapter, language, span, {})
-            self._invalidate_audio(chapter, language)
+            self.invalidate_audio(chapter, language)
 
     def confirm_translation(self, span: int, language: str) -> None:
         with self.script_transaction():
@@ -989,7 +1025,7 @@ class Project:
             ON CONFLICT(span,language) DO UPDATE SET generated=excluded.generated,
             stale=CASE WHEN edited IS NULL THEN 0 ELSE stale END''',
                            ((i, language, value) for i, value in translations.items()))
-        self._invalidate_audio(chapter, language)
+        self.invalidate_audio(chapter, language)
 
     def glossary(self, language: str) -> dict[str, str]:
         return dict(self.db.execute('SELECT original,translated FROM glossary WHERE language=? ORDER BY original',
@@ -1012,7 +1048,7 @@ class Project:
                     if any(term in span.text.casefold() for term in changed):
                         self.db.execute('UPDATE translations SET stale=1 WHERE language=? AND span=?',
                                         (language, span.id))
-                        self._invalidate_audio(chapter.id, language)
+                        self.invalidate_audio(chapter.id, language)
 
     def voice_assignments(self, version: str, engine: str) -> dict[str, tuple[str, str, bool]]:
         return {role: (model, voice, bool(locked)) for role, model, voice, locked in self.db.execute(
@@ -1113,4 +1149,39 @@ class Project:
     def audio_current(self, chapter: int, version: str) -> bool:
         row = self.db.execute('SELECT current FROM audio WHERE chapter=? AND version=?',
                               (chapter, version)).fetchone()
-        return bool(row and row[0] and self.audio_path(chapter, version).is_file())
+        return bool(row and row[0] and (self.audio_path(chapter, version).is_file()
+                                       or self.audio_export_path(chapter, version, current=True) is not None))
+
+    def audio_export_path(self, chapter: int, version: str, *, current: bool = False) -> Path | None:
+        volume = self.db.execute('SELECT volume_id FROM active_chapters WHERE id=?', (chapter,)).fetchone()
+        if volume is None:
+            return None
+        for scope in (str(volume[0]), 'all'):
+            receipt = self.setting(f'audio_export:{version}:{scope}')
+            if not receipt:
+                continue
+            saved = json.loads(receipt)
+            if chapter not in {row[0] for row in saved['chapters']}:
+                continue
+            path = self.audio_path(chapter, version).with_name(
+                'toan-bo.mp3' if scope == 'all' else f'tap-{int(scope):04d}.mp3')
+            if not path.is_file():
+                continue
+            if current:
+                selected = [c.id for c in self.chapters() if c.included and c.text.strip()
+                            and (scope == 'all' or c.volume_id == int(scope))]
+                if selected != [row[0] for row in saved['chapters']]:
+                    continue
+                stat = path.stat()
+                if [stat.st_size, stat.st_mtime_ns] != saved['file']:
+                    continue
+                if any(self.db.execute('SELECT fingerprint,current FROM audio WHERE chapter=? AND version=?',
+                                       (identity, version)).fetchone() != (fingerprint, 1)
+                       for identity, fingerprint in saved['chapters']):
+                    continue
+            return path
+        return None
+
+    def audio_playback_path(self, chapter: int, version: str) -> Path:
+        own = self.audio_path(chapter, version)
+        return own if own.is_file() else self.audio_export_path(chapter, version) or own

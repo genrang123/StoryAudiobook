@@ -7,21 +7,22 @@ import re
 from typing import Any
 
 from .chat_client import ChatSchemaError, _schema_mismatch
+from .json_types import is_dict, is_list
 from .script_wire import ScriptValidationError, normalized_listener_id
 
-PATCH_SCHEMA = {'type': 'object', 'properties': {'patches': {'type': 'array', 'items': {
+PATCH_SCHEMA: dict[str, Any] = {'type': 'object', 'properties': {'patches': {'type': 'array', 'items': {
     'type': 'object', 'properties': {'path': {'type': 'string'}, 'value': {},
                                   'delete': {'type': 'boolean'}},
     'required': ['path'], 'additionalProperties': False}}},
     'required': ['patches'], 'additionalProperties': False}
-SYNTAX_SCHEMA = {'type': 'object', 'properties': {'json': {'type': 'string'}},
+SYNTAX_SCHEMA: dict[str, Any] = {'type': 'object', 'properties': {'json': {'type': 'string'}},
                  'required': ['json'], 'additionalProperties': False}
 _IDS = {'speaker_id', 'pov_character_id', 'canonical_id', 'addressee_id'}
 _TEXT = re.compile(r'"text_vi"\s*:\s*("(?:[^"\\]|\\.)*")', re.DOTALL)
 
 
-def repair_fields(candidate: Any, schema: dict, payload: dict, real_ids: set[str] | None = None,
-                  error: Exception | None = None) -> dict[str, Any]:
+def repair_fields(candidate: Any, schema: dict[str, Any], payload: dict[str, Any],
+                  real_ids: set[str] | None = None, error: Exception | None = None) -> dict[str, Any]:
     """Expose malformed metadata leaves, or only the failed source-evidence fields."""
     fields: dict[str, Any] = {}
     if getattr(error, 'code', None) == 'evidence':
@@ -51,28 +52,29 @@ def repair_fields(candidate: Any, schema: dict, payload: dict, real_ids: set[str
                     fields[f'/temp_entities/{temp_index}/description'] = description
             return fields
         return {f'/{collection}/{index}/{key}': row[key] for key in permitted[collection]}
-    characters = {row['id'] for row in payload.get('registry', [])}
+    characters: set[str] = {row['id'] for row in payload.get('registry', [])}
     characters.update(real_ids or ())
-    systems = set(payload.get('system_roles', {})) | {'SYS_NARRATOR', 'SYS_CROWD', 'SYS_EXTRA_MALE', 'SYS_EXTRA_FEMALE'}
+    systems: set[str] = set(payload.get('system_roles', {})) | {'SYS_NARRATOR', 'SYS_CROWD', 'SYS_EXTRA_MALE', 'SYS_EXTRA_FEMALE'}
     temps: set[str] = set()
     for value in (candidate, payload):
-        rows = value.get('temp_entities') if isinstance(value, dict) else None
-        if isinstance(rows, list):
-            temps.update(row['temp_id'] for row in rows if isinstance(row, dict)
+        rows = value.get('temp_entities') if is_dict(value) else None
+        if is_list(rows):
+            temps.update(row['temp_id'] for row in rows if is_dict(row)
                          and isinstance(row.get('temp_id'), str))
 
-    def walk(value, node, path):
-        if isinstance(value, dict) and node.get('type') == 'object':
-            props = node.get('properties', {})
+    def walk(value: object, node: dict[str, Any], path: str) -> None:
+        if is_dict(value) and node.get('type') == 'object':
+            props: dict[str, Any] = node.get('properties', {})
             pair = {'addressee_kind', 'addressee_id'}
+            listener = value.get('addressee_id')
             if pair <= props.keys() and pair & value.keys():
                 kind = value.get('addressee_kind')
-                listener = value.get('addressee_id')
                 if kind != 'self' or isinstance(value.get('speaker_id'), str) and value['speaker_id'] in characters | temps:
                     listener = normalized_listener_id(kind, listener, value.get('speaker_id'))
                 if (not pair <= value.keys() or
                         (kind == 'character') != (isinstance(listener, str) and bool(listener.strip())) or
-                        kind != 'character' and listener is not None):
+                        kind != 'character' and listener is not None or
+                        isinstance(listener, str) and listener not in characters | temps):
                     for key in pair:
                         fields[path + '/' + key] = value.get(key)
             for key in node.get('required', []):
@@ -87,7 +89,7 @@ def repair_fields(candidate: Any, schema: dict, payload: dict, real_ids: set[str
                     if not isinstance(item, (dict, list)):
                         fields[child] = {'delete_only': True, 'original': item}
                 elif key in _IDS:
-                    valid = characters | (systems if key == 'speaker_id' else set())
+                    valid: set[str] = characters | (systems if key == 'speaker_id' else set())
                     if key != 'canonical_id':
                         valid |= temps
                     checked = listener if key == 'addressee_id' and pair <= props.keys() else item
@@ -95,7 +97,7 @@ def repair_fields(candidate: Any, schema: dict, payload: dict, real_ids: set[str
                         fields[child] = item
                 else:
                     walk(item, props[key], child)
-        elif isinstance(value, list) and node.get('type') == 'array':
+        elif is_list(value) and node.get('type') == 'array':
             for index, item in enumerate(value):
                 walk(item, node['items'], path + '/' + str(index))
         elif _schema_mismatch(value, node) and node.get('type') not in ('object', 'array'):
@@ -105,46 +107,48 @@ def repair_fields(candidate: Any, schema: dict, payload: dict, real_ids: set[str
     return fields
 
 
-def apply_patches(candidate: Any, response: Any, allowed: dict) -> Any:
+def apply_patches(candidate: Any, response: Any, allowed: dict[str, Any]) -> Any:
     if issue := _schema_mismatch(response, PATCH_SCHEMA):
         raise ChatSchemaError(issue)
     result = deepcopy(candidate)
-    seen = set()
+    seen: set[str] = set()
     for index, patch in enumerate(response['patches']):
-        path = patch['path']
+        path: str = patch['path']
         if path not in allowed or path in seen:
             reason = 'bị lặp' if path in seen else 'không được phép'
             raise ScriptValidationError(f'Đường dẫn sửa {reason}: {path!r}.', 'repair_path', f'/patches/{index}/path')
         seen.add(path)
-        delete_only = isinstance(allowed[path], dict) and allowed[path].get('delete_only') is True
+        delete_only = is_dict(allowed[path]) and allowed[path].get('delete_only') is True
         if delete_only:
             if patch.get('delete') is not True or 'value' in patch:
                 raise ScriptValidationError('Trường thừa ngoài schema chỉ được xóa.', 'repair_path', f'/patches/{index}/path')
         elif patch.get('delete') or 'value' not in patch or isinstance(patch['value'], (dict, list)):
             raise ScriptValidationError('Chỉ được thay giá trị đơn của trường đã cho phép.', 'repair_path', f'/patches/{index}/path')
         parts = [part.replace('~1', '/').replace('~0', '~') for part in path.split('/')[1:]]
-        parent = result
+        parent: Any = result
         try:
             for part in parts[:-1]:
-                parent = parent[int(part)] if isinstance(parent, list) else parent[part]
+                parent = parent[int(part)] if is_list(parent) else parent[part]
             key = parts[-1]
-            existing = parent[int(key)] if isinstance(parent, list) else parent.get(key)
+            existing = parent[int(key)] if is_list(parent) else parent.get(key)
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise ScriptValidationError('Đường dẫn sửa không còn khớp kết quả đã lưu.', 'repair_path', f'/patches/{index}/path') from exc
         if existing != (allowed[path]['original'] if delete_only else allowed[path]):
             raise ScriptValidationError('Giá trị cần sửa đã thay đổi so với kết quả đã lưu.', 'repair_path', f'/patches/{index}/path')
         if len(parts) == 3 and parts[0] == 'temp_entities' and parts[2] == 'description':
+            assert is_dict(parent)
             description = patch.get('value')
             if not isinstance(description, str) or not description.strip() or description not in parent['sample_context']:
                 raise ScriptValidationError('Mô tả TEMP phải là cụm nguyên văn trong bằng chứng đã giữ.',
                                             'repair_path', f'/patches/{index}/path')
+        target: Any = parent
         if delete_only:
-            del parent[key]
+            del target[key]
             continue
-        if isinstance(parent, list):
+        if is_list(parent):
             parent[int(key)] = patch['value']
         else:
-            parent[key] = patch['value']
+            target[key] = patch['value']
     return result
 
 def syntax_result(content: str, response: Any) -> Any:
@@ -153,16 +157,16 @@ def syntax_result(content: str, response: Any) -> Any:
     repaired = response['json']
     original = [json.loads(match) for match in _TEXT.findall(content)]
     decoded = json.loads(repaired)
-    translations = []
+    translations: list[object] = []
 
-    def walk(value):
-        if isinstance(value, dict):
+    def walk(value: object) -> None:
+        if is_dict(value):
             for key, item in value.items():
                 if key == 'text_vi':
                     translations.append(item)
                 else:
                     walk(item)
-        elif isinstance(value, list):
+        elif is_list(value):
             for item in value:
                 walk(item)
 
@@ -180,9 +184,9 @@ def syntax_result(content: str, response: Any) -> Any:
     return decoded
 
 
-def repair_payload(candidate: Any, fields: dict, payload: dict, error: Exception) -> dict:
+def repair_payload(candidate: Any, fields: dict[str, Any], payload: dict[str, Any], error: Exception) -> dict[str, Any]:
     sentence_ids: set[Any] = set()
-    affected = []
+    affected: list[dict[str, Any]] = []
     for path in fields:
         parts = path.split('/')
         if len(parts) > 2 and parts[1] == 'segments':
@@ -194,9 +198,9 @@ def repair_payload(candidate: Any, fields: dict, payload: dict, error: Exception
             if isinstance(first, int) and isinstance(last, int):
                 sentence_ids.update(sentence['id'] for sentence in payload.get('sentences', [])
                                     if sentence['id'] in (first, last))
-        elif len(parts) > 2 and isinstance(candidate.get(parts[1]), list):
+        elif len(parts) > 2 and is_list(candidate.get(parts[1])):
             row = candidate[parts[1]][int(parts[2])]
-            if isinstance(row, dict):
+            if is_dict(row):
                 sentence_ids.add(row.get('sentence'))
                 affected.append({key: value[:1200] if isinstance(value, str) else value
                                  for key, value in row.items()
@@ -207,6 +211,11 @@ def repair_payload(candidate: Any, fields: dict, payload: dict, error: Exception
                         sentence_ids.update(sentence['id'] for sentence in payload.get('sentences', [])
                                             if quote in sentence['text'])
     return {'error': str(error), 'allowed_fields': fields, 'affected_metadata': affected,
+            'listener_rules': 'For character use only a supplied registry or declared TEMP ID. '
+                              'System roles, including extra male/female, are not individual character IDs. '
+                              'For an unidentified extra listener use unknown/null unless source evidence '
+                              'identifies an existing character or TEMP. For group or self use null. '
+                              'Repair both addressee_kind and addressee_id when needed; never guess a person.',
             'sentences': [{'id': row['id'], 'text': row['text'][:1200]}
                           for row in payload.get('sentences', []) if row['id'] in sentence_ids][:4],
             'registry': payload.get('registry', []), 'system_roles': payload.get('system_roles', {}),

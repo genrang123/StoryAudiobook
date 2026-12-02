@@ -5,10 +5,15 @@ import re
 import sqlite3
 import unicodedata
 import uuid
-from typing import TYPE_CHECKING
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .store import Project
+
+__all__ = ['SYSTEM_ROLES', 'SYSTEM_TO_ROLE', 'name_key', 'is_group', 'resolve_id',
+           'internal_id', 'public_id', 'voice_role', 'registry', 'add_alias',
+           'register_character', 'remap_script_ids', 'migrate', '_generic', '_SYSTEM_NAMES']
 
 SYSTEM_ROLES = {
     'SYS_NARRATOR': 'Người kể chuyện',
@@ -120,12 +125,12 @@ def voice_role(project: Project, speaker_id: str) -> str:
     return f'character:{character}'
 
 
-def registry(project: Project, version: str = 'vi', engine: str = '') -> list[dict]:
+def registry(project: Project, version: str = 'vi', engine: str = '') -> list[dict[str, Any]]:
     aliases: dict[int, list[str]] = {}
     for character, name in project.db.execute('SELECT character,name FROM aliases ORDER BY folded,name'):
         aliases.setdefault(character, []).append(name)
     voices = project.voice_assignments(version, engine) if engine else {}
-    result = []
+    result: list[dict[str, Any]] = []
     for character, identity, name, gender, traits, novel in project.db.execute('''
         SELECT id,public_id,name,gender,traits,novel_id FROM characters WHERE novel_id=? ORDER BY id''',
                                                                            (_novel(project),)):
@@ -152,8 +157,8 @@ def add_alias(project: Project, public_id: str, alias: str) -> None:
                        (clean, clean.casefold(), character))
 
 
-def register_character(project: Project, canonical_name: str, *, aliases=(), gender: str = 'unknown',
-                       traits: str = '') -> str:
+def register_character(project: Project, canonical_name: str, *, aliases: Iterable[str] = (), gender: str = 'unknown',
+                       traits: object = '') -> str:
     name = canonical_name.strip()
     if (not name or is_group(name) or (_generic(name) and not _owners(project, name)) or name_key(name) in _SYSTEM_NAMES
             or name.startswith(('char_', 'SYS_'))):
@@ -168,6 +173,7 @@ def register_character(project: Project, canonical_name: str, *, aliases=(), gen
         owners.update(_owners(project, label))
     if len(owners) > 1:
         raise ValueError('Tên và bí danh trỏ tới nhiều nhân vật; cần xác nhận gộp nhân vật trước.')
+    character: int | None
     if owners:
         character = next(iter(owners))
         project.db.execute('''UPDATE characters SET gender=CASE WHEN gender='unknown' THEN ? ELSE gender END,
@@ -175,6 +181,7 @@ def register_character(project: Project, canonical_name: str, *, aliases=(), gen
     else:
         character = project.db.execute('''INSERT INTO characters(name,public_id,novel_id,gender,traits)
             VALUES (?,?,?,?,?)''', (name, 'char_' + uuid.uuid4().hex, _novel(project), gender, traits)).lastrowid
+        assert character is not None
     identity = public_id(project, character)
     assert identity is not None
     for label in labels:
@@ -189,7 +196,7 @@ def remap_script_ids(result: str, identities: dict[str, str]) -> str:
         return result
     changed = False
 
-    def visit(item) -> None:
+    def visit(item: dict[str, Any] | list[Any] | str | int | float | None) -> None:
         nonlocal changed
         if isinstance(item, dict):
             for key, child in item.items():
@@ -207,7 +214,7 @@ def remap_script_ids(result: str, identities: dict[str, str]) -> str:
     return json.dumps(value, ensure_ascii=False) if changed else result
 
 
-def _records(db: sqlite3.Connection, sql: str, args: tuple) -> list[dict]:
+def _records(db: sqlite3.Connection, sql: str, args: tuple[int | str, ...]) -> list[dict[str, object]]:
     cursor = db.execute(sql, args)
     columns = [column[0] for column in cursor.description]
     return [dict(zip(columns, row)) for row in cursor]

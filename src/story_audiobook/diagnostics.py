@@ -11,7 +11,8 @@ from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .chat_client import VALID_MODES, ChatConfig, ChatError, ChatSchemaError, RequestCapture
+from .json_types import is_dict, is_list
+from .chat_client import VALID_MODES, VALID_REASONING_EFFORTS, ChatConfig, ChatError, ChatSchemaError, RequestCapture
 
 _LOG_NAME = 'chat-errors.jsonl'
 _PACKAGE_DIR = Path(__file__).parent.name
@@ -62,7 +63,7 @@ def _chat_reason(exc: ChatError) -> str:
 
 
 def _chat_metadata(config: ChatConfig) -> dict[str, str]:
-    fields = {}
+    fields: dict[str, str] = {}
     try:
         url = urlsplit(config.base_url)
         host, port = url.hostname, url.port
@@ -74,13 +75,15 @@ def _chat_metadata(config: ChatConfig) -> dict[str, str]:
         pass
     if config.mode in VALID_MODES:
         fields['mode'] = config.mode
+    if config.reasoning_effort in VALID_REASONING_EFFORTS:
+        fields['reasoning_effort'] = config.reasoning_effort
     if len(config.model) <= 128 and re.fullmatch(r'[A-Za-z0-9_.+-]+(?:[/:@][A-Za-z0-9_.+-]+)*', config.model):
         fields['model'] = config.model
     return fields
 
 
-def _transport_metadata(response: RequestCapture) -> dict:
-    fields = {}
+def _transport_metadata(response: RequestCapture) -> dict[str, str | int | float | dict[str, str | int]]:
+    fields: dict[str, str | int | float | dict[str, str | int]] = {}
     for key, value in response.transport.items():
         if key in ('received_bytes', 'events', 'content_bytes', 'reasoning_chars', 'http_status'):
             if type(value) is int and value >= 0:
@@ -102,7 +105,7 @@ def _transport_metadata(response: RequestCapture) -> dict:
             fields[key] = value
     if response.finish_reason in ('stop', 'length', 'content_filter', 'tool_calls', 'function_call'):
         fields['finish_reason'] = response.finish_reason
-    error = {}
+    error: dict[str, str | int] = {}
     for key, value in response.transport_error.items():
         if key in ('errno', 'winerror', 'verify_code', 'partial_bytes', 'expected_bytes') and type(value) is int:
             error[key] = value
@@ -136,7 +139,7 @@ def record_failure(root: Path, exc: Exception, *, stage: str, chapter: int | Non
 
             if log_path.is_symlink() or log_path.resolve() != log_path:
                 return None
-            frames = []
+            frames: list[dict[str, str | int]] = []
             trace = exc.__traceback__
             while trace is not None:
                 code = trace.tb_frame.f_code
@@ -151,15 +154,15 @@ def record_failure(root: Path, exc: Exception, *, stage: str, chapter: int | Non
             if response is not None:
                 chapter = chapter if chapter is not None else response.chapter
                 unit = unit if unit is not None else response.unit
-            row = {
+            row: dict[str, object] = {
                 'time_utc': datetime.now(UTC).isoformat(timespec='milliseconds'),
                 'stage': stage, 'task': stage, 'chapter': chapter, 'unit': unit,
                 'failure_type': type(exc).__name__, 'traceback': frames,
                 'reason': reason or (_chat_reason(exc) if isinstance(exc, ChatError) else 'Operation failed'),
             }
-            audio = {}
+            audio: dict[str, str | int | list[int]] = {}
             context = getattr(exc, '_tts_context', {})
-            if isinstance(context, dict):
+            if is_dict(context):
                 for key, value in context.items():
                     if key == 'clip_key' and isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value):
                         audio[key] = value
@@ -172,13 +175,13 @@ def record_failure(root: Path, exc: Exception, *, stage: str, chapter: int | Non
                     elif key == 'device' and value in ('cpu', 'cuda'):
                         audio[key] = value
             details = getattr(exc, '_tts_diagnostics', {})
-            if isinstance(details, dict):
+            if is_dict(details):
                 for key, value in details.items():
                     if key in ('samples', 'sample_rate', 'nan_samples', 'inf_samples', 'batch_index') and type(value) is int and value >= 0:
                         audio[key] = value
                     elif key == 'problem' and value in ('shape', 'empty', 'nonfinite'):
                         audio[key] = value
-                    elif (key == 'shape' and isinstance(value, list) and len(value) <= 8
+                    elif (key == 'shape' and is_list(value) and len(value) <= 8
                           and all(type(n) is int and n >= 0 for n in value)):
                         audio[key] = value
             if audio:
@@ -190,7 +193,7 @@ def record_failure(root: Path, exc: Exception, *, stage: str, chapter: int | Non
                 if transport:
                     row['transport'] = transport
                 timings = getattr(response, 'timings', {})
-                if isinstance(timings, dict):
+                if is_dict(timings):
                     safe_timings = {key: value for key, value in timings.items()
                                     if key in ('prepare', 'connect', 'send', 'headers', 'first_token',
                                                'receive', 'decode', 'total')

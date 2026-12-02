@@ -14,6 +14,8 @@ import threading
 import time
 from typing import Any
 
+from .json_types import is_dict, is_list
+
 _ENGINES = ("vieneu", "kokoro", "omnivoice")
 _DEVICES = ("cpu", "cuda")
 _SMALL_FILE_LIMIT = 1_048_576
@@ -116,7 +118,7 @@ def worker_path(path: Path | str | None = None) -> Path:
     raise FileNotFoundError(f"tts_worker.py not found next to {__file__} or in sys._MEIPASS")
 
 
-def model_identity(config: TtsConfig) -> str:
+def model_identity(config: object) -> str:
     """Return a durable catalog/weights identity without hashing multi-gigabyte weight files in full."""
     if not isinstance(config, TtsConfig):
         raise ValueError("config must be a TtsConfig")
@@ -158,7 +160,7 @@ def model_identity(config: TtsConfig) -> str:
 class TtsSession:
     """Persistent offline TTS worker session."""
 
-    def __init__(self, config: TtsConfig, *, timeout: float = 300.0) -> None:
+    def __init__(self, config: object, *, timeout: float = 300.0) -> None:
         if not isinstance(config, TtsConfig):
             raise ValueError("config must be a TtsConfig")
         if timeout <= 0:
@@ -208,8 +210,8 @@ class TtsSession:
                 hf_cache=str(config.hf_cache) if config.hf_cache is not None else None,
                 **({"voice_dir": str(config.voice_dir)} if config.engine == "omnivoice" else {}),
             )
-            raw_voices = loaded.get("voices") if isinstance(loaded, dict) else None
-            if not isinstance(raw_voices, list) or (not raw_voices and config.engine != "omnivoice"):
+            raw_voices = loaded.get("voices") if is_dict(loaded) else None
+            if not is_list(raw_voices) or (not raw_voices and config.engine != "omnivoice"):
                 raise RuntimeError("TTS worker returned an empty or invalid voice catalog")
             parsed = [self._parse_voice(item) for item in raw_voices]
             self._voices = parsed
@@ -220,7 +222,7 @@ class TtsSession:
 
     @staticmethod
     def _parse_voice(item: Any) -> Voice:
-        if not isinstance(item, dict):
+        if not is_dict(item):
             raise RuntimeError("TTS worker returned malformed voice metadata")
         vid, label, lang = (item.get(key) for key in ("id", "label", "language"))
         if (not isinstance(vid, str) or not vid.strip() or not isinstance(label, str) or not label.strip()
@@ -294,12 +296,12 @@ class TtsSession:
             raise RuntimeError(f"TTS worker exited unexpectedly{detail}")
 
         try:
-            response = json.loads(line)
+            response: Any = json.loads(line)
         except (TypeError, ValueError) as exc:
             self._terminate_process()
             raise RuntimeError("TTS worker returned invalid JSON") from exc
 
-        if not isinstance(response, dict) or not isinstance(response.get("ok"), bool):
+        if not is_dict(response) or not isinstance(response.get("ok"), bool):
             self._terminate_process()
             raise RuntimeError("TTS worker returned malformed reply")
 
@@ -307,8 +309,8 @@ class TtsSession:
             message = response.get("error")
             text = message if isinstance(message, str) and message else "TTS worker request failed"
             error = ValueError(text) if response.get("error_type") == "ValueError" else RuntimeError(text)
-            if isinstance(response.get('audio_diagnostics'), dict):
-                error._tts_diagnostics = response['audio_diagnostics']
+            if is_dict(response.get('audio_diagnostics')):
+                setattr(error, '_tts_diagnostics', response['audio_diagnostics'])
             raise error
         return response.get("result")
 
@@ -333,7 +335,7 @@ class TtsSession:
         self._voice_map[voice.id] = voice
         return voice, preview
 
-    def _speech_request(self, text: str, voice_id: str, language: str, output: Path) -> dict:
+    def _speech_request(self, text: object, voice_id: object, language: object, output: Path) -> dict[str, str]:
         if self._process is None or self._process.poll() is not None:
             raise RuntimeError("TTS session is closed")
         if not isinstance(text, str) or not text.strip():

@@ -16,7 +16,6 @@ from story_audiobook.importers import DraftChapter
 from story_audiobook.local_tts import Voice
 from story_audiobook.store import AnalysisSpan, Project
 from story_audiobook.voice_selection import (
-    design_omni_voices,
     has_uncertain_voice,
     propose_voices,
     representative_dialogue,
@@ -25,7 +24,7 @@ from story_audiobook.voice_selection import (
 from story_audiobook.workflow import voice_roles
 
 _CATALOG = [
-    Voice('vi_an', 'An (Nữ miền Bắc)', 'vi-VN'),
+    Voice('vi_an', 'An (Nữ miền Bắc)', 'vi-VN', description='gender=female; age=young; native_accent=northern; gentle'),
     Voice('vi_binh', 'Bình (Nam miền Bắc)', 'vi-VN'),
     Voice('vi_chi', 'Chi (Nữ miền Nam)', 'vi-VN'),
     Voice('vi_duc', 'Đức (Nam miền Nam)', 'vi-VN'),
@@ -140,6 +139,29 @@ def _setup_project(root: Path, *, goal: bool = False) -> Project:
     return project
 
 
+@pytest.mark.parametrize('goal', [False, True])
+def test_identical_voice_labels_can_be_matched_by_description_and_character_gender(tmp_path: Path, goal: bool) -> None:
+    with _setup_project(tmp_path, goal=goal) as project:
+        with project.db:
+            project.db.executemany('UPDATE characters SET gender=? WHERE id=?', [('male', 1), ('female', 2)])
+        roles = {key: name for key, name in voice_roles(project).items() if key.startswith('character:')}
+        catalog = [Voice('female-voice', 'Giọng đọc', 'vi', description='gender=female; young; clear'),
+                   Voice('male-voice', 'Giọng đọc', 'vi', description='gender=male; middle-aged; deep')]
+
+        def choose(_attempt, _instruction, payload, _schema):
+            return {'assignments': [
+                {'role': role, 'voice': next(voice_id for voice_id, voice in payload['voices'].items()
+                                           if f"gender={payload['characters'][role]['gender']};" in voice['description'])}
+                for role in payload['roles']]}
+
+        endpoint = _FakeEndpoint(choose)
+        project.allow_endpoint(endpoint.config.base_url)
+        propose_voices(project, 'vi', 'omnivoice:default', catalog, roles, chat=endpoint)
+        assignments = project.voice_assignments('vi', 'omnivoice')
+        assert assignments['character:1'][1] == 'male-voice'
+        assert assignments['character:2'][1] == 'female-voice'
+
+
 def test_batched_voice_proposal_includes_bounded_translated_samples_and_only_relevant_new_roles(
     tmp_path: Path,
 ) -> None:
@@ -166,7 +188,9 @@ def test_batched_voice_proposal_includes_bounded_translated_samples_and_only_rel
         payload = endpoint.payloads[0]
         assert payload['language'] == 'vi'
         assert payload['roles'] == {'character:1': 'Anh'}
-        assert payload['voices'] == {v.id: v.label for v in _CATALOG}
+        assert payload['voices'] == {
+            v.id: {'label': v.label, 'language': v.language, 'description': v.description}
+            for v in _CATALOG if v.id != 'vi_binh'}
         assert payload['already_used'] == ['vi_binh']
 
         samples = payload['samples']['character:1']
@@ -371,7 +395,8 @@ def test_pause_during_voice_request_saves_valid_result_and_resumes_without_resen
     def respond(_attempt, _instruction, payload, _schema):
         nonlocal paused
         paused = True
-        return {'assignments': [{'role': role, 'voice': 'vi_chi'} for role in payload['roles']]}
+        return {'assignments': [{'role': role, 'voice': voice}
+                                for role, voice in zip(payload['roles'], ('vi_chi', 'vi_duc'))]}
 
     endpoint = _FakeEndpoint(respond)
     scope = 1 if volume_scoped else None
@@ -385,7 +410,7 @@ def test_pause_during_voice_request_saves_valid_result_and_resumes_without_resen
         assert saved == {
             'narrator': ('vieneu:default', 'vi_binh', True),
             'character:1': ('vieneu:default', 'vi_chi', False),
-            'character:2': ('vieneu:default', 'vi_chi', False),
+            'character:2': ('vieneu:default', 'vi_duc', False),
         }
         assert not has_uncertain_voice(project, 'vi', scope)
     with Project(tmp_path / 'project') as reopened:
@@ -402,7 +427,8 @@ def test_quick_voice_schema_retry_preserves_failure_and_saves_next_proposal(
 ) -> None:
     def respond(attempt, payload):
         result = {'unexpected': 'PRIVATE RESPONSE voice-secret'} if attempt == 1 else {
-            'assignments': [{'role': role, 'voice': 'vi_chi'} for role in payload['roles']],
+            'assignments': [{'role': role, 'voice': voice}
+                            for role, voice in zip(payload['roles'], ('vi_an', 'vi_binh', 'vi_chi'))],
         }
         return 200, {'choices': [{'message': {'content': json.dumps(result)}}],
                      'usage': {'prompt_tokens': 10, 'completion_tokens': 4}}
@@ -419,7 +445,8 @@ def test_quick_voice_schema_retry_preserves_failure_and_saves_next_proposal(
 
         assert len(requests) == 2
         assert project.voice_assignments('vi', 'vieneu') == {
-            role: ('vieneu:default', 'vi_chi', False) for role in roles
+            role: ('vieneu:default', voice, False)
+            for role, voice in zip(roles, ('vi_an', 'vi_binh', 'vi_chi'))
         }
         assert not has_uncertain_voice(project, 'vi')
         metadata = (project.root / 'chat-errors.jsonl').read_text(encoding='utf-8')
@@ -447,8 +474,10 @@ def test_voice_semantic_failure_preserves_safe_response_and_attempt(
     tmp_path: Path, goal: bool,
 ) -> None:
     def respond(attempt, payload):
-        voice = 'PRIVATE VOICE voice-secret' if attempt == 1 else 'vi_an'
-        result = {'assignments': [{'role': role, 'voice': voice} for role in payload['roles']]}
+        result = {'assignments': [
+            {'role': role, 'voice': 'PRIVATE VOICE voice-secret' if attempt == 1 else voice}
+            for role, voice in zip(payload['roles'], ('vi_an', 'vi_binh', 'vi_chi'))
+        ]}
         return 200, {'choices': [{'message': {'content': json.dumps(result)}}]}
 
     usage: list[dict] = []
@@ -501,54 +530,6 @@ def test_deterministic_schema_failure_marks_failed_not_uncertain(tmp_path: Path,
         assert rows[-1]['reason'] == 'Schema retries exhausted'
 
 
-@pytest.mark.parametrize('uncertain', [False, True])
-@pytest.mark.parametrize('volume_scoped', [False, True])
-def test_omnivoice_design_failure_logs_stage_scope_and_safe_response(
-    tmp_path: Path, uncertain: bool, volume_scoped: bool,
-) -> None:
-    class Session:
-        def voices(self, _language):
-            return []
-
-    def respond(_attempt, payload):
-        if uncertain:
-            return 504, {'error': 'PRIVATE DESIGN voice-secret'}
-        designs = [
-            {'role': role, 'gender': '', 'age': '', 'pitch': 'moderate pitch',
-             'sample': 'PRIVATE DESIGN voice-secret'}
-            for role in payload['roles']
-        ]
-        designs.append(dict(designs[0]))
-        return 200, {'choices': [{'message': {'content': json.dumps({'designs': designs})}}]}
-
-    usage: list[tuple[str, dict]] = []
-    with _setup_project(tmp_path) as project, _voice_server(respond) as (url, requests):
-        endpoint = ChatClient(ChatConfig(url, 'fixture-voice'), 'voice-secret', on_usage=(
-            lambda kind, _incoming, _outgoing, context: usage.append((kind, context))
-        ))
-        project.allow_endpoint(url)
-        with pytest.raises(UncertainError if uncertain else ValueError):
-            design_omni_voices(project, 'vi', 'vi', 'omnivoice:default', Session(), voice_roles(project),
-                               chat=endpoint, retry_uncertain=False, pause=lambda: False, progress=lambda _: None,
-                               volume_id=1 if volume_scoped else None)
-        assert len(requests) == 1
-        assert project.voice_assignments('vi', 'omnivoice') == {}
-        assert has_uncertain_voice(project, 'vi') == uncertain
-        metadata = (project.root / 'chat-errors.jsonl').read_text(encoding='utf-8')
-        rows = [json.loads(line) for line in metadata.splitlines()]
-        assert len(rows) == 1
-        row = rows[0]
-        assert row['stage'] == row['task'] == 'voice_design'
-        assert row['attempt'] == 1
-        assert row['chapter'] == (1 if volume_scoped else None) and row['unit'] == 0
-        assert row['reason'] == ('Chat server gateway timed out (HTTP 504)' if uncertain else 'Invalid voice proposal')
-        assert usage == [('voice_design', {'request_id': row['request_id'], 'chapter': row['chapter'], 'unit': 0})]
-        response = (project.root / row['response_file']).read_text(encoding='utf-8')
-        assert 'PRIVATE DESIGN [REDACTED]' in response and 'voice-secret' not in response
-        assert not row['response_truncated']
-        assert all(value not in metadata for value in ('PRIVATE DESIGN', 'voice-secret', 'Design a distinct synthetic'))
-
-
 def test_runner_propose_voices_reuses_voice_selection_with_retry_uncertain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -596,52 +577,3 @@ def test_runner_propose_voices_reuses_voice_selection_with_retry_uncertain(
         assert ok.calls == 1
         assert not has_uncertain_voice(project, 'vi')
 
-
-def test_omnivoice_design_resumes_without_resending_chat_or_replacing_saved_voices(tmp_path: Path) -> None:
-    created: list[Voice] = []
-
-    class Session:
-        def voices(self, language):
-            return [voice for voice in created if voice.language == language]
-
-        def create_voice(self, label, language, text, *, instruct):
-            voice = Voice(f'voice-{len(created) + 1}', label, language)
-            created.append(voice)
-            return voice, tmp_path / 'reference.wav'
-
-    class Endpoint(_FakeEndpoint):
-        def complete(self, instruction, payload, schema, *, kind):
-            self.calls += 1
-            assert set(payload['roles']) == {'character:1', 'character:2'}
-            return {'designs': [
-                {'role': role, 'gender': '', 'age': '', 'pitch': 'high pitch', 'sample': 'Một đoạn mẫu dài.'}
-                for role in payload['roles']
-            ]}
-
-    endpoint = Endpoint(None)
-    opts = dict(retry_uncertain=False, progress=lambda _: None, volume_id=None)
-    with _setup_project(tmp_path) as project:
-        roles = voice_roles(project)
-        project.set_voice('vi', 'narrator', 'omnivoice:earlier-model', 'locked-ref', True)
-        for role, voice in zip(roles, _CATALOG):
-            project.set_voice('vi', role, 'vieneu:default', voice.id, True)
-        saved_vieneu = project.voice_assignments('vi', 'vieneu')
-        session = Session()
-        with pytest.raises(ValueError, match='Cần cấp quyền'):
-            design_omni_voices(project, 'vi', 'vi', 'omnivoice:default', session, roles,
-                               chat=endpoint, pause=lambda: False, **opts)
-        assert endpoint.calls == 0
-        project.allow_endpoint(endpoint.config.base_url)
-        design_omni_voices(project, 'vi', 'vi', 'omnivoice:default', session, roles,
-                           chat=endpoint, pause=lambda: bool(created), **opts)
-        assert len(created) == 1 and not has_uncertain_voice(project, 'vi')
-    with Project(tmp_path / 'project') as reopened:
-        design_omni_voices(reopened, 'vi', 'vi', 'omnivoice:default', Session(), voice_roles(reopened),
-                           chat=None, pause=lambda: False, **opts)
-        assert endpoint.calls == 1
-        assert reopened.voice_assignments('vi', 'omnivoice') == {
-            'narrator': ('omnivoice:earlier-model', 'locked-ref', True),
-            'character:1': ('omnivoice:default', 'voice-1', False),
-            'character:2': ('omnivoice:default', 'voice-2', False),
-        }
-        assert reopened.voice_assignments('vi', 'vieneu') == saved_vieneu

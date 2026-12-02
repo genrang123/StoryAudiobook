@@ -56,7 +56,9 @@ def volume_summary(project: Project, volume_id: int) -> str:
     if not chapters or any(not analysis_complete(project, cid, length) for cid, length in chapters):
         return ''
 
-    events, relations, others = [], [], []
+    events: list[str] = []
+    relations: list[str] = []
+    others: list[str] = []
     for cid, start, end, kind, claim, provenance in project.db.execute('''
         SELECT f.chapter,f.start,f.end,f.kind,substr(f.claim,1,240),f.provenance
         FROM facts f JOIN active_chapters c ON c.id=f.chapter
@@ -100,7 +102,7 @@ def refresh_volume_summary(project: Project, volume_id: int) -> str:
 
 def earlier_background(project: Project, volume_id: int) -> dict[str, str]:
     """Prefer recent complete volumes; never split a fact from its provenance."""
-    summaries = []
+    summaries: list[str] = []
     remaining = MAX_BACKGROUND_CHARS - len(_BACKGROUND)
     for (previous,) in project.db.execute('SELECT id FROM volumes WHERE id<? ORDER BY id DESC', (volume_id,)):
         summary = refresh_volume_summary(project, previous)

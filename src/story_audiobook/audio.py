@@ -23,8 +23,8 @@ _QUIET_POWER = (32768 * 10 ** (-46 / 20)) ** 2
 
 
 def clip_key(text: str, model_identity: str, voice_id: str, language: str) -> str:
-    # Old OmniVoice WAVs may already have lost quiet speech during model postprocessing.
-    cache_identity = model_identity + ':preserve-edges-v1' if model_identity.startswith('omnivoice:') else model_identity
+    # Earlier OmniVoice conditioning must not reuse audio from the previous synthesis settings.
+    cache_identity = model_identity + ':natural-clone-v2' if model_identity.startswith('omnivoice:') else model_identity
     payload = json.dumps(
         [text, cache_identity, voice_id, language],
         ensure_ascii=True,
@@ -265,7 +265,7 @@ def merge_chapters(chapters: Sequence[Path], output: Path, *,
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix='.merge_chapters_') as folder:
         manifest = Path(folder) / 'chapters.txt'
-        lines = []
+        lines: list[str] = []
         for chapter in chapters:
             path = chapter.resolve().as_posix()
             if '\n' in path or '\r' in path:
