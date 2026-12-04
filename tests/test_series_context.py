@@ -175,3 +175,17 @@ def test_earlier_recap_cannot_supply_a_script_citation(tmp_path: Path):
         assert project.status(2, 'analyze', '') == 'failed'
         assert not project.spans(2, 'vi')
         assert [(title, evidence) for title, _, _, evidence, _ in project.facts()] == [('Gate', 'One.')]
+
+
+def test_style_facts_are_preserved_in_volume_summary(tmp_path: Path):
+    with Project(tmp_path / 'project', create=True) as project:
+        append(project, tmp_path, ('Gate', 'Dry terse prose.'))
+        chat = Endpoint()
+        project.allow_endpoint(chat.config.base_url)
+        Runner(project).analyze_chapters(project.chapters(), chat)
+        with project.db:
+            project.db.execute("INSERT INTO facts VALUES (1,0,0,4,'văn phong','Giọng kể khô gọn, câu ngắn','stated')")
+            project.db.execute("INSERT INTO facts VALUES (1,0,0,4,'bối cảnh','Trời mưa tầm tã','stated')")
+        summary = series_context.volume_summary(project, 1)
+        assert 'Văn phong: Giọng kể khô gọn, câu ngắn' in summary
+        assert 'Bối cảnh: Trời mưa tầm tã' in summary

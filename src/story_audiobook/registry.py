@@ -144,15 +144,29 @@ def registry(project: Project, version: str = 'vi', engine: str = '') -> list[di
     return result
 
 
+def alias_error(project: Project, alias: str, *, owner_public_id: str | None = None) -> str | None:
+    clean = alias.strip()
+    if not clean or is_group(clean) or name_key(clean) in _SYSTEM_NAMES or clean.startswith(('char_', 'SYS_')):
+        return 'Bí danh phải chỉ một cá nhân, không phải nhóm hay vai hệ thống.'
+    if owner_public_id is not None:
+        character = internal_id(project, owner_public_id)
+        if character is None:
+            return 'Nhân vật không có trong danh bạ của truyện.'
+        if _owners(project, clean) - {character}:
+            return 'Bí danh đã thuộc một nhân vật khác; cần xác nhận gộp nhân vật trước.'
+        return None
+    if _owners(project, clean):
+        return 'Bí danh đã thuộc một nhân vật khác; cần xác nhận gộp nhân vật trước.'
+    return None
+
+
 def add_alias(project: Project, public_id: str, alias: str) -> None:
     character = internal_id(project, public_id)
-    clean = alias.strip()
     if character is None:
         raise ValueError('Nhân vật không có trong danh bạ của truyện.')
-    if not clean or is_group(clean) or name_key(clean) in _SYSTEM_NAMES or clean.startswith(('char_', 'SYS_')):
-        raise ValueError('Bí danh phải chỉ một cá nhân, không phải nhóm hay vai hệ thống.')
-    if _owners(project, clean) - {character}:
-        raise ValueError('Bí danh đã thuộc một nhân vật khác; cần xác nhận gộp nhân vật trước.')
+    if err := alias_error(project, alias, owner_public_id=public_id):
+        raise ValueError(err)
+    clean = alias.strip()
     project.db.execute('INSERT OR IGNORE INTO aliases(name,folded,character) VALUES (?,?,?)',
                        (clean, clean.casefold(), character))
 

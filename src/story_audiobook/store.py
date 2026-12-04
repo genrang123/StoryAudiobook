@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import sys
 import threading
+import weakref
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -119,6 +120,118 @@ CREATE TABLE audio (chapter INTEGER NOT NULL REFERENCES chapters(id), version TE
 PRAGMA user_version = 8;
 '''
 
+_EXTRA_INDEXES = (
+    'CREATE INDEX IF NOT EXISTS spans_by_character ON spans(character)',
+    'CREATE INDEX IF NOT EXISTS spans_by_addressee ON spans(addressee)',
+    'CREATE INDEX IF NOT EXISTS spans_by_speaker_id ON spans(speaker_id)',
+    'CREATE INDEX IF NOT EXISTS spans_by_pov_character_id ON spans(pov_character_id)',
+    'CREATE INDEX IF NOT EXISTS aliases_by_character ON aliases(character)',
+    'CREATE INDEX IF NOT EXISTS chapter_povs_by_pov ON chapter_povs(pov_character_id)',
+    'CREATE INDEX IF NOT EXISTS address_rules_by_target ON address_rules(target)',
+    'CREATE INDEX IF NOT EXISTS address_rules_by_chapter ON address_rules(chapter)',
+    'CREATE INDEX IF NOT EXISTS translations_edited_by_lang ON translations(language, span) WHERE edited IS NOT NULL',
+)
+
+
+def ensure_indexes(db: sqlite3.Connection) -> None:
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='translations_edited_by_lang'").fetchone():
+        return
+    if db.in_transaction:
+        for stmt in _EXTRA_INDEXES:
+            db.execute(stmt)
+    else:
+        with db:
+            for stmt in _EXTRA_INDEXES:
+                db.execute(stmt)
+
+
+def _migrate_volumes(db: sqlite3.Connection, root: Path) -> None:
+    # Foreign keys are still off here: SQLite permits adding a non-null FK with
+    # a default this way without rebuilding chapters or renumbering its children.
+    with db:
+        db.execute('BEGIN')
+        db.execute(_VOLUMES)
+        columns = {row[1] for row in db.execute('PRAGMA table_info(chapters)')}
+        if 'volume_id' not in columns:
+            db.execute('''ALTER TABLE chapters ADD COLUMN volume_id INTEGER
+                NOT NULL DEFAULT 1 REFERENCES volumes(id)''')
+        if (db.execute('SELECT 1 FROM chapters LIMIT 1').fetchone()
+                and not db.execute('SELECT 1 FROM volumes LIMIT 1').fetchone()):
+            folder = _portable_path(root, 'source')
+            copies = [p for p in folder.glob('original*')
+                      if p.stem == 'original' and p.is_file()]
+            if len(copies) > 1:
+                raise ValueError('Không xác định được tệp gốc của tập 1 trong thư mục source.')
+            row = db.execute("SELECT value FROM settings WHERE name='source_sha256'").fetchone()
+            digest = row[0] if row else None
+            relative = None
+            if copies:
+                copy = _portable_path(folder, copies[0].name)
+                with copy.open('rb') as stream:
+                    copied_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                if digest and digest != copied_digest:
+                    raise ValueError('Tệp gốc của tập 1 không khớp với dữ liệu dự án.')
+                digest = copied_digest
+                relative = copy.relative_to(root).as_posix()
+            db.execute('''INSERT INTO volumes(id,title,source_path,source_sha256)
+                VALUES (1,'Tập 1',?,?)''', (relative, digest))
+        db.execute('CREATE INDEX IF NOT EXISTS chapters_by_volume ON chapters(volume_id)')
+        db.execute('PRAGMA user_version = 6')
+
+
+def migrate_database(db: sqlite3.Connection, root: Path) -> None:
+    version = db.execute('PRAGMA user_version').fetchone()[0]
+    if version in (1, 2, 3, 4):
+        steps: list[str] = []
+        if version == 1:
+            steps.append(_READING_PAUSES + ';\nUPDATE audio SET current=0;')
+        if version in (1, 2):
+            steps.append(_SCENE_RESULTS)
+        if version in (1, 2, 3):
+            steps.append(_SUGGESTION_REJECTIONS + ';')
+        span_cols = {row[1] for row in db.execute('PRAGMA table_info(spans)')}
+        if 'addressee_kind' not in span_cols:
+            steps.append(
+                "ALTER TABLE spans ADD COLUMN addressee_kind TEXT NOT NULL DEFAULT 'unknown';"
+            )
+        if 'addressee' not in span_cols:
+            steps.append('ALTER TABLE spans ADD COLUMN addressee INTEGER REFERENCES characters(id);')
+        if 'addressee_manual' not in span_cols:
+            steps.append('ALTER TABLE spans ADD COLUMN addressee_manual INTEGER NOT NULL DEFAULT 0;')
+        steps.append(_ADDRESS_RULES)
+        steps.append('PRAGMA user_version = 5;')
+        db.executescript('BEGIN;\n' + '\n'.join(steps) + '\nCOMMIT;')
+        version = 5
+    if version == 5:
+        _migrate_volumes(db, root)
+        version = 6
+    if version == 6:
+        db.executescript('BEGIN;\n' + volume_runs.MIGRATE_V6)
+        if db.execute('PRAGMA foreign_key_check').fetchone():
+            raise ValueError('Dữ liệu liên kết của dự án không hợp lệ.')
+        db.commit()
+        version = 7
+    if version == 7:
+        with db:
+            db.execute('BEGIN')
+            db.execute('ALTER TABLE voices RENAME TO voices_v7')
+            db.execute(_VOICES)
+            db.execute('''INSERT INTO voices(engine,version,role,model,voice,locked)
+                SELECT CASE WHEN instr(model,':') > 0 THEN substr(model,1,instr(model,':')-1)
+                            ELSE model END, version,role,model,voice,locked FROM voices_v7''')
+            db.execute('DROP TABLE voices_v7')
+            db.execute('PRAGMA user_version = 8')
+        version = 8
+    if version == 8:
+        character_registry.migrate(db)
+        version = 9
+    if version in (9, 10):
+        volume_prescan.migrate(db)
+        version = 11
+    if version != 11:
+        raise ValueError('Phiên bản dữ liệu dự án không được hỗ trợ.')
+    ensure_indexes(db)
+
 
 @dataclass(frozen=True)
 class Volume:
@@ -207,7 +320,7 @@ class Project:
     def __init__(self, root: Path, create: bool = False):
         self.root = root.resolve()
         self.script_lock = threading.RLock()
-        self._binding_handles: set[int] = set()
+        self._binding_handles: weakref.WeakSet[Project] = weakref.WeakSet()
         self._binding_lock = threading.RLock()
         self._owner = self
         if create:
@@ -238,56 +351,7 @@ class Project:
             self.db = sqlite3.connect(uri, uri=True, timeout=30, check_same_thread=False)
             if create:
                 self.db.executescript('BEGIN;\n' + _SCHEMA + '\nCOMMIT;')
-            version = self.db.execute('PRAGMA user_version').fetchone()[0]
-            if version in (1, 2, 3, 4):
-                steps: list[str] = []
-                if version == 1:
-                    steps.append(_READING_PAUSES + ';\nUPDATE audio SET current=0;')
-                if version in (1, 2):
-                    steps.append(_SCENE_RESULTS)
-                if version in (1, 2, 3):
-                    steps.append(_SUGGESTION_REJECTIONS + ';')
-                span_cols = {row[1] for row in self.db.execute('PRAGMA table_info(spans)')}
-                if 'addressee_kind' not in span_cols:
-                    steps.append(
-                        "ALTER TABLE spans ADD COLUMN addressee_kind TEXT NOT NULL DEFAULT 'unknown';"
-                    )
-                if 'addressee' not in span_cols:
-                    steps.append('ALTER TABLE spans ADD COLUMN addressee INTEGER REFERENCES characters(id);')
-                if 'addressee_manual' not in span_cols:
-                    steps.append('ALTER TABLE spans ADD COLUMN addressee_manual INTEGER NOT NULL DEFAULT 0;')
-                steps.append(_ADDRESS_RULES)
-                steps.append('PRAGMA user_version = 5;')
-                self.db.executescript('BEGIN;\n' + '\n'.join(steps) + '\nCOMMIT;')
-                version = 5
-            if version == 5:
-                self._migrate_volumes()
-                version = 6
-            if version == 6:
-                self.db.executescript('BEGIN;\n' + volume_runs.MIGRATE_V6)
-                if self.db.execute('PRAGMA foreign_key_check').fetchone():
-                    raise ValueError('Dữ liệu liên kết của dự án không hợp lệ.')
-                self.db.commit()
-                version = 7
-            if version == 7:
-                with self.db:
-                    self.db.execute('BEGIN')
-                    self.db.execute('ALTER TABLE voices RENAME TO voices_v7')
-                    self.db.execute(_VOICES)
-                    self.db.execute('''INSERT INTO voices(engine,version,role,model,voice,locked)
-                        SELECT CASE WHEN instr(model,':') > 0 THEN substr(model,1,instr(model,':')-1)
-                                    ELSE model END, version,role,model,voice,locked FROM voices_v7''')
-                    self.db.execute('DROP TABLE voices_v7')
-                    self.db.execute('PRAGMA user_version = 8')
-                version = 8
-            if version == 8:
-                character_registry.migrate(self.db)
-                version = 9
-            if version in (9, 10):
-                volume_prescan.migrate(self.db)
-                version = 11
-            if version != 11:
-                raise ValueError('Phiên bản dữ liệu dự án không được hỗ trợ.')
+            migrate_database(self.db, self.root)
             self.db.execute('PRAGMA foreign_keys = ON')
             self.db.execute('PRAGMA journal_mode = WAL')
             with self.db:
@@ -295,38 +359,6 @@ class Project:
         except BaseException:
             self.close()
             raise
-
-    def _migrate_volumes(self) -> None:
-        # Foreign keys are still off here: SQLite permits adding a non-null FK with
-        # a default this way without rebuilding chapters or renumbering its children.
-        with self.db:
-            self.db.execute('BEGIN')
-            self.db.execute(_VOLUMES)
-            columns = {row[1] for row in self.db.execute('PRAGMA table_info(chapters)')}
-            if 'volume_id' not in columns:
-                self.db.execute('''ALTER TABLE chapters ADD COLUMN volume_id INTEGER
-                    NOT NULL DEFAULT 1 REFERENCES volumes(id)''')
-            if (self.db.execute('SELECT 1 FROM chapters LIMIT 1').fetchone()
-                    and not self.db.execute('SELECT 1 FROM volumes LIMIT 1').fetchone()):
-                folder = _portable_path(self.root, 'source')
-                copies = [p for p in folder.glob('original*')
-                          if p.stem == 'original' and p.is_file()]
-                if len(copies) > 1:
-                    raise ValueError('Không xác định được tệp gốc của tập 1 trong thư mục source.')
-                digest = self.setting('source_sha256') or None
-                relative = None
-                if copies:
-                    copy = _portable_path(folder, copies[0].name)
-                    with copy.open('rb') as stream:
-                        copied_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-                    if digest and digest != copied_digest:
-                        raise ValueError('Tệp gốc của tập 1 không khớp với dữ liệu dự án.')
-                    digest = copied_digest
-                    relative = copy.relative_to(self.root).as_posix()
-                self.db.execute('''INSERT INTO volumes(id,title,source_path,source_sha256)
-                    VALUES (1,'Tập 1',?,?)''', (relative, digest))
-            self.db.execute('CREATE INDEX IF NOT EXISTS chapters_by_volume ON chapters(volume_id)')
-            self.db.execute('PRAGMA user_version = 6')
 
     @property
     def output_root(self) -> Path:
@@ -375,11 +407,17 @@ class Project:
             bound._lock = None
             bound._owner = owner
             bound.script_lock = self.script_lock
+            bound._binding_lock = owner._binding_lock
+            bound._binding_handles = weakref.WeakSet()
             mode = 'ro' if read_only else 'rw'
             bound.db = sqlite3.connect(bound.database_path.as_uri() + f'?mode={mode}&cache=private',
                                        uri=True, timeout=0.1 if read_only else 30)
-            bound.db.execute('PRAGMA foreign_keys = ON')
-            owner._binding_handles.add(id(bound))
+            try:
+                bound.db.execute('PRAGMA foreign_keys = ON')
+            except BaseException:
+                bound.db.close()
+                raise
+            owner._binding_handles.add(bound)
             return bound
 
     def open_read_only(self) -> Project:
@@ -411,14 +449,15 @@ class Project:
             if self._owner is self and self._binding_handles:
                 raise ValueError('Hãy đóng tác vụ và bộ đọc trước khi đóng dự án.')
             try:
-                if hasattr(self, 'db'):
-                    self.db.close()
-                if self._owner is self and hasattr(self, '_run_catalog'):
-                    self._run_catalog.close()
+                try:
+                    if hasattr(self, 'db'):
+                        self.db.close()
+                finally:
+                    if self._owner is self and hasattr(self, '_run_catalog'):
+                        self._run_catalog.close()
             finally:
                 if self._owner is not self:
-                    with self._owner._binding_lock:
-                        self._owner._binding_handles.discard(id(self))
+                    self._owner._binding_handles.discard(self)
                 if self._lock is not None:
                     self._lock.close()
                     self._lock = None
@@ -1168,16 +1207,33 @@ class Project:
             if not path.is_file():
                 continue
             if current:
-                selected = [c.id for c in self.chapters() if c.included and c.text.strip()
-                            and (scope == 'all' or c.volume_id == int(scope))]
-                if selected != [row[0] for row in saved['chapters']]:
+                if scope == 'all':
+                    selected = [row[0] for row in self.db.execute(
+                        "SELECT id FROM active_chapters WHERE included AND trim(text, char(9,10,13,32))<>'' ORDER BY id"
+                    )]
+                else:
+                    selected = [row[0] for row in self.db.execute(
+                        "SELECT id FROM active_chapters WHERE volume_id=? AND included "
+                        "AND trim(text, char(9,10,13,32))<>'' ORDER BY id",
+                        (int(scope),),
+                    )]
+                saved_chapters = saved['chapters']
+                if selected != [row[0] for row in saved_chapters]:
                     continue
                 stat = path.stat()
                 if [stat.st_size, stat.st_mtime_ns] != saved['file']:
                     continue
-                if any(self.db.execute('SELECT fingerprint,current FROM audio WHERE chapter=? AND version=?',
-                                       (identity, version)).fetchone() != (fingerprint, 1)
-                       for identity, fingerprint in saved['chapters']):
+                placeholders = ','.join('?' * len(selected))
+                audio_rows = (
+                    {cid: (fp, cur) for cid, fp, cur in self.db.execute(
+                        f'SELECT chapter, fingerprint, current FROM audio WHERE version=? AND chapter IN ({placeholders})',
+                        (version, *selected),
+                    )}
+                    if selected
+                    else {}
+                )
+                if any(audio_rows.get(identity) != (fingerprint, 1)
+                       for identity, fingerprint in saved_chapters):
                     continue
             return path
         return None

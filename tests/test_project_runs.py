@@ -232,3 +232,28 @@ def test_switching_to_v10_run_migrates_pov_without_losing_paid_results(tmp_path)
     with Project(tmp_path / 'book') as project:
         assert project.db.execute('SELECT * FROM chapter_povs').fetchone() == (chapter, 'first_person', None)
         assert project.spans(chapter, 'vi')[0].translation == 'paid result'
+
+
+def test_switching_to_v9_run_migrates_and_creates_hot_indexes(tmp_path):
+    with _project(tmp_path) as project:
+        chapter = project.chapters()[0].id
+        _results(project, chapter, 'v9 result')
+        old_database = project.database_path
+        project_runs.new_run(project)
+        with sqlite3.connect(old_database) as old:
+            old.executescript('''BEGIN;
+                DROP TABLE IF EXISTS chapter_povs;
+                DROP TABLE IF EXISTS volume_prescans;
+                DROP INDEX IF EXISTS translations_edited_by_lang;
+                PRAGMA user_version=9;
+                COMMIT;''')
+        project_runs.select_run(project, 1)
+        assert project.db.execute('PRAGMA user_version').fetchone() == (11,)
+        indexes = {row[0] for row in project.db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        for expected in (
+            'spans_by_character', 'spans_by_addressee', 'spans_by_speaker_id',
+            'spans_by_pov_character_id', 'aliases_by_character', 'chapter_povs_by_pov',
+            'address_rules_by_target', 'address_rules_by_chapter', 'translations_edited_by_lang',
+        ):
+            assert expected in indexes
+        assert project.spans(chapter, 'vi')[0].translation == 'v9 result'

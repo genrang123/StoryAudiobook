@@ -481,6 +481,8 @@ def _stream_envelope(response: http.client.HTTPResponse, prefix: bytearray | Non
         if not line.startswith(b'data:'):
             continue
         data = line[5:].strip()
+        if not data:
+            continue
         if data == b'[DONE]':
             capture.transport['done'] = True
             break
@@ -497,10 +499,23 @@ def _stream_envelope(response: http.client.HTTPResponse, prefix: bytearray | Non
             if chunk.get('usage') is not None:
                 usage = chunk['usage']
                 capture.usage = usage
-            for choice in chunk['choices']:
+            choices = chunk.get('choices')
+            if choices is None:
+                continue
+            if not is_list(choices):
+                raise TypeError
+            for choice in choices:
+                if not is_dict(choice):
+                    raise TypeError
                 if choice.get('index', 0) != 0:
                     continue
-                delta = choice.get('delta', {})
+                raw_delta = choice.get('delta')
+                if raw_delta is None:
+                    delta: dict[str, Any] = {}
+                elif is_dict(raw_delta):
+                    delta = raw_delta
+                else:
+                    raise TypeError
                 for key in ('reasoning_content', 'reasoning'):
                     if isinstance(delta.get(key), str):
                         capture.transport['reasoning_chars'] = capture.transport.get('reasoning_chars', 0) + len(delta[key])

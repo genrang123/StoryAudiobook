@@ -213,3 +213,35 @@ def test_merge_chapters_preserves_order_and_previous_output(tmp_path, monkeypatc
         assert len(calls) == 2
     assert not list(tmp_path.glob('.merge_chapters_*'))
     assert chapters[0].read_bytes() == b'0'
+
+
+def test_encode_and_merge_resolve_relative_dash_output_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clip = tmp_path / "clip.wav"
+    _write_wav(clip, [100, 200])
+    ch = tmp_path / "ch1.mp3"
+    ch.write_bytes(b"mp3")
+    seen_args: list[list[str]] = []
+
+    def fake_run(args: list[str], *, timeout: float) -> None:
+        seen_args.append(list(args))
+        out = Path(args[-1])
+        if out.name == "chapter.mp3":
+            out.write_bytes(b"MP3")
+        elif out.name == "verify.wav":
+            _write_wav(out, [1])
+        elif out.name == "merged.mp3":
+            out.write_bytes(b"MERGED")
+
+    monkeypatch.setattr(audio, "_run_ffmpeg", fake_run)
+    monkeypatch.chdir(tmp_path)
+    audio.encode_chapter([clip], Path("-dash/out.mp3"))
+    audio.merge_chapters([ch], Path("-dash/full.mp3"))
+    assert seen_args
+    for args in seen_args:
+        assert not any(arg.startswith("-dash") for arg in args)
+        if args[-1] != "-":
+            assert Path(args[-1]).is_absolute()
+    assert (tmp_path / "-dash" / "out.mp3").read_bytes() == b"MP3"
+    assert (tmp_path / "-dash" / "full.mp3").read_bytes() == b"MERGED"

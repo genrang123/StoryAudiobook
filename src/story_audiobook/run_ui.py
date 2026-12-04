@@ -121,13 +121,15 @@ class RunDialog(QDialog):
             if not (0 <= row < len(runs)):
                 return
             run = runs[row]
+            if action == 'switch':
+                self.accept()
+                self.requested.emit(action, run.number)
+                return
             prompt = {
                 'new': (f'Tạo và mở phiên bản mới của toàn dự án {label}?\n\n'
                         'Giữ tất cả EPUB/PDF và bản nguồn đã sửa, cấu hình và quyền máy chủ. '
                         'Mọi tập bắt đầu lại, không mang theo phân tích, bản dịch, registry nhân vật hay giọng từ phiên bản cũ. '
                         'Các phiên bản cũ và bản chính được giữ nguyên. Không gọi API hay tự chạy xử lý.'),
-                'switch': (f'Mở phiên bản {run.number} của toàn dự án {label}? '
-                           'Tất cả tập chuyển cùng phiên bản. Không đổi bản chính, không gọi API hay bắt đầu xử lý.'),
                 'main': f'Đặt phiên bản {run.number} làm bản chính của toàn dự án {label}? Phiên bản đang mở không đổi.',
                 'resume': (f'Tiếp tục {volume_label} trong phiên bản {run.number}? '
                            'Giữ kết quả đã có, chỉ xử lý tập này. Yêu cầu API có thể tính phí.'),
@@ -186,9 +188,9 @@ class RunControlsMixin:
         def _refresh_all(self) -> None: ...
         def _start_epub_prepare(self, *, retry_uncertain: bool = False, restart: bool = False) -> None: ...
         def _advance_epub(self) -> None: ...
-        def _schedule_goal(self) -> None: ...
         def _stop_browsing(self) -> None: ...
         def _set_project(self, opened: Project | None) -> None: ...
+        def _prepare_project_change(self) -> bool: ...
         def _select_chapter(self, chapter: Chapter) -> None: ...
 
     def _manage_project_runs(self) -> None:
@@ -206,7 +208,7 @@ class RunControlsMixin:
         except (ValueError, OSError, sqlite3.Error) as exc:
             self._set_progress(f'Không đọc được các phiên bản của dự án {label}: {exc}')
             return
-        dialog = RunDialog(label, runs, self._quick_project or project.setting('goal_mode') == '1', self,
+        dialog = RunDialog(label, runs, self._quick_project, self,
                            volume_label=volume_label, can_restart=self._quick_project)
 
         def requested(action: str, number: int) -> None:
@@ -224,13 +226,14 @@ class RunControlsMixin:
                 self._refresh_all()
                 if action == 'restart':
                     self._start_epub_prepare(retry_uncertain=True, restart=True)
-                elif self._quick_project:
-                    self._advance_epub()
                 else:
-                    self._schedule_goal()
+                    self._advance_epub()
                 return
 
             self._stop_browsing()
+            if not self._prepare_project_change():
+                return
+            before_db = project.database_path
             try:
                 if action == 'new':
                     project_runs.new_run(project)
@@ -241,6 +244,8 @@ class RunControlsMixin:
                 else:
                     project_runs.set_main(project, number)
             except (ValueError, OSError, sqlite3.Error) as exc:
+                if project.database_path != before_db:
+                    self._set_project(project)
                 self._set_progress(f'Không thay đổi được phiên bản dự án: {exc}')
                 return
             self._set_project(project)

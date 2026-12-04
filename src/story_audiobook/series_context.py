@@ -58,6 +58,7 @@ def volume_summary(project: Project, volume_id: int) -> str:
 
     events: list[str] = []
     relations: list[str] = []
+    styles: list[str] = []
     others: list[str] = []
     for cid, start, end, kind, claim, provenance in project.db.execute('''
         SELECT f.chapter,f.start,f.end,f.kind,substr(f.claim,1,240),f.provenance
@@ -70,6 +71,8 @@ def volume_summary(project: Project, volume_id: int) -> str:
             events.append(row)
         elif kind in ('quan hệ', 'xưng hô'):
             relations.append(row)
+        elif kind == 'văn phong':
+            styles.append(row)
         else:
             others.append(row)
 
@@ -79,6 +82,8 @@ def volume_summary(project: Project, volume_id: int) -> str:
         lines.append('Mạch truyện cuối tập: ' + events[-1])
     if relations:
         lines.extend('Quan hệ: ' + row for row in _sample(relations, 3))
+    if styles:
+        lines.extend('Văn phong: ' + row for row in _sample(styles, 2))
     if others:
         lines.append('Bối cảnh: ' + others[-1])
     if not events:

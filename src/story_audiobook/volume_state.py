@@ -103,9 +103,14 @@ def _restore(project: Project, volume: int) -> bool:
                 project.db.execute("DELETE FROM voices WHERE role=?", (f"character:{current['id']}",))
             project.db.execute(f'DELETE FROM {table} WHERE {where}', args)
         elif new is not None:
-            changed = {name: old[name] for name in old if old[name] != new.get(name) and current.get(name) == new.get(name)}
+            changed = {
+                name: old[name]
+                for name in old
+                if name in current and old[name] != new.get(name) and current[name] == new.get(name)
+            }
             if changed:
-                project.db.execute(f'UPDATE {table} SET ' + ','.join(f'{name}=?' for name in changed) + f' WHERE {where}',
+                assignments = ','.join('"' + name.replace('"', '""') + '"=?' for name in changed)
+                project.db.execute(f'UPDATE {table} SET {assignments} WHERE {where}',
                                    [*changed.values(), *args])
     project.db.execute('DELETE FROM volume_state WHERE volume=?', (volume,))
     project.db.execute('DELETE FROM tracked_volumes WHERE volume=?', (volume,))
@@ -152,15 +157,16 @@ def reset_volume(project: Project, volume: int) -> None:
         ids = [row[0] for row in project.db.execute(scope, (volume,))]
         files.update(dict.fromkeys(volume_delete._owned_files(
             project.output_root, volume, None, {f'{chapter:04d}.mp3' for chapter in ids})))
-        for table in ('facts', 'spans', 'chapter_runs', 'work', 'audio', 'script_chunks', 'script_warnings', 'chapter_povs'):
+        for table in ('facts', 'spans', 'chapter_runs', 'work', 'audio', 'script_chunks', 'script_warnings', 'chapter_povs', 'reading_pauses'):
             project.db.execute(f'DELETE FROM {table} WHERE chapter IN ({scope})', (volume,))
         project.db.execute('DELETE FROM address_rules WHERE chapter IN (' + scope + ')', (volume,))
         project.db.execute('DELETE FROM volume_prescans WHERE volume_id=?', (volume,))
         if not _restore(project, volume):
             _legacy_registry(project, volume, candidates)
-        for prefix in ('volume_summary:', 'quick_voice_approved:'):
-            project.db.execute('DELETE FROM settings WHERE name=?', (prefix + str(volume),))
+        project.db.execute('DELETE FROM settings WHERE name=?', (f'volume_summary:{volume}',))
         for chapter in ids:
             project.db.execute('DELETE FROM settings WHERE name=?', (f'analysis_background:{chapter}',))
+            project.db.execute('DELETE FROM settings WHERE name=?', (f'quick_voice_approved:{chapter}',))
             project.db.execute("DELETE FROM settings WHERE name LIKE ?", (f'omni_voice_design:%:{chapter}',))
         volume_delete.collect_exports(project, volume == 1, files)
+        volume_delete.collect_audio_exports(project, volume, files)

@@ -1179,3 +1179,109 @@ def test_voice_proposal_excludes_emotion_samples_from_default_assignment(tmp_pat
                    local_tts.Voice('angry', 'Base angry', 'vi', base_voice_id='base', emotion='angry')]
         propose_voices(project, 'vi', 'omnivoice:model', catalog, {'narrator': 'Narrator'}, chat=None)
         assert project.voice_assignments('vi', 'omnivoice') == {'narrator': ('omnivoice:model', 'base', False)}
+
+
+def test_translate_book_failure_or_pause_keeps_phase_one_approved(tmp_path, monkeypatch):
+    with _project(tmp_path, BOOK) as project:
+        chapter = project.chapters()[0]
+        project.apply_analysis(
+            chapter.id, 0, len(BOOK), [AnalysisSpan(0, len(BOOK), 'narrator', '')], [], {},
+        )
+        with project.db:
+            project.db.execute("INSERT OR REPLACE INTO chapter_runs VALUES (?, 'analyze', '', 'done')", (chapter.id,))
+            project.db.execute("INSERT OR REPLACE INTO chapter_runs VALUES (?, 'phase', '1', 'done')", (chapter.id,))
+            project.db.execute("INSERT OR REPLACE INTO chapter_runs VALUES (?, 'translate', 'vi', 'pending')", (chapter.id,))
+        project.set_voice(TARGET, 'narrator', 'vieneu:m', 'vi_an', True)
+        approve_phase(project, 1, engine='vieneu')
+        assert phase_state(project, 1, engine='vieneu') == 'approved'
+
+        def fail_prepare(*_args, **_kwargs):
+            raise ChatError('Simulated failure')
+
+        monkeypatch.setattr(backend, 'prepare_chapter', fail_prepare)
+        endpoint = _Endpoint()
+        project.allow_endpoint(endpoint.config.base_url)
+        with pytest.raises(ChatError):
+            translate_book(project, endpoint, lambda _: None, lambda: False, engine='vieneu')
+
+        assert project.status(chapter.id, 'analyze', '') == 'done'
+        assert project.status(chapter.id, 'translate', TARGET) == 'failed'
+        assert phase_state(project, 1, engine='vieneu') == 'approved'
+
+        monkeypatch.setattr(backend, 'prepare_chapter', lambda *_args, **_kwargs: False)
+        with pytest.raises(PausedError):
+            translate_book(project, endpoint, lambda _: None, lambda: False, engine='vieneu')
+
+        assert project.status(chapter.id, 'analyze', '') == 'done'
+        assert project.status(chapter.id, 'translate', TARGET) == 'pending'
+        assert phase_state(project, 1, engine='vieneu') == 'approved'
+
+
+def test_restart_validates_consent_and_tts_before_wiping_state(tmp_path):
+    with _project(tmp_path, BOOK) as project:
+        chapter = project.chapters()[0]
+        project.apply_analysis(
+            chapter.id, 0, len(BOOK), [AnalysisSpan(0, len(BOOK), 'narrator', '')], [], {},
+        )
+        span = project.spans(chapter.id)[0]
+        with project.db:
+            project.db.execute("INSERT INTO translations(span,language,generated,stale) VALUES (?,?,?,0)", (span.id, TARGET, 'Bản dịch cũ'))
+            project.db.execute("INSERT OR REPLACE INTO chapter_runs VALUES (?, 'analyze', '', 'done')", (chapter.id,))
+            project.db.execute("INSERT OR REPLACE INTO chapter_runs VALUES (?, 'phase', '1', 'done')", (chapter.id,))
+            project.db.execute("INSERT OR REPLACE INTO chapter_runs VALUES (?, 'translate', 'vi', 'done')", (chapter.id,))
+        project.set_voice(TARGET, 'narrator', 'vieneu:m', 'vi_an', True)
+        approve_phase(project, 1, engine='vieneu')
+
+        unconsented = _Endpoint()
+        hf_cache = tmp_path / 'hf-cache'
+        hf_cache.mkdir()
+        empty_model = tmp_path / 'empty-model'
+        empty_model.mkdir()
+        bad_tts = local_tts.TtsConfig('vieneu', Path(sys.executable), empty_model, hf_cache=hf_cache)
+        with pytest.raises(ValueError):
+            prepare_book(project, unconsented, bad_tts, lambda _: None, lambda: False, restart=True)
+        assert len(project.spans(chapter.id)) == 1
+        assert project.status(chapter.id, 'analyze', '') == 'done'
+
+        good_model = tmp_path / 'model'
+        good_model.mkdir()
+        (good_model / 'weights.bin').write_bytes(b'ok')
+        good_tts = local_tts.TtsConfig('vieneu', Path(sys.executable), good_model, hf_cache=hf_cache)
+        with pytest.raises(ValueError, match='quyền'):
+            prepare_book(project, unconsented, good_tts, lambda _: None, lambda: False, restart=True)
+        assert len(project.spans(chapter.id)) == 1
+        assert project.status(chapter.id, 'analyze', '') == 'done'
+
+        with pytest.raises(ValueError, match='quyền'):
+            translate_book(project, unconsented, lambda _: None, lambda: False, engine='vieneu', restart=True)
+        assert project.spans(chapter.id, TARGET)[0].stale is False
+        assert project.status(chapter.id, 'translate', TARGET) == 'done'
+
+
+def test_review_count_and_identity_context_queries_match_scope(tmp_path):
+    from story_audiobook.identity_review import _character_context_lines
+
+    with _project(tmp_path, 'Line one.\nLine two.\nLine three.') as project:
+        chapter = project.chapters()[0]
+        project.apply_analysis(
+            chapter.id,
+            0,
+            len(chapter.text),
+            [
+                AnalysisSpan(0, 9, 'character', 'Alice'),
+                AnalysisSpan(9, 19, 'review', ''),
+                AnalysisSpan(19, len(chapter.text), 'narrator', ''),
+            ],
+            [],
+            {},
+        )
+        alice_id = project.characters()[0][0]
+        with project.db:
+            project.db.execute("INSERT INTO script_warnings VALUES (?, 19, 25, 'warn', 'Check')", (chapter.id,))
+        assert review_count(project) == 2
+        assert review_count(project, volume_id=1) == 2
+        assert review_count(project, volume_id=99) == 0
+
+        total, lines = _character_context_lines(project, alice_id, limit=1)
+        assert total == 1
+        assert len(lines) == 1 and 'Line one.' in lines[0]

@@ -344,3 +344,31 @@ def test_failed_mp3_move_restores_source_and_allows_retry(tmp_path: Path, monkey
         assert mp3.read_bytes() == b'locked'
         project.delete_volume(1)
         assert not project.volumes() and not mp3.exists()
+
+
+def test_bound_handle_gc_and_exclusive_run_change_guard(tmp_path: Path) -> None:
+    import gc
+    import json
+
+    with Project(tmp_path / 'book', create=True) as project:
+        project.edit_chapters([DraftChapter('One', 'Text')])
+        bound = project.open_read_only()
+        with pytest.raises(ValueError, match='chính'):
+            with bound.exclusive_run_change():
+                pass
+        # Closing the explicit ref or dropping via GC must not wedge owner.close().
+        bound.close()
+        leaked = project.open_read_only()
+        leaked.db.close()
+        del leaked
+        gc.collect()
+
+        # Verify audio_export_path(..., current=True) works without loading chapter text.
+        mp3 = project.audio_path(1, 'vi').with_name('toan-bo.mp3')
+        mp3.parent.mkdir(parents=True, exist_ok=True)
+        mp3.write_bytes(b'merged')
+        stat = mp3.stat()
+        with project.script_transaction():
+            project.db.execute("INSERT INTO audio VALUES (1, 'vi', 'fp1', 1)")
+        project.set_setting('audio_export:vi:all', json.dumps({'chapters': [[1, 'fp1']], 'file': [stat.st_size, stat.st_mtime_ns]}))
+        assert project.audio_export_path(1, 'vi', current=True) == mp3

@@ -10,8 +10,9 @@ from PySide6.QtCore import QCoreApplication, QEvent, QSettings, QTimer
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog
 
 from story_audiobook import app as ui
-from story_audiobook import backend, local_tts, workflow
+from story_audiobook import backend, local_tts, settings_dialog as settings_ui, workflow
 from story_audiobook.chat_client import _schema_mismatch
+from story_audiobook.chapter_dialog import ChapterDialog
 from story_audiobook.importers import DraftChapter
 from story_audiobook.store import Project
 from story_audiobook.workflow import TARGET, render_book, voice_roles
@@ -40,6 +41,7 @@ def _isolated_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ui.Main
     ini = tmp_path / "machine.ini"
     monkeypatch.setattr(ui, "QSettings", lambda *_: QSettings(str(ini), QSettings.Format.IniFormat))
     monkeypatch.setattr(ui, "get_secret", lambda _base: "")
+    monkeypatch.setattr(settings_ui, "get_secret", lambda _base: "")
     return ui.MainWindow(library_dir=tmp_path / "library")
 
 
@@ -247,7 +249,7 @@ def test_exports_play_merged_file_after_chapter_audio_is_removed(tmp_path, monke
         assert not chapter_audio.exists()
         assert window.audio_table.item(0, 4).text() == output.name
         window._play_selected_audio(0)
-        assert [Path(path) for path in opened] == [output]
+        assert Path(window.audio_player.player.source().toLocalFile()) == output
     finally:
         window.close()
 
@@ -257,7 +259,9 @@ def test_settings_dialog_goal_checkbox_warning_and_persistence(
 ) -> None:
     qt = _qt()
     monkeypatch.setattr(ui, "_warn", lambda *_: None)
+    monkeypatch.setattr(settings_ui, "_warn", lambda *_: None)
     monkeypatch.setattr(ui, "_info", lambda *_: None)
+    monkeypatch.setattr(settings_ui, "_info", lambda *_: None)
 
     window = _isolated_window(tmp_path, monkeypatch)
     project = _project_with_fallback(tmp_path)
@@ -268,38 +272,32 @@ def test_settings_dialog_goal_checkbox_warning_and_persistence(
     try:
         observed: dict[str, object] = {}
 
-        def drive_dialog(check_to: bool) -> None:
+        def drive_dialog(concurrency: int) -> None:
             def step() -> None:
                 dialog = next(
-                    (w for w in qt.topLevelWidgets() if isinstance(w, ui.SettingsDialog) and w.isVisible()),
+                    (w for w in qt.topLevelWidgets() if isinstance(w, settings_ui.SettingsDialog) and w.isVisible()),
                     None,
                 )
                 assert dialog is not None
-                dialog.section_nav.setCurrentRow(3)
-                observed["checked_before"] = dialog.goal_mode.isChecked()
+                assert [dialog.section_nav.item(i).text() for i in range(dialog.section_nav.count())] == [
+                    "Kết nối AI", "Giọng đọc offline", "Ngôn ngữ", "Chi phí",
+                ]
                 observed["concurrency_before"] = dialog.chapter_concurrency.value()
-                dialog.chapter_concurrency.setValue(2 if check_to else 4)
-                observed["warning_visible"] = dialog.goal_warning.isVisible()
-                dialog.goal_mode.setChecked(check_to)
+                dialog.chapter_concurrency.setValue(concurrency)
                 dialog.accept()
 
             QTimer.singleShot(0, step)
             window._open_settings()
 
-        drive_dialog(True)
-        assert observed["checked_before"] is False
-        assert observed["warning_visible"] is True
-        assert project.setting("goal_mode") == "1"
-        assert window.machine.value("quick/goal_mode") == "1"
+        drive_dialog(2)
         assert observed["concurrency_before"] == 3
         assert project.setting("chapter_concurrency") == "2"
+        assert window.machine.value("quick/chapter_concurrency") == "2"
 
-        drive_dialog(False)
-        assert observed["checked_before"] is True
-        assert project.setting("goal_mode") == "0"
-        assert window.machine.value("quick/goal_mode") == "0"
+        drive_dialog(4)
         assert observed["concurrency_before"] == 2
         assert project.setting("chapter_concurrency") == "4"
+        assert window.machine.value("quick/chapter_concurrency") == "4"
     finally:
         window.close()
         project.close()
@@ -310,38 +308,36 @@ def test_saving_goal_in_empty_project_persists_machine_default(
 ) -> None:
     qt = _qt()
     monkeypatch.setattr(ui, "_warn", lambda *_: None)
+    monkeypatch.setattr(settings_ui, "_warn", lambda *_: None)
     window = _isolated_window(tmp_path, monkeypatch)
     try:
         project = _pick_project(window, monkeypatch, tmp_path / "settings_project", create=True)
 
         def step() -> None:
             dialog = next(
-                (w for w in qt.topLevelWidgets() if isinstance(w, ui.SettingsDialog) and w.isVisible()),
+                (w for w in qt.topLevelWidgets() if isinstance(w, settings_ui.SettingsDialog) and w.isVisible()),
                 None,
             )
             assert dialog is not None
-            assert not dialog.goal_mode.isChecked()
-            dialog.goal_mode.setChecked(True)
+            dialog.chapter_concurrency.setValue(5)
             dialog.accept()
 
         assert window.settings_action.isVisible() and window.settings_action.isEnabled()
         QTimer.singleShot(0, step)
         window.settings_action.trigger()
-        assert project.setting("goal_mode") == "1"
-        assert window.machine.value("quick/goal_mode") == "1"
+        assert project.setting("chapter_concurrency") == "5"
+        assert window.machine.value("quick/chapter_concurrency") == "5"
 
-        reopened = ui.SettingsDialog(
+        reopened = settings_ui.SettingsDialog(
             window._MachineDefaults(window.machine),
             window.machine,
             window,
             log_root=tmp_path,
         )
         try:
-            reopened.section_nav.setCurrentRow(3)
             reopened.show()
             qt.processEvents()
-            assert reopened.goal_mode.isChecked()
-            assert reopened.goal_warning.isVisible()
+            assert reopened.chapter_concurrency.value() == 5
         finally:
             reopened.done(QDialog.DialogCode.Rejected)
     finally:
@@ -363,8 +359,6 @@ def test_goal_fixed_fallback_keeps_phase_reviews_and_consent_without_sample_appr
     (model_dir / "tokens.txt").write_text("a 1\n", encoding="utf-8")
     tts = local_tts.TtsConfig(engine="kokoro", python=Path(sys.executable), model=model_dir)
     assert set(voice_roles(project)) == {"narrator", "extra_male"}
-    project.set_setting("goal_mode", "1")
-    assert set(voice_roles(project)) == {"narrator", "extra_male"}
     project.set_setting("quick_import_state", "ready")
     project.set_setting("target_language", TARGET)
     project.set_setting("base_url", "http://127.0.0.1:8080/v1")
@@ -383,30 +377,20 @@ def test_goal_fixed_fallback_keeps_phase_reviews_and_consent_without_sample_appr
     try:
         assert "kiểm tra danh tính" in window.spans_table.item(1, 4).text()
         assert "giọng nam phụ" in window.spans_table.item(1, 4).toolTip()
-        window.task_combo.setCurrentIndex(window.task_combo.findData("translate"))
-        assert not window.approve_btn.isVisible()
-        assert window.run_all_btn.isEnabled()
+        assert window.resume_btn.isVisible() and window.resume_btn.isEnabled()
 
+        client = window._chat_client()
         monkeypatch.setattr(ui, "_ask", lambda _, msg: asks.append(msg) or False)
-        assert window._confirm_run(ui._RunScope("translate", TARGET, None)) is None
+        assert not window._require_consent(client)
         assert len(asks) == 1
         assert not project.has_consent("http://127.0.0.1:8080/v1")
-        assert not project.approved("translate", TARGET)
-        assert project.setting("skip_estimate", "0") == "0"
 
         asks.clear()
         monkeypatch.setattr(ui, "_ask", lambda _, msg: asks.append(msg) or True)
-        confirmed = window._confirm_run(ui._RunScope("translate", TARGET, None))
-        assert confirmed is not None and confirmed[0] is not None and confirmed[1] is None
+        assert window._require_consent(client)
         assert len(asks) == 1
         assert project.has_consent("http://127.0.0.1:8080/v1")
-        assert not project.approved("translate", TARGET)
-        assert project.setting("skip_estimate", "0") == "0"
 
-        asks.clear()
-        audio = window._confirm_run(ui._RunScope("audio", TARGET, None))
-        assert audio is not None and audio[0] is None and audio[1] is not None
-        assert asks == []
         with pytest.raises(ValueError):
             render_book(project, tts, lambda _: None, lambda: False)
         assert not project.audio_current(1, TARGET)
@@ -436,15 +420,14 @@ def test_goal_fixed_fallback_keeps_phase_reviews_and_consent_without_sample_appr
         assert not reopened.approved("audio", TARGET)
 
 
-@pytest.mark.parametrize('goal', [False, True])
 @pytest.mark.parametrize('source_format', ['epub', 'pdf'])
 def test_imported_book_waits_for_start_and_each_phase_for_approval(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_format: str, goal: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_format: str,
 ) -> None:
     qt = _qt()
     monkeypatch.setattr(ui, "_warn", lambda *_: None)
     monkeypatch.setattr(ui, "_info", lambda *_: None)
-    monkeypatch.setattr(ui, "_ask", lambda *_: pytest.fail("Pre-authorized GOAL quick flow must not prompt"))
+    monkeypatch.setattr(ui, "_ask", lambda *_: pytest.fail("Pre-authorized studio flow must not prompt"))
 
     model_dir = tmp_path / "model"
     model_dir.mkdir()
@@ -467,7 +450,6 @@ def test_imported_book_waits_for_start_and_each_phase_for_approval(
     kinds = _install_fake_pipeline(monkeypatch)
 
     window = _isolated_window(tmp_path, monkeypatch)
-    window.machine.setValue("quick/goal_mode", "1" if goal else "0")
     window.machine.setValue("quick/base_url", "http://127.0.0.1:8080/v1")
     window.machine.setValue("quick/model", "fixture")
     window.machine.setValue("tts/engine", "kokoro")
@@ -484,7 +466,7 @@ def test_imported_book_waits_for_start_and_each_phase_for_approval(
         window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == "review")
         assert window.project is project
-        assert project.setting("goal_mode") == ("1" if goal else "0")
+        assert project.setting("conversion_mode", "edit") == "edit"
         assert project.setting("quick_voice_approved") != "1"
         assert [c.id for c in project.chapters()] == [1, 2]
         assert kinds.count("prescan") == 1 and kinds.count("script") == 2 and "reconcile" not in kinds
@@ -495,10 +477,10 @@ def test_imported_book_waits_for_start_and_each_phase_for_approval(
         assert workflow.phase_state(project, 1, engine="kokoro") == "done"
         assert workflow.phase_state(project, 2, engine="kokoro") == "pending"
         assert window.tabs.currentWidget() is window.cast_tab
-        assert window.approve_render_btn.isVisible() and window.approve_render_btn.isEnabled()
+        assert window.resume_btn.isVisible() and window.resume_btn.isEnabled()
 
         prepared_calls = list(kinds)
-        window.approve_render_btn.click()
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == "translation_review")
         assert kinds == prepared_calls
         assert workflow.phase_state(project, 1, engine="kokoro") == "approved"
@@ -506,10 +488,10 @@ def test_imported_book_waits_for_start_and_each_phase_for_approval(
         for cid in (1, 2):
             assert project.status(cid, "translate", TARGET) == "done"
             assert not project.audio_current(cid, TARGET)
-        assert window.phase_combo.currentData() == 2
-        assert window.approve_phase_btn.isEnabled()
+        assert window.phase_nav.currentIndex() == 1
+        assert window.resume_btn.isEnabled()
 
-        window.approve_phase_btn.click()
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == "audio_review")
         assert workflow.phase_state(project, 2, engine="kokoro") == "approved"
         assert workflow.phase_state(project, 3, engine="kokoro") == "done"
@@ -518,10 +500,10 @@ def test_imported_book_waits_for_start_and_each_phase_for_approval(
             assert project.audio_current(cid, TARGET)
         assert (project.root / ui.EXPORT_NAME).is_file()
         assert window.tabs.currentWidget() is window.export_tab
-        assert window.phase_combo.currentData() == 3
-        assert window.approve_phase_btn.isEnabled()
+        assert window.phase_nav.currentIndex() == 2
+        assert window.resume_btn.isEnabled()
 
-        window.approve_phase_btn.click()
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == "finished")
         assert workflow.phase_state(project, 3, engine="kokoro") == "approved"
 
@@ -590,14 +572,14 @@ def test_goal_quick_epub_requests_consent_once_when_ungranted(
         _wait_until(qt, window, lambda: window._quick_action == "review")
         assert len(asks) == 1
         assert window.project.has_consent("http://127.0.0.1:8080/v1")
-        assert window.approve_render_btn.isVisible() and window.approve_render_btn.isEnabled()
-        window.approve_render_btn.click()
+        assert window.resume_btn.isVisible() and window.resume_btn.isEnabled()
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == "translation_review")
-        assert window.approve_phase_btn.isEnabled()
-        window.approve_phase_btn.click()
+        assert window.resume_btn.isEnabled()
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == "audio_review")
-        assert window.approve_phase_btn.isEnabled()
-        window.approve_phase_btn.click()
+        assert window.resume_btn.isEnabled()
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == "finished")
         assert len(asks) == 1
         for cid in (1, 2):
@@ -609,13 +591,13 @@ def test_goal_quick_epub_requests_consent_once_when_ungranted(
         window.close()
 
 
-@pytest.mark.parametrize("quick", [False, True])
-@pytest.mark.parametrize("goal", [False, True])
+@pytest.mark.parametrize("mode", ["quick", "edit"])
 def test_settings_save_waits_for_explicit_start_with_or_without_consent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quick: bool, goal: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
     qt = _qt()
     monkeypatch.setattr(ui, "_warn", lambda _, message: pytest.fail(message))
+    monkeypatch.setattr(settings_ui, "_warn", lambda _, message: pytest.fail(message))
     monkeypatch.setattr(ui, "_ask", lambda *_: pytest.fail("Saving settings must not ask to start a request"))
     kinds = _install_fake_pipeline(monkeypatch)
     epub = _build_epub(tmp_path / "settings.epub", ["en"], [("One", "First."), ("Two", "Second.")])
@@ -625,9 +607,8 @@ def test_settings_save_waits_for_explicit_start_with_or_without_consent(
     project.set_setting("model", "fixture")
     project.set_setting("source_language", "en")
     project.set_setting("target_language", TARGET)
-    project.set_setting("skip_estimate", "1")
-    if quick:
-        project.set_setting("quick_import_state", "ready")
+    project.set_setting("conversion_mode", mode)
+    project.set_setting("quick_import_state", "ready")
     model = tmp_path / "model"
     model.mkdir()
     (model / "tokens.txt").write_text("a 1\n", encoding="utf-8")
@@ -639,8 +620,7 @@ def test_settings_save_waits_for_explicit_start_with_or_without_consent(
     window.show()
 
     def save_settings() -> None:
-        dialog = next(w for w in qt.topLevelWidgets() if isinstance(w, ui.SettingsDialog) and w.isVisible())
-        dialog.goal_mode.setChecked(goal)
+        dialog = next(w for w in qt.topLevelWidgets() if isinstance(w, settings_ui.SettingsDialog) and w.isVisible())
         dialog.chapter_concurrency.setValue(2)
         dialog.accept()
 
@@ -652,28 +632,24 @@ def test_settings_save_waits_for_explicit_start_with_or_without_consent(
             window.settings_action.trigger()
             qt.processEvents()
             assert not window._busy() and kinds == []
-            assert project.setting("goal_mode") == ("1" if goal else "0")
             assert project.setting("chapter_concurrency") == "2"
             assert all(not project.spans(c.id) and not project.audio_current(c.id, TARGET) for c in project.chapters())
-        if quick:
-            assert window.resume_btn.isEnabled()
-            window.resume_btn.click()
-            _wait_until(qt, window, lambda: window._quick_action == "review")
-            expected_chapters = 2
+        assert window.resume_btn.isEnabled()
+        window.resume_btn.click()
+        if mode == "quick":
+            _wait_until(qt, window, lambda: window._quick_action == "finished")
         else:
-            window.task_combo.setCurrentIndex(window.task_combo.findData("analyze"))
-            (window.run_all_btn if goal else window.run_one_btn).click()
-            expected_chapters = 2 if goal else 1
-            _wait_until(qt, window, lambda: kinds.count("script") == expected_chapters)
-        assert kinds.count("script") == expected_chapters
-        assert all(project.status(c.id, "translate", TARGET) == "done" for c in project.chapters()[:expected_chapters])
-        assert all(not project.audio_current(c.id, TARGET) for c in project.chapters())
+            _wait_until(qt, window, lambda: window._quick_action == "review")
+        assert kinds.count("script") == 2
+        assert all(project.status(c.id, "translate", TARGET) == "done" for c in project.chapters())
+        if mode == "edit":
+            assert all(not project.audio_current(c.id, TARGET) for c in project.chapters())
     finally:
         window.close()
 
 
-@pytest.mark.parametrize("quick", [False, True])
-def test_opening_and_switching_unfinished_goal_projects_do_not_start_requests(tmp_path, monkeypatch, quick):
+@pytest.mark.parametrize("mode", ["edit", "quick"])
+def test_opening_and_switching_unfinished_goal_projects_do_not_start_requests(tmp_path, monkeypatch, mode):
     qt = _qt()
     kinds = _install_fake_pipeline(monkeypatch)
     monkeypatch.setattr(ui, "_ask", lambda *_: pytest.fail("Opening a project must not ask to start a request"))
@@ -683,13 +659,12 @@ def test_opening_and_switching_unfinished_goal_projects_do_not_start_requests(tm
     for root in roots:
         with Project(root, create=True) as project:
             project.append_volume(epub, [DraftChapter("One", "Unprocessed text.")])
-            project.set_setting("goal_mode", "1")
+            project.set_setting("conversion_mode", mode)
             project.set_setting("base_url", "http://127.0.0.1:8080/v1")
             project.set_setting("model", "fixture")
             project.set_setting("target_language", TARGET)
             project.allow_endpoint("http://127.0.0.1:8080/v1")
-            if quick:
-                project.set_setting("quick_import_state", "ready")
+            project.set_setting("quick_import_state", "ready")
     model = tmp_path / "model"
     model.mkdir()
     (model / "tokens.txt").write_text("a 1\n", encoding="utf-8")
@@ -706,7 +681,7 @@ def test_opening_and_switching_unfinished_goal_projects_do_not_start_requests(tm
         assert window.project.root == roots[1]
         assert kinds == [] and not window._busy()
         assert not window.project.spans(1) and not window.project.audio_current(1, TARGET)
-        assert (window.resume_btn if quick else window.run_all_btn).isEnabled()
+        assert window.resume_btn.isEnabled()
     finally:
         window.close()
 
@@ -722,7 +697,6 @@ def test_manual_import_and_chapter_edits_do_not_start_goal_requests(tmp_path, mo
     project = Project(tmp_path / "book", create=True)
     if action == "edit":
         project.import_book(source, [DraftChapter("Original", "Original chapter.")])
-    project.set_setting("goal_mode", "1")
     project.set_setting("base_url", "http://127.0.0.1:8080/v1")
     project.set_setting("model", "fixture")
     project.allow_endpoint("http://127.0.0.1:8080/v1")
@@ -732,7 +706,7 @@ def test_manual_import_and_chapter_edits_do_not_start_goal_requests(tmp_path, mo
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(source), ""))
 
     def save_chapters():
-        dialog = next(w for w in qt.topLevelWidgets() if isinstance(w, ui.ChapterDialog) and w.isVisible())
+        dialog = next(w for w in qt.topLevelWidgets() if isinstance(w, ChapterDialog) and w.isVisible())
         dialog.table.item(0, 1).setText("Saved title")
         dialog.accept()
 
@@ -743,7 +717,7 @@ def test_manual_import_and_chapter_edits_do_not_start_goal_requests(tmp_path, mo
         assert [c.title for c in project.chapters()] == ["Saved title"]
         assert kinds == [] and not window._busy()
         assert all(not project.spans(c.id) and not project.audio_current(c.id, TARGET) for c in project.chapters())
-        assert window.run_all_btn.isEnabled()
+        assert window.resume_btn.isEnabled()
     finally:
         window.close()
 
@@ -825,7 +799,8 @@ def test_quick_and_goal_retry_chapter_and_reopen_keep_explicit_phase_reviews(
         qt.processEvents()
         assert reopened._quick_action == "review"
         assert calls == []
-        assert reopened.phase_combo.currentData() == 1
+        assert reopened.phase_nav.currentIndex() == 0
+        reopened.tabs.setCurrentIndex(0)
         reopened.resume_btn.click()
         _wait_until(qt, reopened, lambda: not reopened._busy())
         assert reopened._quick_action == "review"
@@ -856,12 +831,12 @@ def test_quick_and_goal_retry_chapter_and_reopen_keep_explicit_phase_reviews(
         assert sorted(text for kind, text in calls if kind == "script") == sorted(
             chapter.text for chapter in reopened.project.chapters())
 
-        assert reopened.approve_render_btn.isVisible() and reopened.approve_render_btn.isEnabled()
+        assert reopened.resume_btn.isVisible() and reopened.resume_btn.isEnabled()
         retry_calls = list(calls)
-        reopened.approve_render_btn.click()
+        reopened.resume_btn.click()
         _wait_until(qt, reopened, lambda: reopened._quick_action == "translation_review")
         assert calls == retry_calls
-        assert reopened.phase_combo.currentData() == 2
+        assert reopened.phase_nav.currentIndex() == 1
         assert not reopened.project.audio_current(1, TARGET) and not reopened.project.audio_current(2, TARGET)
     finally:
         reopened.close()
@@ -874,6 +849,7 @@ def test_quick_and_goal_retry_chapter_and_reopen_keep_explicit_phase_reviews(
         assert reopened2._quick_action == "translation_review"
         assert calls == []
         assert not reopened2.project.audio_current(1, TARGET)
+        reopened2.tabs.setCurrentWidget(reopened2.cast_tab)
         reopened2.resume_btn.click()
         qt.processEvents()
         assert reopened2.tabs.currentIndex() == 0
@@ -893,13 +869,13 @@ def test_quick_and_goal_retry_chapter_and_reopen_keep_explicit_phase_reviews(
         assert not any(kind in {"prescan", "reconcile"} for kind, _ in calls)
         assert not reopened2.project.audio_current(1, TARGET) and not reopened2.project.audio_current(2, TARGET)
 
-        assert reopened2.approve_phase_btn.isEnabled()
-        reopened2.approve_phase_btn.click()
+        assert reopened2.resume_btn.isEnabled()
+        reopened2.resume_btn.click()
         _wait_until(qt, reopened2, lambda: reopened2._quick_action == "audio_review")
-        assert reopened2.phase_combo.currentData() == 3
+        assert reopened2.phase_nav.currentIndex() == 2
         assert reopened2.project.audio_current(1, TARGET) and reopened2.project.audio_current(2, TARGET)
-        assert reopened2.approve_phase_btn.isEnabled()
-        reopened2.approve_phase_btn.click()
+        assert reopened2.resume_btn.isEnabled()
+        reopened2.resume_btn.click()
         _wait_until(qt, reopened2, lambda: reopened2._quick_action == "finished")
         assert workflow.phase_state(reopened2.project, 3, engine="kokoro") == "approved"
         assert not warnings
@@ -941,28 +917,8 @@ class _DummyTtsSession:
         output.write_bytes(b"RIFFfakewav")
 
 
-def test_manual_chapter_estimate_discloses_whole_volume_prescan(tmp_path, monkeypatch):
-    _qt()
-    epub = _build_epub(tmp_path / 'estimate.epub', ['en'], [('One', 'First.'), ('Two', 'Second.')])
-    project = Project(tmp_path / 'book', create=True)
-    project.append_volume(epub, [DraftChapter('One', 'First.'), DraftChapter('Two', 'Second.')])
-    project.set_setting('base_url', 'http://127.0.0.1:8080/v1')
-    project.set_setting('model', 'fixture')
-    project.allow_endpoint('http://127.0.0.1:8080/v1')
-    window = _isolated_window(tmp_path, monkeypatch)
-    window._set_project(project)
-    asks = []
-    monkeypatch.setattr(ui, '_ask', lambda _, message: asks.append(message) or False)
-    try:
-        assert window._confirm_run(ui._RunScope('analyze', '', 2)) is None
-        assert len(asks) == 1
-        assert 'Pre-scan' in asks[0] and 'toàn bộ 1 tập' in asks[0] and '13 ký tự' in asks[0]
-    finally:
-        window.close()
-
-
-@pytest.mark.parametrize('goal', [False, True])
-def test_skip_chapter_preserves_results_and_selection_across_reopen_and_versions(tmp_path, monkeypatch, goal):
+@pytest.mark.parametrize('mode', ['edit', 'quick'])
+def test_skip_chapter_preserves_results_and_selection_across_reopen_and_versions(tmp_path, monkeypatch, mode):
     from story_audiobook import project_runs, volume_prescan
     from story_audiobook.store import AnalysisSpan
 
@@ -972,7 +928,7 @@ def test_skip_chapter_preserves_results_and_selection_across_reopen_and_versions
     project = Project(root, create=True)
     volume = project.append_volume(epub, [DraftChapter('Story', 'Alice waited.'), DraftChapter('Postscript', 'My thanks.')])
     project.set_setting('quick_import_state', 'ready')
-    project.set_setting('goal_mode', '1' if goal else '0')
+    project.set_setting('conversion_mode', mode)
     project.set_setting('target_language', 'vi')
     chapter = project.chapters()[1]
     project.apply_analysis(chapter.id, 0, len(chapter.text),
@@ -988,7 +944,6 @@ def test_skip_chapter_preserves_results_and_selection_across_reopen_and_versions
     window.chapters_list.setCurrentRow(1)
     calls = []
     monkeypatch.setattr(window, '_start_epub_prepare', lambda **kw: calls.append(kw))
-    monkeypatch.setattr(window, '_schedule_goal', lambda: calls.append('goal'))
     try:
         assert window.skip_chapter_btn.isEnabled()
         window.skip_chapter_btn.click()
@@ -996,7 +951,7 @@ def test_skip_chapter_preserves_results_and_selection_across_reopen_and_versions
         assert not window._current_chapter().included
         assert '[Bỏ qua]' in window.chapters_list.currentItem().text()
         assert window.skip_chapter_btn.text() == 'Chọn lại chương'
-        assert not window.run_one_btn.isEnabled() and not window.retry_chapter_btn.isEnabled()
+        assert not window.retry_chapter_btn.isEnabled()
         assert [c.title for c in workflow.selected_chapters(project, volume)] == ['Story']
         assert [c['title'] for c in volume_prescan._scope(project, volume)[2]] == ['Story']
         assert project.spans(chapter.id, 'vi')[0].translation == 'Lời cảm ơn sửa tay'
@@ -1018,12 +973,12 @@ def test_skip_chapter_preserves_results_and_selection_across_reopen_and_versions
         window.skip_chapter_btn.click()
         assert window._current_chapter().included
         assert len(workflow.selected_chapters(project, volume)) == 2
-        window._worker = object()
-        window._update_controls()
-        assert not window.skip_chapter_btn.isEnabled()
-        window._toggle_chapter_included()
-        assert window._current_chapter().included
-        window._worker = None
+        with monkeypatch.context() as busy:
+            busy.setattr(window, '_busy', lambda: True)
+            window._update_controls()
+            assert not window.skip_chapter_btn.isEnabled()
+            window._toggle_chapter_included()
+            assert window._current_chapter().included
         window._update_controls()
         window.skip_chapter_btn.click()
         window.chapters_list.setCurrentRow(0)
@@ -1033,5 +988,4 @@ def test_skip_chapter_preserves_results_and_selection_across_reopen_and_versions
         window.resume_btn.click()
         assert not calls
     finally:
-        window._worker = None
         window.close()

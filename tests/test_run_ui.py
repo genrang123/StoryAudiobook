@@ -37,6 +37,9 @@ def _picker(window):
 def _answer(button, yes=True):
     button.click()
     box = QApplication.activeModalWidget()
+    if button.text().startswith('Mở phiên bản'):
+        assert not isinstance(box, QMessageBox)
+        return
     assert isinstance(box, QMessageBox)
     assert box.defaultButton() == box.button(QMessageBox.StandardButton.No)
     box.button(QMessageBox.StandardButton.Yes if yes else QMessageBox.StandardButton.No).click()
@@ -51,9 +54,9 @@ def test_header_uses_selected_volume_without_resuming_on_browse(tmp_path, monkey
         project.db.execute("INSERT INTO work VALUES (1,'script','vi',0,'earlier-call','uncertain')")
     try:
         window.volume_combo.setCurrentIndex(0)
-        assert 'Gửi lại' in window.resume_btn.text()
+        assert 'gửi lại' in window.resume_btn.text().lower()
         window.volume_combo.setCurrentIndex(1)
-        assert 'Tiếp tục' in window.resume_btn.text() and 'tập 2' in window.resume_btn.text()
+        assert 'tập 2' in window.resume_btn.text()
         assert project.setting('quick_run_volume') == '' and not calls
         window.resume_btn.click()
         assert project.setting('quick_run_volume') == '2' and calls == [2]
@@ -91,17 +94,17 @@ def test_continue_processes_only_selected_run_and_does_not_export_incomplete_ser
             window.resume_btn.click()
         else:
             _answer(_picker(window).resume)
-        _wait_until(qt, window, lambda: window._quick_action == 'review' and window.approve_render_btn.isVisible())
+        _wait_until(qt, window, lambda: window._quick_action == 'review' and window.resume_btn.isVisible())
         assert calls.count('prescan') == 1 and calls.count('script') == 2 and 'reconcile' not in calls
         assert all(project.status(c.id, 'translate', 'vi') == 'done' for c in chapters[1:])
         assert workflow.phase_state(project, 2, 2, engine='kokoro') == 'pending'
         prepared_calls = list(calls)
-        window.approve_render_btn.click()
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == 'translation_review')
         assert calls == prepared_calls
-        window.approve_phase_btn.click()
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == 'audio_review')
-        window.approve_phase_btn.click()
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == 'finished')
         assert calls.count('prescan') == 1 and calls.count('script') == 2 and 'reconcile' not in calls
         assert not project.spans(chapters[0].id) and not project.audio_current(chapters[0].id, 'vi')

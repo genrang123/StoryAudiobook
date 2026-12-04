@@ -1631,3 +1631,23 @@ def test_truncated_failure_capture_retains_complete_redacted_output(monkeypatch,
     row = json.loads(log.read_text(encoding='utf-8'))
     assert (tmp_path / row['response_content_file']).read_text(encoding='utf-8') == content.replace('secret-token', '[REDACTED]')
     assert 'private output' not in str(row) and 'secret-token' not in str(row)
+
+
+def test_stream_envelope_handles_usage_only_null_delta_and_empty_data() -> None:
+    from story_audiobook.chat_client import RequestCapture, _stream_envelope
+
+    lines = [
+        b'data:\n\n',
+        b'data: ' + json.dumps({'choices': [{'index': 0, 'delta': {'content': '{"ok":'}}]}).encode() + b'\n\n',
+        b'data: ' + json.dumps({'choices': [{'index': 0, 'delta': None, 'finish_reason': 'stop'}]}).encode() + b'\n\n',
+        b'data: ' + json.dumps({'usage': {'prompt_tokens': 10, 'completion_tokens': 5}}).encode() + b'\n\n',
+        b'data: ' + json.dumps({'choices': None, 'usage': {'prompt_tokens': 10, 'completion_tokens': 7}}).encode() + b'\n\n',
+        b'data: ' + json.dumps({'choices': [{'index': 0, 'delta': {'content': 'true}'}}]}).encode() + b'\n\n',
+        b'data: [DONE]\n\n',
+    ]
+    capture = RequestCapture()
+    envelope = _stream_envelope(io.BytesIO(b''.join(lines)), bytearray(), capture, 0.0)  # type: ignore[arg-type]
+    assert envelope['choices'][0]['message']['content'] == '{"ok":true}'
+    assert envelope['choices'][0]['finish_reason'] == 'stop'
+    assert envelope['usage'] == {'prompt_tokens': 10, 'completion_tokens': 7}
+    assert capture.transport['done'] is True

@@ -378,3 +378,63 @@ def test_pdf_rejects_encrypted_malformed_and_textless_files(tmp_path: Path) -> N
 
     with pytest.raises(ValueError, match="encoding"):
         load_story(textless_path, encoding="utf-8")
+
+
+def test_epub_enforces_total_budget_across_nav_documents_and_dedups_nav(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from story_audiobook import importers
+
+    container_xml = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        b'<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+        b"</container>"
+    )
+    nav_xhtml = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+        b'<body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">Ch 1</a></li></ol></nav>'
+        + b"<!-- " + b"x" * 600 + b" --></body></html>"
+    )
+    ch1_xhtml = b'<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello world.</p></body></html>'
+
+    dedup_opf = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<package version="3.0" xmlns="http://www.idpf.org/2007/opf"><manifest>'
+        b'<item id="n1" href="nav1.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+        b'<item id="n2" href="nav1.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+        b'<item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+        b"</manifest><spine><itemref idref=\"c1\"/></spine></package>"
+    )
+    dedup_epub = tmp_path / "dedup.epub"
+    _write_epub(dedup_epub, [
+        ("META-INF/container.xml", container_xml),
+        ("content.opf", dedup_opf),
+        ("nav1.xhtml", nav_xhtml),
+        ("ch1.xhtml", ch1_xhtml),
+    ])
+
+    bomb_opf = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<package version="3.0" xmlns="http://www.idpf.org/2007/opf"><manifest>'
+        b'<item id="n1" href="nav1.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+        b'<item id="n2" href="nav2.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+        b'<item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+        b"</manifest><spine><itemref idref=\"c1\"/></spine></package>"
+    )
+    bomb_epub = tmp_path / "bomb.epub"
+    _write_epub(bomb_epub, [
+        ("META-INF/container.xml", container_xml),
+        ("content.opf", bomb_opf),
+        ("nav1.xhtml", nav_xhtml),
+        ("nav2.xhtml", nav_xhtml),
+        ("ch1.xhtml", ch1_xhtml),
+    ])
+
+    monkeypatch.setattr(importers, "_MAX_TOTAL_EPUB_BYTES", len(container_xml) + len(dedup_opf) + len(nav_xhtml) + len(ch1_xhtml) + 64)
+    chapters = load_story(dedup_epub)
+    assert len(chapters) == 1 and chapters[0].title == "Ch 1"
+
+    with pytest.raises(ValueError, match="exceeds safety limit"):
+        load_story(bomb_epub)

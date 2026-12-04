@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import re
 import sqlite3
@@ -66,15 +65,6 @@ class ImportRulesResult:
     skipped: tuple[tuple[str, str, str], ...]
 
 
-@contextmanager
-def _transaction(db: sqlite3.Connection) -> Generator[None, None, None]:
-    if db.in_transaction:
-        yield
-    else:
-        with db:
-            yield
-
-
 def _language_code(version: str) -> str:
     from .store import language_code
 
@@ -114,9 +104,13 @@ def _chapter_order(project: Project) -> dict[int, int]:
         'SELECT id FROM active_chapters ORDER BY volume_id,id'))}
 
 
+def chapter_order(project: Project) -> dict[int, int]:
+    return _chapter_order(project)
+
+
 def _match_rank(
     rule: AddressRule,
-    order: dict[int, int],
+    order: Mapping[int, int],
     chapter_id: int,
     start_offset: int,
     end_offset: int,
@@ -145,7 +139,7 @@ def _match_rank(
 
 
 def _pick_rule(
-    order: dict[int, int],
+    order: Mapping[int, int],
     candidates: Sequence[AddressRule],
     chapter_id: int,
     start_offset: int,
@@ -331,7 +325,7 @@ def set_listener(
             raise ValueError('Dùng loại "self" khi nhân vật tự nói với chính mình.')
         if not project.db.execute('SELECT 1 FROM characters WHERE id=?', (addressee_id,)).fetchone():
             raise ValueError('Nhân vật nghe không còn tồn tại.')
-    with _transaction(project.db):
+    with project.script_transaction():
         if (addressee_kind, addressee_id) == (old_kind, old_id):
             project.db.execute('UPDATE spans SET addressee_manual=1 WHERE id=?', (span_id,))
             return False
@@ -402,6 +396,31 @@ def list_address_rules(
     return [_row_to_rule(row) for row in rows]
 
 
+def resolve_rule_from_index(
+    order: Mapping[int, int],
+    rules_by_pair: Mapping[tuple[int, str, int | None], Sequence[AddressRule]],
+    speaker_id: int | None,
+    target_kind: str,
+    target_id: int | None,
+    chapter_id: int,
+    start_offset: int,
+    end_offset: int,
+) -> AddressRule | None:
+    if speaker_id is None or target_kind not in ADDRESSEE_KINDS:
+        return None
+    if target_kind == 'character' and target_id is None:
+        return None
+    if target_kind != 'character':
+        target_id = None
+    return _pick_rule(
+        order,
+        rules_by_pair.get((speaker_id, target_kind, target_id), ()),
+        chapter_id,
+        start_offset,
+        end_offset,
+    )
+
+
 def resolve_address_rule(
     project: Project,
     version: str,
@@ -457,7 +476,7 @@ def upsert_address_rule(
     if not clean_self and not clean_addr:
         raise ValueError('Cần nhập ít nhất một từ xưng hoặc gọi.')
 
-    with _transaction(project.db):
+    with project.script_transaction():
         existing = _find_slot_rule(
             project.db,
             version,
@@ -514,10 +533,10 @@ def upsert_address_rule(
 
 
 def delete_address_rule(project: Project, rule_id: int) -> bool:
-    rule = _rule_by_id(project.db, rule_id)
-    if rule is None:
-        return False
-    with _transaction(project.db):
+    with project.script_transaction():
+        rule = _rule_by_id(project.db, rule_id)
+        if rule is None:
+            return False
         candidates, before = _rule_impact(
             project, rule.version, rule.speaker_id, rule.target_kind, rule.target_id,
             scope=rule.scope, chapter_id=rule.chapter_id,
@@ -537,12 +556,12 @@ def delete_address_rule(project: Project, rule_id: int) -> bool:
 
 
 def set_rule_approved(project: Project, rule_id: int, approved: bool) -> AddressRule:
-    rule = _rule_by_id(project.db, rule_id)
-    if rule is None:
-        raise ValueError('Quy tắc xưng hô không tồn tại.')
-    if rule.approved == approved:
-        return rule
-    with _transaction(project.db):
+    with project.script_transaction():
+        rule = _rule_by_id(project.db, rule_id)
+        if rule is None:
+            raise ValueError('Quy tắc xưng hô không tồn tại.')
+        if rule.approved == approved:
+            return rule
         candidates, before = _rule_impact(
             project, rule.version, rule.speaker_id, rule.target_kind, rule.target_id,
             scope=rule.scope, chapter_id=rule.chapter_id,
@@ -626,7 +645,7 @@ def seed_default_rules(
 ) -> list[AddressRule]:
     version = _language_code(version)
     inserted: list[AddressRule] = []
-    with _transaction(project.db):
+    with project.script_transaction():
         for entry in entries:
             if len(entry) == 5:
                 speaker_id, target_kind, target_id, self_term, address_term = entry
@@ -738,14 +757,6 @@ def apply_address_rules(
     return payload
 
 
-def _word_present(text: str, term: str) -> bool:
-    clean = term.strip().casefold()
-    if not clean:
-        return False
-    pattern = r'(?<!\w)' + re.escape(clean) + r'(?!\w)'
-    return re.search(pattern, text.casefold()) is not None
-
-
 def review_address_drift(
     project: Project,
     version: str,
@@ -763,11 +774,23 @@ def review_address_drift(
         if rule.address_term:
             competing_addr.add(rule.address_term)
 
-    chapters = (
-        [c for c in project.chapters() if c.id == chapter_id]
-        if chapter_id is not None
-        else [c for c in project.chapters() if c.included]
-    )
+    sorted_self = sorted(competing_self)
+    sorted_addr = sorted(competing_addr)
+    word_patterns = {
+        term: re.compile(r'(?<!\w)' + re.escape(term.strip().casefold()) + r'(?!\w)')
+        for term in competing_self | competing_addr
+        if term.strip()
+    }
+
+    if chapter_id is not None:
+        chapter_ids = [
+            row[0] for row in project.db.execute('SELECT id FROM active_chapters WHERE id=?', (chapter_id,))
+        ]
+    else:
+        chapter_ids = [
+            row[0]
+            for row in project.db.execute('SELECT id FROM active_chapters WHERE included ORDER BY volume_id, id')
+        ]
     edited_spans = {
         span_id
         for (span_id,) in project.db.execute(
@@ -777,15 +800,15 @@ def review_address_drift(
     }
     findings: list[DriftItem] = []
     order = _chapter_order(project)
-    for chapter in chapters:
-        for span in project.spans(chapter.id, version):
+    for cid in chapter_ids:
+        for span in project.spans(cid, version):
             if span.role == 'narrator' or not span.text.strip() or not span.translation:
                 continue
             active = (
                 _pick_rule(
                     order,
                     rules_by_pair.get((span.character_id, span.addressee_kind, span.addressee_id), ()),
-                    chapter.id,
+                    cid,
                     span.start,
                     span.end,
                 )
@@ -794,17 +817,18 @@ def review_address_drift(
             )
             conflicts: list[str] = []
             if active is not None:
-                if active.self_term and not _word_present(span.translation, active.self_term):
-                    for term in sorted(competing_self):
-                        if term.casefold() != active.self_term.casefold() and _word_present(
-                            span.translation, term
-                        ):
+                folded = span.translation.casefold()
+                self_pat = word_patterns.get(active.self_term) if active.self_term else None
+                if active.self_term and (self_pat is None or self_pat.search(folded) is None):
+                    for term in sorted_self:
+                        pat = word_patterns.get(term)
+                        if term.casefold() != active.self_term.casefold() and pat is not None and pat.search(folded) is not None:
                             conflicts.append(term)
-                if active.address_term and not _word_present(span.translation, active.address_term):
-                    for term in sorted(competing_addr):
-                        if term.casefold() != active.address_term.casefold() and _word_present(
-                            span.translation, term
-                        ):
+                addr_pat = word_patterns.get(active.address_term) if active.address_term else None
+                if active.address_term and (addr_pat is None or addr_pat.search(folded) is None):
+                    for term in sorted_addr:
+                        pat = word_patterns.get(term)
+                        if term.casefold() != active.address_term.casefold() and pat is not None and pat.search(folded) is not None:
                             conflicts.append(term)
             if span.stale and conflicts:
                 reason = 'stale_and_conflict'
@@ -816,7 +840,7 @@ def review_address_drift(
                 continue
             findings.append(
                 DriftItem(
-                    chapter_id=chapter.id,
+                    chapter_id=cid,
                     span_id=span.id,
                     rule_id=active.id if active is not None else None,
                     reason=reason,
@@ -872,7 +896,7 @@ def import_default_rules(
 
     imported = 0
     skipped: list[tuple[str, str, str]] = []
-    with _transaction(project.db):
+    with project.script_transaction():
         for entry in items:
             speaker_name = str(entry.get('speaker', '')).strip()
             target_kind = str(entry.get('target_kind', 'character')).strip()

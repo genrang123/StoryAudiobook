@@ -6,26 +6,21 @@ import os
 import shutil
 import sqlite3
 import stat
-import sys
 import tempfile
-import threading
-from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from time import monotonic
-from typing import Callable, NoReturn, Protocol, Sequence, TypeGuard, TypeVar, cast
+from typing import Callable, NoReturn, Sequence, TypeGuard, TypeVar, cast
 from uuid import uuid4
-from urllib.parse import urlsplit
 
-from PySide6.QtCore import QPoint, QSettings, QSignalBlocker, QStandardPaths, Qt, QThread, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtCore import QPoint, QSettings, QSignalBlocker, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QDragEnterEvent, QDropEvent, QKeySequence, QResizeEvent, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
     QDialog,
     QDialogButtonBox,
-    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -33,24 +28,20 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QInputDialog,
     QLabel,
-    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
     QMenu,
-    QMessageBox,
     QSizePolicy,
-    QSpinBox,
     QSplitter,
     QStackedWidget,
-    QScrollArea,
     QStatusBar,
     QTreeWidget,
     QTreeWidgetItem,
     QStyleFactory,
-    QTableWidget,
     QTableWidgetItem,
     QTextEdit,
+    QTabBar,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -62,27 +53,33 @@ from qfluentwidgets import (
 )
 
 from . import workflow as _workflow
-from .backend import Runner, UncertainError
+from .backend import Runner
 from .chat_client import (
     ChatClient,
     ChatConfig,
     ChatError,
-    VALID_REASONING_EFFORTS,
     get_secret,
-    set_secret,
 )
-from .diagnostics import record_failure
-from . import legacy_runs, project_library, project_runs, volume_prescan
+from . import legacy_runs, project_library, project_runs
+from .audio_player import AudioPlayer
+from .error_dialog import ErrorDialog
 from .design import apply_design, filter_table, heading, search_field, style_table
 from .importers import DraftChapter, load_epub, load_story
-from .local_tts import TtsConfig, TtsSession, Voice, model_identity
+from .local_tts import (
+    TtsConfig, TtsSession, Voice, list_omnivoice_voices, load_cached_voices, model_identity, save_cached_voices,
+)
 from .run_ui import RunControlsMixin
 from .series_context import volume_summary
 from .script_pipeline import voice_role_for_span
 from .store import Chapter, Project, Span, language_code
 from .token_usage import UsageContext, record_usage, usage_totals
 from .usage_dialog import UsageDialog
-from .voice_policy import save_voice_policy, voice_policy
+from .voice_policy import voice_policy
+from .chapter_dialog import ChapterDialog
+from .identity_review import IdentityReviewDialog
+from .settings_dialog import SettingsDialog
+from .tasks import TaskController, TaskOutcome
+from .ui_common import _ask, _info, _sample_text, _set_table_row, _table_item, _warn
 from .voice_selection import has_uncertain_voice
 from .workflow import (
     EXPORT_NAME as EXPORT_NAME,
@@ -114,18 +111,9 @@ _STATUS_LABELS = {
     "uncertain": "chưa rõ",
 }
 _KINDS = {"analyze": "Dịch và phân vai", "translate": "Cập nhật bản dịch", "audio": "Tạo audio"}
-_SAMPLES = {
-    "vi": "Xin chào, đây là câu mẫu để kiểm tra giọng đọc.",
-    "zh": "你好，这是用于检查朗读声音的示例句子。",
-}
 
 _Progress = Callable[[str], None]
 _Result = TypeVar('_Result')
-
-
-class _SettingsSource(Protocol):
-    def setting(self, name: str, default: str = '') -> str: ...
-    def set_setting(self, name: str, value: str) -> None: ...
 
 
 def _is_string_list(value: object) -> TypeGuard[list[str]]:
@@ -133,28 +121,6 @@ def _is_string_list(value: object) -> TypeGuard[list[str]]:
         return False
     items = cast(Sequence[object], value)
     return all(isinstance(item, str) for item in items)
-
-
-@dataclass(frozen=True)
-class _RunScope:
-    kind: str
-    version: str
-    chapter_id: int | None
-
-
-def _set_table_row(table: QTableWidget, row: int, values: tuple[str, ...]) -> None:
-    for col, value in enumerate(values):
-        item = table.item(row, col)
-        if item is None:
-            table.setItem(row, col, QTableWidgetItem(value))
-        elif item.text() != value:
-            item.setText(value)
-
-
-def _table_item(table: QTableWidget, row: int, column: int) -> QTableWidgetItem:
-    item = table.item(row, column)
-    assert item is not None
-    return item
 
 
 def _set_combo_items(combo: QComboBox, entries: Sequence[tuple[str, object]]) -> None:
@@ -195,974 +161,10 @@ def _set_list_items(widget: QListWidget, entries: list[tuple[object, str, str]])
     widget.verticalScrollBar().setValue(scroll)
 
 
-def _info(parent: QWidget, text: str) -> None:
-    QMessageBox.information(parent, "StoryAudiobook", text)
-
-
-def _warn(parent: QWidget, text: str) -> None:
-    QMessageBox.warning(parent, "StoryAudiobook", text)
-
-
-def _ask(parent: QWidget, text: str) -> bool:
-    answer = QMessageBox.question(
-        parent,
-        "StoryAudiobook",
-        text,
-        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        QMessageBox.StandardButton.No,
-    )
-    return answer == QMessageBox.StandardButton.Yes
-
-
-def _sample_text(language: str) -> str:
-    base = language.strip().lower().replace("_", "-").split("-")[0]
-    return _SAMPLES.get(base, "Hello, this is a sample sentence for the voice.")
-
-
-class Worker(QThread):
-    """One background project operation; reports through queued signals."""
-
-    progress = Signal(str)
-    finished_ok = Signal(object)
-    failed = Signal(str, bool)
-
-    def __init__(self, job: Callable[[_Progress], object], parent: QWidget, *, log_root: Path, stage: str) -> None:
-        super().__init__(parent)
-        self._job = job
-        self._log_root = log_root
-        self._stage = stage
-
-    def run(self) -> None:
-        started = monotonic()
-        try:
-            self.finished_ok.emit(self._job(self.progress.emit))
-        except PausedError as exc:
-            self.finished_ok.emit(exc)
-        except UncertainError as exc:
-            self.failed.emit(str(exc), True)
-        except Exception as exc:  # noqa: BLE001 - surfaced to the user as a dialog
-            path = record_failure(self._log_root, exc, stage=self._stage, started=started)
-            message = str(exc) or exc.__class__.__name__
-            if path is None:
-                message += "\nKhông ghi được tệp log lỗi."
-            elif str(path) not in message:
-                message += f"\nLog: {path}"
-            self.failed.emit(message, False)
-
-
-class ChapterDialog(QDialog):
-    """Edit chapter titles and inclusion before analysis starts."""
-
-    def __init__(self, chapters: list[DraftChapter], parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Chia chương")
-        self.resize(780, 560)
-        self.table = QTableWidget(len(chapters), 3)
-        self.table.setHorizontalHeaderLabels(["Giữ", "Tiêu đề", "Ký tự"])
-        self.table.verticalHeader().setVisible(False)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.preview = PlainTextEdit()
-        self.preview.setReadOnly(True)
-        self.preview.setPlaceholderText("Chọn một dòng để xem nguyên văn.")
-        edit_row = QHBoxLayout()
-        self.split_btn = PushButton("Tách tại vị trí con trỏ")
-        self.merge_next_btn = PushButton("Gộp với phần dưới")
-        self.split_btn.clicked.connect(self._split_at_cursor)
-        self.merge_next_btn.clicked.connect(self._merge_next)
-        edit_row.addWidget(self.split_btn)
-        edit_row.addWidget(self.merge_next_btn)
-        edit_row.addStretch(1)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Lưu")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Hủy")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        splitter.addWidget(self.table)
-        splitter.addWidget(self.preview)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Bỏ chọn phần không đọc. Sửa tiêu đề, tách hoặc gộp trước khi phân tích."))
-        layout.addLayout(edit_row)
-        layout.addWidget(splitter, 1)
-        layout.addWidget(buttons)
-        self._rebuild_rows(chapters)
-        self.table.currentCellChanged.connect(self._show_preview)
-
-    def _rebuild_rows(self, chapters: list[DraftChapter], select_row: int = 0) -> None:
-        self._texts = [chapter.text for chapter in chapters]
-        self.table.setRowCount(len(chapters))
-        for row, chapter in enumerate(chapters):
-            keep = QTableWidgetItem()
-            keep.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
-                          | Qt.ItemFlag.ItemIsSelectable)
-            keep.setCheckState(Qt.CheckState.Checked if chapter.included else Qt.CheckState.Unchecked)
-            self.table.setItem(row, 0, keep)
-            self.table.setItem(row, 1, QTableWidgetItem(chapter.title))
-            count = QTableWidgetItem(f"{len(chapter.text):,}".replace(",", "."))
-            count.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-            self.table.setItem(row, 2, count)
-        if chapters:
-            row = max(0, min(select_row, len(chapters) - 1))
-            self.table.setCurrentCell(row, 1)
-            self._show_preview(row)
-
-    def _split_at_cursor(self) -> None:
-        row = self.table.currentRow()
-        if not (0 <= row < len(self._texts)):
-            return
-        full = self._texts[row]
-        preview_text = self.preview.toPlainText()
-        u16_pos = self.preview.textCursor().position()
-        if len(full) > len(preview_text) and u16_pos >= len(preview_text.encode("utf-16-le")) // 2:
-            _warn(self, "Đoạn quá dài so với khung xem trước; chỉ tách được trong phần đang hiển thị.")
-            return
-        pos = len(preview_text.encode("utf-16-le")[: u16_pos * 2].decode("utf-16-le"))
-        first, second = full[:pos].rstrip(), full[pos:].lstrip()
-        if not first or not second:
-            _warn(self, "Đặt con trỏ vào giữa nội dung chương để tách.")
-            return
-        chapters = self.values()
-        cur = chapters[row]
-        chapters[row : row + 1] = [
-            DraftChapter(f"{cur.title} (1)", first, cur.included),
-            DraftChapter(f"{cur.title} (2)", second, cur.included),
-        ]
-        self._rebuild_rows(chapters, row + 1)
-
-    def _merge_next(self) -> None:
-        row = self.table.currentRow()
-        chapters = self.values()
-        if not (0 <= row < len(chapters) - 1):
-            return
-        cur, nxt = chapters[row], chapters[row + 1]
-        chapters[row : row + 2] = [
-            DraftChapter(cur.title, f"{cur.text}\n\n{nxt.text}", cur.included or nxt.included)
-        ]
-        self._rebuild_rows(chapters, row)
-    def _show_preview(self, row: int, *_args: int) -> None:
-        if 0 <= row < len(self._texts):
-            self.preview.setPlainText(self._texts[row][:20000])
-
-    def values(self) -> list[DraftChapter]:
-        chapters: list[DraftChapter] = []
-        for row, text in enumerate(self._texts):
-            keep = self.table.item(row, 0)
-            title = self.table.item(row, 1)
-            if keep is None or title is None:
-                continue
-            chapters.append(DraftChapter(
-                title=title.text().strip() or f"Phần {row + 1}", text=text,
-                included=keep.checkState() == Qt.CheckState.Checked,
-            ))
-        return chapters
-
-    def accept(self) -> None:
-        chapters = self.values()
-        if not any(chapter.included and chapter.text.strip() for chapter in chapters):
-            _warn(self, "Cần ít nhất một phần có nội dung được chọn.")
-            return
-        super().accept()
-
-
 def _is_address_review(exc: object) -> bool:
     cls = getattr(_workflow, "AddressReviewRequired", None)
     return isinstance(exc, PausedError) and cls is not None and isinstance(exc, cls)
 
-
-def _requeue_stale_translations(project: Project) -> None:
-    with project.db:
-        project.db.execute(
-            """UPDATE chapter_runs SET state='pending'
-               WHERE chapter IN (SELECT id FROM active_chapters)
-               AND kind='translate' AND version=? AND state='done' AND EXISTS (
-                   SELECT 1 FROM spans s
-                   JOIN translations t ON t.span = s.id AND t.language = chapter_runs.version
-                   WHERE s.chapter = chapter_runs.chapter AND t.stale = 1 AND t.edited IS NULL
-               )""",
-            (TARGET,),
-        )
-
-
-def _character_context_lines(project: Project, character_id: int, limit: int = 8) -> tuple[int, list[str]]:
-    total = 0
-    lines: list[str] = []
-    for chapter in project.chapters():
-        if not chapter.included or not chapter.text.strip():
-            continue
-        text = chapter.text
-        for span in project.spans(chapter.id):
-            if span.character_id != character_id or not span.text.strip():
-                continue
-            total += 1
-            if len(lines) >= limit:
-                continue
-            lo = text.rfind("\n", 0, span.start) + 1
-            hi = text.find("\n", span.end)
-            if hi < 0:
-                hi = len(text)
-            excerpt = " ".join(text[lo:hi].split())
-            if len(excerpt) > 220:
-                clip_lo = max(lo, span.start - 80)
-                clip_hi = min(hi, span.end + 80)
-                excerpt = ("…" if clip_lo > lo else "") + " ".join(text[clip_lo:clip_hi].split()) + (
-                    "…" if clip_hi < hi else ""
-                )
-            lines.append(f"[{chapter.title}] {excerpt}")
-    return total, lines
-
-
-class IdentityReviewDialog(QDialog):
-    """Review proposed character merges on demand."""
-
-    def __init__(
-        self,
-        project: Project,
-        *,
-        on_open_address: Callable[[], bool] | None = None,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.project = project
-        self._on_open_address = on_open_address
-        self._current_pair: tuple[int, int] | None = None
-        self.setWindowTitle("Xem gợi ý gộp nhân vật")
-        self.resize(860, 520)
-
-        layout = QVBoxLayout(self)
-        self.pair_status_lbl = QLabel()
-        self.pair_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.pair_status_lbl)
-
-        split = QHBoxLayout()
-        left_box = QVBoxLayout()
-        self.source_title = QLabel()
-        self.source_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.source_title.setWordWrap(True)
-        self.source_context = PlainTextEdit()
-        self.source_context.setReadOnly(True)
-        left_box.addWidget(self.source_title)
-        left_box.addWidget(self.source_context, 1)
-
-        right_box = QVBoxLayout()
-        self.target_title = QLabel()
-        self.target_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.target_title.setWordWrap(True)
-        self.target_context = PlainTextEdit()
-        self.target_context.setReadOnly(True)
-        right_box.addWidget(self.target_title)
-        right_box.addWidget(self.target_context, 1)
-
-        split.addLayout(left_box, 1)
-        split.addLayout(right_box, 1)
-        layout.addLayout(split, 1)
-
-        buttons = QHBoxLayout()
-        self.merge_btn = PushButton("Gộp thành một nhân vật")
-        self.separate_btn = PushButton("Giữ riêng")
-        self.address_btn = PushButton("Xưng hô theo người nghe…")
-        self.cancel_btn = PushButton("Đóng")
-        self.merge_btn.clicked.connect(self._merge_current)
-        self.separate_btn.clicked.connect(self._keep_separate)
-        self.address_btn.clicked.connect(self._open_address)
-        self.cancel_btn.clicked.connect(self.reject)
-        self.address_btn.setVisible(on_open_address is not None)
-        buttons.addWidget(self.merge_btn)
-        buttons.addWidget(self.separate_btn)
-        buttons.addStretch(1)
-        buttons.addWidget(self.address_btn)
-        buttons.addWidget(self.cancel_btn)
-        layout.addLayout(buttons)
-        self._show_current_pair()
-
-    def _show_current_pair(self) -> None:
-        pairs = self.project.pending_identity_pairs()
-        if not pairs:
-            self._current_pair = None
-            self.accept()
-            return
-        source, target = pairs[0]
-        self._current_pair = (source, target)
-        chars = {cid: (name, aliases) for cid, name, aliases in self.project.characters()}
-        src_name, src_aliases = chars.get(source, (f"#{source}", ""))
-        dst_name, dst_aliases = chars.get(target, (f"#{target}", ""))
-        src_count, src_lines = _character_context_lines(self.project, source)
-        dst_count, dst_lines = _character_context_lines(self.project, target)
-        self.pair_status_lbl.setText(f"Còn {len(pairs)} cặp được đề xuất.")
-        self.source_title.setText(
-            f"ID {source}: {src_name}"
-            + (f" (bí danh: {src_aliases})" if src_aliases else "")
-            + f" · {src_count} đoạn"
-        )
-        self.target_title.setText(
-            f"ID {target}: {dst_name}"
-            + (f" (bí danh: {dst_aliases})" if dst_aliases else "")
-            + f" · {dst_count} đoạn"
-        )
-        self.source_context.setPlainText("\n\n".join(src_lines) if src_lines else "(Không có đoạn thoại mẫu)")
-        self.target_context.setPlainText("\n\n".join(dst_lines) if dst_lines else "(Không có đoạn thoại mẫu)")
-
-    def _merge_current(self) -> None:
-        if self._current_pair is None:
-            return
-        source, target = self._current_pair
-        try:
-            self.project.merge_characters(source, target)
-        except ValueError as exc:
-            _warn(self, str(exc))
-            return
-        _requeue_stale_translations(self.project)
-        self._show_current_pair()
-
-    def _keep_separate(self) -> None:
-        if self._current_pair is None:
-            return
-        source, target = self._current_pair
-        try:
-            self.project.reject_merge_suggestion(source, target)
-        except ValueError as exc:
-            _warn(self, str(exc))
-            return
-        self._show_current_pair()
-
-    def _open_address(self) -> None:
-        if self._on_open_address is not None:
-            self._on_open_address()
-            self._show_current_pair()
-
-class SettingsDialog(QDialog):
-    """Per-project provider settings plus per-machine TTS paths."""
-
-    usage_received = Signal(str, object, object, object)
-
-    def __init__(
-        self, project: _SettingsSource, machine: QSettings, parent: QWidget, *, log_root: Path,
-        omni_voice_dir: Path | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.project = project
-        self.machine = machine
-        self._log_root = log_root
-        self._omni_voice_dir = omni_voice_dir
-        self._tts_profiles: dict[str, dict[str, str]] = {}
-        self._tts_engine = ""
-        self._workers: list[Worker] = []
-        self._voice_catalogs: dict[tuple[str, str], list[Voice]] = {}
-        self._voice_configs: dict[tuple[str, str], TtsConfig] = {}
-        self.voice_policy_drafts: dict[tuple[str, str], tuple[set[str], bool]] = {}
-        self._voice_catalog_scope: tuple[str, str] | None = None
-        self.setWindowTitle("Cài đặt")
-        apply_design()
-        self.resize(900, 640)
-        self.setMinimumSize(720, 480)
-
-        self.url = LineEdit()
-        self.url.setText(project.setting("base_url"))
-        self.url.setPlaceholderText("http://127.0.0.1:8080/v1")
-        self.model = LineEdit()
-        self.model.setText(project.setting("model"))
-        self.reasoning_effort = QComboBox()
-        self.reasoning_effort.addItems(VALID_REASONING_EFFORTS)
-        self.reasoning_effort.setCurrentText(project.setting("reasoning_effort", "medium"))
-        self.reasoning_effort.setAccessibleName("Mức reasoning của model")
-        self.reasoning_effort.setToolTip("Mức suy luận của model. high có thể dùng nhiều token và lâu hơn low.")
-        self.mode = QComboBox()
-        self.mode.addItems(["prompt", "json_schema"])
-        self.mode.setCurrentText(project.setting("mode", "prompt"))
-        self.streaming = CheckBox("Bật streaming")
-        try:
-            default_streaming = urlsplit(self.url.text()).hostname == '9router.sondoan.dev'
-        except ValueError:
-            default_streaming = False
-        self.streaming.setChecked(project.setting("streaming", "1" if default_streaming else "0") == "1")
-        self.streaming.setToolTip(
-            "Nhận phản hồi từng phần qua SSE. Tắt nếu máy chủ không hỗ trợ streaming. "
-            "App vẫn chờ đủ phản hồi và kiểm tra JSON trước khi lưu."
-        )
-        self.chapter_concurrency = QSpinBox()
-        self.chapter_concurrency.setRange(1, 8)
-        try:
-            concurrency = int(project.setting("chapter_concurrency", "3"))
-        except ValueError:
-            concurrency = 3
-        self.chapter_concurrency.setValue(concurrency)
-        self.chapter_concurrency.setToolTip(
-            "Chỉ dịch song song sau khi pre-scan toàn tập hoàn tất. Mỗi chương vẫn xử lý chunk tuần tự. "
-            "Giảm xuống 1 nếu máy chủ giới hạn tốc độ."
-        )
-        self.key = LineEdit()
-        self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key.setPlaceholderText("Nhập khóa mới; để trống giữ khóa đã lưu")
-        self.clear_key = CheckBox("Xóa khóa đã lưu cho địa chỉ này")
-        self.test_btn = PushButton("Thử kết nối")
-        self.test_btn.clicked.connect(self._probe_chat)
-
-        chat_form = QFormLayout()
-        chat_form.addRow("Base URL", self.url)
-        chat_form.addRow("Model", self.model)
-        chat_form.addRow("Mức reasoning", self.reasoning_effort)
-        chat_form.addRow("Chế độ JSON", self.mode)
-        chat_form.addRow("", self.streaming)
-        chat_form.addRow("Số chương đồng thời", self.chapter_concurrency)
-        chat_form.addRow("API key", self.key)
-        chat_form.addRow("", self.clear_key)
-        chat_form.addRow("", self.test_btn)
-        chat_group = QGroupBox("Máy chủ /chat/completions")
-        chat_group.setLayout(chat_form)
-
-        self.engine = QComboBox()
-        self.engine.addItems(["vieneu", "kokoro", "omnivoice"])
-        self.engine.setCurrentText(str(machine.value("tts/engine", "vieneu")))
-        self.python = LineEdit()
-        self.python.setPlaceholderText("Chưa tìm thấy Python; bấm Chọn…")
-        self.model_dir = LineEdit()
-        self.model_dir.setPlaceholderText("Chưa tìm thấy model; bấm Chọn…")
-        self.hf_cache = LineEdit()
-        self.device = QComboBox()
-        self.device.addItems(["cpu", "cuda"])
-        self.device.setToolTip("Cấu hình mới mặc định dùng CPU. Chọn CUDA nếu máy và runtime hỗ trợ.")
-        self.tts_btn = PushButton("Nạp model và nghe mẫu")
-        self.tts_btn.clicked.connect(self._probe_tts)
-
-        tts_form = QFormLayout()
-        tts_form.addRow("Engine", self.engine)
-        tts_form.addRow("Python của model", self._path_row(self.python, False))
-        tts_form.addRow("Thư mục model", self._path_row(self.model_dir, True))
-        self.hf_cache_row = self._path_row(self.hf_cache, True)
-        tts_form.addRow("HF cache (VieNeu)", self.hf_cache_row)
-        tts_form.addRow("Thiết bị", self.device)
-        tts_form.addRow("", self.tts_btn)
-        tts_hint = QLabel(
-            "Đổi engine để tự điền đường dẫn và dùng lại cấu hình riêng. "
-            "Nếu chưa có runtime, bấm Chọn… một lần. Chỉ áp dụng khi bấm Lưu."
-        )
-        tts_hint.setWordWrap(True)
-        tts_form.addRow(tts_hint)
-        self._switch_tts_engine(self.engine.currentText())
-        self.engine.currentTextChanged.connect(self._switch_tts_engine)
-        tts_group = QGroupBox("Model đọc offline trên máy này")
-        tts_group.setLayout(tts_form)
-
-        self.source = QComboBox()
-        self.source.setEditable(True)
-        self.source.addItems(["en", "zh", "vi"])
-        self.source.setCurrentText(project.setting("source_language", "en"))
-        self.target = LineEdit()
-        self.target.setText(project.setting("target_language", "vi"))
-        self.skip = CheckBox("Bỏ qua xác nhận dự toán cho dự án này")
-        self.skip.setChecked(project.setting("skip_estimate", "0") == "1")
-        self.goal_mode = CheckBox("GOAL: xử lý tất cả các chương đã chọn khi bấm Chạy")
-        self.goal_mode.setChecked(project.setting("goal_mode", "0") == "1")
-        self.goal_warning = QLabel(
-            "Chỉ bắt đầu khi bấm Chạy hoặc Tiếp tục. EPUB/PDF được pre-scan toàn tập trước khi dịch song song. "
-            "Luồng sách vẫn dừng sau mỗi phase để bạn duyệt. "
-            "AI có thể suy luận sai. Kịch bản sai được thử tối đa 4 lượt rồi dừng trước TTS; gửi lại có thể tính phí."
-        )
-        self.goal_warning.setWordWrap(True)
-        self.rate_in = self._rate(project.setting("input_rate", "0"))
-        self.rate_out = self._rate(project.setting("output_rate", "0"))
-        language_form = QFormLayout()
-        language_form.addRow("Ngôn ngữ gốc", self.source)
-        language_form.addRow("Ngôn ngữ đích", self.target)
-        language_group = QWidget()
-        language_group.setLayout(language_form)
-        automation_group = QWidget()
-        automation = QVBoxLayout(automation_group)
-        automation.addWidget(self.goal_mode)
-        automation.addWidget(self.goal_warning)
-        automation.addStretch(1)
-        estimate_form = QFormLayout()
-        estimate_form.addRow("Đơn giá vào / 1K token", self.rate_in)
-        estimate_form.addRow("Đơn giá ra / 1K token", self.rate_out)
-        estimate_form.addRow(self.skip)
-        estimate_group = QWidget()
-        estimate_group.setLayout(estimate_form)
-        whitelist_group = self._build_voice_whitelist()
-        self.engine.currentTextChanged.connect(self._refresh_voice_catalog)
-        self.source.currentTextChanged.connect(self._refresh_voice_catalog)
-        self.target.textChanged.connect(self._refresh_voice_catalog)
-        self._refresh_voice_catalog()
-
-        self.status = QLabel()
-        self.status.setWordWrap(True)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Lưu")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Hủy")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        self.section_nav = ListWidget()
-        self.section_nav.setAccessibleName("Mục cài đặt")
-        self.section_nav.setFixedWidth(180)
-        self.sections = QStackedWidget()
-        sections = (
-            ("Kết nối AI", "Kết nối của dự án. Khóa được lưu theo địa chỉ máy chủ.", chat_group),
-            ("Giọng đọc offline", "Đường dẫn và thiết bị trên máy này, lưu riêng cho từng engine.", tts_group),
-            ("Ngôn ngữ", "Mã ngôn ngữ dùng trong dự án đang mở.", language_group),
-            ("Tự động hóa", "GOAL không thay thế thao tác duyệt từng phase của luồng EPUB/PDF.", automation_group),
-            ("Chi phí", "Đơn giá cho 1.000 token, theo cùng đơn vị tiền bạn nhập.", estimate_group),
-            ("Whitelist giọng", "Giọng được phép dùng cho dự án, lưu riêng theo engine và ngôn ngữ. Bấm Lưu để áp dụng.", whitelist_group),
-        )
-        for title, description, content in sections:
-            self.section_nav.addItem(title)
-            page = QWidget()
-            column = QVBoxLayout(page)
-            column.setContentsMargins(20, 12, 20, 20)
-            column.setSpacing(16)
-            column.addWidget(heading(title, description))
-            column.addWidget(content)
-            column.addStretch(1)
-            scroll = QScrollArea()
-            scroll.setWidgetResizable(True)
-            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-            scroll.setWidget(page)
-            self.sections.addWidget(scroll)
-        self.section_nav.currentRowChanged.connect(self.sections.setCurrentIndex)
-        self.section_nav.setCurrentRow(0)
-        body = QHBoxLayout()
-        body.addWidget(self.section_nav)
-        body.addWidget(self.sections, 1)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 12)
-        layout.addLayout(body, 1)
-        layout.addWidget(self.status)
-        layout.addWidget(buttons)
-
-    def _build_voice_whitelist(self) -> QWidget:
-        group = QWidget()
-        layout = QVBoxLayout(group)
-        layout.setContentsMargins(0, 0, 0, 0)
-        form = QFormLayout()
-        self.whitelist_engine = QComboBox()
-        self.whitelist_engine.addItems([self.engine.itemText(i) for i in range(self.engine.count())])
-        self.whitelist_engine.setCurrentText(self.engine.currentText())
-        self.whitelist_engine.currentTextChanged.connect(self.engine.setCurrentText)
-        self.voice_reading = QComboBox()
-        self.voice_reading.addItem("Bản dịch", "target")
-        self.voice_reading.addItem("Bản gốc", "original")
-        self.voice_reading.currentIndexChanged.connect(self._refresh_voice_catalog)
-        form.addRow("Engine", self.whitelist_engine)
-        form.addRow("Bản đọc", self.voice_reading)
-        layout.addLayout(form)
-        actions = QHBoxLayout()
-        self.load_voices_btn = PushButton("Nạp danh mục giọng")
-        self.load_voices_btn.clicked.connect(self._load_whitelist_voices)
-        actions.addWidget(self.load_voices_btn)
-        self.preview_catalog_voice_btn = PushButton("Nghe giọng đang chọn")
-        self.preview_catalog_voice_btn.clicked.connect(self._preview_catalog_voice)
-        actions.addWidget(self.preview_catalog_voice_btn)
-        actions.addStretch(1)
-        layout.addLayout(actions)
-        self.voice_catalog_table = style_table(TableWidget())
-        self.voice_catalog_table.setAccessibleName("Thư viện giọng và danh sách cho phép")
-        self.voice_catalog_table.setColumnCount(4)
-        self.voice_catalog_table.setHorizontalHeaderLabels(["Dùng", "Tên giọng", "Ngôn ngữ", "Mô tả"])
-        self.voice_catalog_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.voice_catalog_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.voice_catalog_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.voice_catalog_table.setMinimumHeight(240)
-        self.voice_catalog_table.setColumnWidth(0, 55)
-        self.voice_catalog_table.setColumnWidth(2, 85)
-        for column in (1, 3):
-            self.voice_catalog_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
-        self.voice_catalog_table.itemChanged.connect(self._voice_catalog_changed)
-        self.voice_catalog_table.currentCellChanged.connect(self._update_voice_catalog_controls)
-        layout.addWidget(self.voice_catalog_table)
-        self.share_voices_check = CheckBox("Cho phép dùng chung giọng khi thiếu")
-        self.share_voices_check.setToolTip("Chỉ dùng chung khi số giọng được chọn ít hơn số vai.")
-        self.share_voices_check.toggled.connect(self._voice_catalog_changed)
-        layout.addWidget(self.share_voices_check)
-        self.voice_whitelist_status = BodyLabel()
-        self.voice_whitelist_status.setWordWrap(True)
-        layout.addWidget(self.voice_whitelist_status)
-        return group
-
-    def _refresh_voice_catalog(self, *_args: object) -> None:
-        with QSignalBlocker(self.whitelist_engine):
-            self.whitelist_engine.setCurrentText(self.engine.currentText())
-        self._voice_catalog_scope = None
-        try:
-            language = language_code(self.source.currentText() if self.voice_reading.currentData() == "original"
-                                     else self.target.text())
-            scope = (self.engine.currentText(), language)
-            allowed, share = voice_policy(self.project, *scope)
-        except ValueError as exc:
-            self.voice_catalog_table.setRowCount(0)
-            self._update_voice_catalog_controls()
-            self.voice_whitelist_status.setText(str(exc))
-            return
-        self._voice_catalog_scope = scope
-        allowed, share = self.voice_policy_drafts.get(scope, (allowed, share))
-        voices = self._voice_catalogs.get(scope, [])
-        table = self.voice_catalog_table
-        selected = table.item(table.currentRow(), 0)
-        selected_id = selected.data(Qt.ItemDataRole.UserRole) if selected is not None else None
-        with QSignalBlocker(table), QSignalBlocker(self.share_voices_check):
-            table.setRowCount(len(voices))
-            selected_row = 0
-            for row, voice in enumerate(voices):
-                _set_table_row(table, row, ("", voice.label, voice.language, voice.description))
-                check = _table_item(table, row, 0)
-                check.setData(Qt.ItemDataRole.UserRole, voice.id)
-                check.setFlags(check.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                check.setCheckState(Qt.CheckState.Checked if allowed is None or voice.id in allowed
-                                    else Qt.CheckState.Unchecked)
-                for column in range(table.columnCount()):
-                    _table_item(table, row, column).setToolTip(f"{voice.description}\n{voice.id}".strip())
-                if voice.id == selected_id:
-                    selected_row = row
-            if voices:
-                table.setCurrentCell(selected_row, 1)
-            self.share_voices_check.setChecked(share)
-        self._update_voice_catalog_controls()
-
-    def _voice_catalog_changed(self, *_args: object) -> None:
-        scope = self._voice_catalog_scope
-        if scope is None or any(worker.isRunning() for worker in self._workers):
-            return
-        allowed, saved_share = voice_policy(self.project, *scope)
-        table = self.voice_catalog_table
-        catalog_ids = {_table_item(table, row, 0).data(Qt.ItemDataRole.UserRole) for row in range(table.rowCount())}
-        selected = {_table_item(table, row, 0).data(Qt.ItemDataRole.UserRole) for row in range(table.rowCount())
-                    if _table_item(table, row, 0).checkState() == Qt.CheckState.Checked}
-        selected.update((allowed or set()) - catalog_ids)
-        share = self.share_voices_check.isChecked()
-        if selected == (catalog_ids if allowed is None else allowed) and share == saved_share:
-            self.voice_policy_drafts.pop(scope, None)
-        else:
-            self.voice_policy_drafts[scope] = (selected, share)
-        self._update_voice_catalog_controls()
-
-    def _update_voice_catalog_controls(self, *_args: object) -> None:
-        scope = self._voice_catalog_scope
-        editable = isinstance(self.project, Project) and not any(worker.isRunning() for worker in self._workers)
-        loaded = scope in self._voice_catalogs
-        self.whitelist_engine.setEnabled(editable)
-        self.voice_reading.setEnabled(editable)
-        self.load_voices_btn.setEnabled(editable and scope is not None)
-        self.voice_catalog_table.setEnabled(editable and loaded)
-        self.share_voices_check.setEnabled(editable and loaded)
-        self.preview_catalog_voice_btn.setEnabled(editable and loaded and self.voice_catalog_table.currentRow() >= 0)
-        selected = sum(_table_item(self.voice_catalog_table, row, 0).checkState() == Qt.CheckState.Checked
-                       for row in range(self.voice_catalog_table.rowCount()))
-        if not isinstance(self.project, Project):
-            self.voice_whitelist_status.setText("Mở dự án để chọn giọng được phép dùng.")
-        elif scope is not None and loaded:
-            state = "Chưa lưu. Bấm Lưu để áp dụng, Hủy để bỏ thay đổi." if self.voice_policy_drafts else "Đang dùng danh sách đã lưu."
-            self.voice_whitelist_status.setText(
-                f"{scope[0]} · {scope[1]} · Đã chọn {selected}/{self.voice_catalog_table.rowCount()} giọng. {state} Giọng đã gán được giữ nguyên.")
-        else:
-            self.voice_whitelist_status.setText("Nạp danh mục để chọn giọng dùng cho phân vai.")
-
-    def _load_whitelist_voices(self) -> None:
-        if not isinstance(self.project, Project) or any(worker.isRunning() for worker in self._workers):
-            return
-        scope = self._voice_catalog_scope
-        if scope is None:
-            return
-        try:
-            config = self._tts()
-        except ValueError as exc:
-            _warn(self, str(exc))
-            return
-
-        def job(progress: _Progress) -> list[Voice]:
-            with TtsSession(config) as session:
-                return [voice for voice in session.voices(scope[1]) if not voice.base_voice_id and not voice.emotion]
-
-        def done(voices: list[Voice]) -> None:
-            self._voice_catalogs[scope] = voices
-            self._voice_configs[scope] = config
-            self._refresh_voice_catalog()
-
-        self._run_worker(job, done, self.load_voices_btn, "Đang nạp danh mục giọng…")
-
-    def _preview_catalog_voice(self) -> None:
-        if any(worker.isRunning() for worker in self._workers):
-            return
-        scope = self._voice_catalog_scope
-        item = self.voice_catalog_table.item(self.voice_catalog_table.currentRow(), 0)
-        if item is None or scope not in self._voice_catalogs:
-            return
-        voice = next(voice for voice in self._voice_catalogs[scope]
-                     if voice.id == item.data(Qt.ItemDataRole.UserRole))
-        if scope[0] == "omnivoice":
-            if voice.preview is None or not voice.preview.is_file():
-                _warn(self, "Không tìm thấy WAV mẫu của giọng này. Nạp lại danh mục hoặc khôi phục thư mục giọng.")
-            elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(voice.preview))):
-                _warn(self, "Không mở được WAV mẫu. Kiểm tra ứng dụng phát WAV mặc định của Windows.")
-            return
-        config = self._voice_configs[scope]
-        output = Path(tempfile.mkdtemp(prefix="story-preview-")) / "preview.wav"
-
-        def job(progress: _Progress) -> str:
-            with TtsSession(config) as session:
-                session.synthesize(_sample_text(scope[1]), voice.id, scope[1], output)
-            return str(output)
-
-        self._run_worker(job, lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path)),
-                         self.preview_catalog_voice_btn, "Đang tạo câu mẫu…")
-
-    @staticmethod
-    def _installed_tts(engine: str) -> dict[str, str]:
-        if getattr(sys, "frozen", False):
-            root = Path(sys.executable).resolve().parent
-            if not (root / "runtime").is_dir():
-                if root.name.lower() == "fluentui" and root.parent.name.lower() == "dist":
-                    root = root.parent.parent
-                elif root.name.lower() == "dist":
-                    root = root.parent
-        else:
-            root = Path(__file__).resolve().parents[2]
-        runtime = root / "runtime"
-        environment = "venv" if engine == "vieneu" else engine
-        python = runtime / environment / "Scripts" / "python.exe"
-        models = runtime / "models"
-        model: Path | None = models / ("OmniVoice" if engine == "omnivoice" else "Kokoro")
-        if engine == "vieneu":
-            repository = models / "models--pnnbao-ump--VieNeu-TTS-v3-Turbo"
-            try:
-                revision = (repository / "refs" / "main").read_text(encoding="utf-8").strip()
-            except (OSError, UnicodeError):
-                revision = ""
-            model = None
-            if len(revision) == 40 and all(c in "0123456789abcdef" for c in revision):
-                model = repository / "snapshots" / revision
-        return {
-            "python": str(python) if python.is_file() else "",
-            "model": str(model) if model is not None and model.is_dir() else "",
-            "device": "cpu",
-            "hf_cache": str(models) if engine == "vieneu" and models.is_dir() else "",
-        }
-
-    def _remember_tts_profile(self) -> None:
-        self._tts_profiles[self._tts_engine] = {
-            "python": self.python.text().strip(),
-            "model": self.model_dir.text().strip(),
-            "device": self.device.currentText(),
-            "hf_cache": self.hf_cache.text().strip(),
-        }
-
-    def _switch_tts_engine(self, engine: str) -> None:
-        if self._tts_engine:
-            self._remember_tts_profile()
-        self._tts_engine = engine
-        if engine not in self._tts_profiles:
-            profile = self._installed_tts(engine)
-            for name, default in profile.items():
-                value = self.machine.value(f"tts/profiles/{engine}/{name}", default)
-                if engine == self.machine.value("tts/engine", "vieneu"):
-                    value = self.machine.value(f"tts/{name}", value)
-                profile[name] = str(value)
-            self._tts_profiles[engine] = profile
-        profile = self._tts_profiles[engine]
-        self.python.setText(profile["python"])
-        self.model_dir.setText(profile["model"])
-        self.device.setCurrentText(profile["device"])
-        self.hf_cache.setText(profile["hf_cache"])
-        self.hf_cache_row.setEnabled(engine == "vieneu")
-
-    def _path_row(self, target: QLineEdit, directory: bool) -> QWidget:
-        row = QWidget()
-        box = QHBoxLayout(row)
-        box.setContentsMargins(0, 0, 0, 0)
-        box.addWidget(target, 1)
-        button = PushButton("Chọn…")
-        button.clicked.connect(lambda: self._pick(target, directory))
-        box.addWidget(button)
-        return row
-
-    def _pick(self, target: QLineEdit, directory: bool) -> None:
-        start = target.text().strip()
-        if directory:
-            path = QFileDialog.getExistingDirectory(self, "Chọn thư mục", start)
-        else:
-            path, _ = QFileDialog.getOpenFileName(self, "Chọn tệp", start)
-        if path:
-            target.setText(path)
-
-    @staticmethod
-    def _rate(value: str) -> QDoubleSpinBox:
-        box = QDoubleSpinBox()
-        box.setRange(0.0, 1000.0)
-        box.setDecimals(4)
-        box.setSuffix(" / 1K token")
-        try:
-            box.setValue(float(value))
-        except (TypeError, ValueError):
-            box.setValue(0.0)
-        return box
-
-    def _tts(self) -> TtsConfig:
-        return TtsConfig(
-            engine=self.engine.currentText(),
-            python=Path(self.python.text().strip() or "."),
-            model=Path(self.model_dir.text().strip() or "."),
-            device=self.device.currentText(),
-            hf_cache=Path(self.hf_cache.text().strip())
-            if self.engine.currentText() != "omnivoice" and self.hf_cache.text().strip() else None,
-            voice_dir=self._omni_voice_dir,
-        )
-
-    def _run_worker(self, job: Callable[[_Progress], _Result], done: Callable[[_Result], object],
-                    button: PushButton, text: str) -> None:
-        worker = Worker(job, self, log_root=self._log_root, stage="settings")
-        button.setEnabled(False)
-        self.status.setText(text)
-
-        def finish_ok(result: _Result) -> None:
-            button.setEnabled(True)
-            self.status.clear()
-            done(result)
-
-        def finish_error(message: str, _uncertain: bool) -> None:
-            button.setEnabled(True)
-            self.status.setText("Lỗi: " + message)
-            _warn(self, message)
-
-        worker.finished_ok.connect(finish_ok)
-        worker.failed.connect(finish_error)
-
-        def finished() -> None:
-            self._workers.remove(worker)
-            self._update_voice_catalog_controls()
-
-        worker.finished.connect(finished)
-        worker.finished.connect(worker.deleteLater)
-        self._workers.append(worker)
-        worker.start()
-        self._update_voice_catalog_controls()
-
-    def _probe_chat(self) -> None:
-        try:
-            config = ChatConfig(
-                self.url.text(), self.model.text(), self.mode.currentText(), streaming=self.streaming.isChecked(),
-                reasoning_effort=self.reasoning_effort.currentText(),
-            )
-            client = ChatClient(config, self.key.text() or get_secret(config.base_url),
-                                on_usage=self.usage_received.emit)
-        except (ValueError, ChatError) as exc:
-            _warn(self, str(exc))
-            return
-
-        def done(_result: object) -> None:
-            _info(self, "Kết nối thành công; máy chủ trả dữ liệu có cấu trúc.")
-
-        self._run_worker(
-            lambda progress: client.probe(), done, self.test_btn, "Đang thử kết nối…"
-        )
-
-    def _probe_tts(self) -> None:
-        try:
-            config = self._tts()
-        except ValueError as exc:
-            _warn(self, str(exc))
-            return
-        try:
-            source = language_code(self.source.currentText())
-            target = language_code(self.target.text())
-        except ValueError as exc:
-            _warn(self, str(exc))
-            return
-
-        def job(progress: _Progress) -> tuple[int, str, str]:
-            with TtsSession(config) as session:
-                voices = session.voices()
-                candidates = session.voices(source) or session.voices(target)
-                if not candidates:
-                    if config.engine == "omnivoice":
-                        return len(voices), "", ""
-                    raise ValueError(f"Model không có giọng phù hợp cho {source} hoặc {target}.")
-                voice = candidates[0]
-                folder = Path(tempfile.mkdtemp(prefix="story-tts-"))
-                output = folder / "mau.wav"
-                session.synthesize(
-                    _sample_text(voice.language), voice.id, voice.language, output
-                )
-                return len(voices), str(output), f"{voice.label} ({voice.language})"
-
-        def done(result: tuple[int, str, str]) -> None:
-            count, path, label = result
-            if not path:
-                _info(self, f"Đã nạp OmniVoice. Chưa có giọng cho {source} hoặc {target}. "
-                            "Lưu cài đặt rồi vào Phân vai → Thêm giọng OmniVoice.")
-                return
-            _info(self, f"Danh mục có {count} giọng. Mẫu: {label}.")
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
-        self._run_worker(job, done, self.tts_btn, "Đang nạp model và tạo mẫu…")
-
-    def accept(self) -> None:
-        if any(worker.isRunning() for worker in self._workers):
-            _warn(self, "Đợi tác vụ kiểm tra kết thúc rồi lưu.")
-            return
-        url = self.url.text().strip()
-        model = self.model.text().strip()
-        base = ""
-        if url or model:
-            try:
-                base = ChatConfig(url, model, self.mode.currentText(), streaming=self.streaming.isChecked(),
-                                  reasoning_effort=self.reasoning_effort.currentText()).base_url
-            except ValueError as exc:
-                _warn(self, str(exc))
-                return
-        try:
-            source = language_code(self.source.currentText())
-            target = language_code(self.target.text())
-        except ValueError as exc:
-            _warn(self, str(exc))
-            return
-        if base:
-            try:
-                if self.clear_key.isChecked():
-                    set_secret(base, "")
-                elif self.key.text():
-                    set_secret(base, self.key.text())
-            except (ValueError, ChatError) as exc:
-                _warn(self, str(exc))
-                return
-        if self.voice_policy_drafts:
-            try:
-                assert isinstance(self.project, Project)
-                with self.project.script_transaction():
-                    for (engine, language), (ids, share) in self.voice_policy_drafts.items():
-                        save_voice_policy(self.project, engine, language, sorted(ids), share)
-            except (ValueError, sqlite3.Error) as exc:
-                _warn(self, str(exc))
-                return
-        self.project.set_setting("source_language", source)
-        self.project.set_setting("target_language", target)
-        self.project.set_setting("base_url", base)
-        self.project.set_setting("model", model)
-        self.project.set_setting("reasoning_effort", self.reasoning_effort.currentText())
-        self.project.set_setting("mode", self.mode.currentText())
-        self.project.set_setting("streaming", "1" if self.streaming.isChecked() else "0")
-        self.project.set_setting("chapter_concurrency", str(self.chapter_concurrency.value()))
-        self.project.set_setting("skip_estimate", "1" if self.skip.isChecked() else "0")
-        self.project.set_setting("goal_mode", "1" if self.goal_mode.isChecked() else "0")
-        self.project.set_setting("input_rate", str(self.rate_in.value()))
-        self.project.set_setting("output_rate", str(self.rate_out.value()))
-        self._remember_tts_profile()
-        self.machine.setValue("tts/engine", self._tts_engine)
-        for engine, profile in self._tts_profiles.items():
-            for name, value in profile.items():
-                self.machine.setValue(f"tts/profiles/{engine}/{name}", value)
-        for name, value in self._tts_profiles[self._tts_engine].items():
-            self.machine.setValue(f"tts/{name}", value)
-        super().accept()
-
-    def reject(self) -> None:
-        if any(worker.isRunning() for worker in self._workers):
-            _warn(self, "Đợi tác vụ kiểm tra kết thúc rồi đóng.")
-            return
-        super().reject()
 
 
 class MainWindow(RunControlsMixin, QMainWindow):
@@ -1179,8 +181,6 @@ class MainWindow(RunControlsMixin, QMainWindow):
         "chapter_concurrency",
         "input_rate",
         "output_rate",
-        "goal_mode",
-        "quick_manual_address",
     )
 
     class _MachineDefaults:
@@ -1217,20 +217,22 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(250)
         self._elapsed_timer.timeout.connect(self._update_elapsed)
-        self._worker_retry: Callable[[str], None] | None = None
         self._quick_roles: dict[str, str] = {}
         self._closing = False
-        self._pause = threading.Event()
-        self._worker: Worker | None = None
-        self._worker_chat: ChatClient | None = None
-        self._worker_done: Callable[[], None] | None = None
-        self._worker_result: object = None
-        self._worker_error: tuple[str, bool] | None = None
-        self._worker_stage = ""
+        self._tasks = TaskController(self)
+        self._tasks.progress.connect(self._worker_progress)
+        self._tasks.finished.connect(self._finish_worker)
         self._previews: list[Path] = []
         self._execution_phase: int | None = None
         self._pipeline_error = False
         self._manual_translations: set[int] = set()
+        self._translation_drafts: dict[int, str] = {}
+        self._editing_span_id: int | None = None
+        self._translation_save_timer = QTimer(self)
+        self._translation_save_timer.setSingleShot(True)
+        self._translation_save_timer.setInterval(700)
+        self._translation_save_timer.timeout.connect(self._save_translation)
+        self._auto_running = False
         self._spans: list[Span] = []
         self._chapters: list[Chapter] = []
         self._chapters_by_id: dict[int, Chapter] = {}
@@ -1241,6 +243,8 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self._voices_cache: dict[str, list[Voice]] = {}
         self._catalog_engine = str(self.machine.value("tts/engine", "vieneu"))
         self._catalog_state: dict[str, str] = {}
+        self._voice_cache_path = self._library_dir / "voice-catalog-cache.json"
+        self._catalog_auto_attempted: set[tuple[str, str]] = set()
         self._output_available: dict[int, bool] = {}
         self._facts_points: list[tuple[int, int]] = []
         self._usage_path = self._library_dir / 'token-usage.db'
@@ -1249,6 +253,90 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.usage_received.connect(self._record_usage)
         self._show_usage()
         self._update_controls()
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        urls = event.mimeData().urls()
+        if (not self._busy() and len(urls) == 1 and urls[0].isLocalFile()
+                and Path(urls[0].toLocalFile()).suffix.lower() in {'.epub', '.pdf'}):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        urls = event.mimeData().urls()
+        if not self._busy() and len(urls) == 1 and urls[0].isLocalFile():
+            self._import_book(Path(urls[0].toLocalFile()))
+            event.acceptProposedAction()
+
+    def _choose_book(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(self, 'Chuyển sách thành audio', '', 'Sách điện tử (*.epub *.pdf)')
+        if filename:
+            self._import_book(Path(filename))
+
+    def _import_book(self, path: Path) -> None:
+        if self._busy() or not self._save_translation_drafts():
+            return
+        if not path.is_file() or path.suffix.lower() not in {'.epub', '.pdf'}:
+            _warn(self, 'Chọn một tệp EPUB hoặc PDF có trên máy.')
+            return
+        try:
+            project = project_library.create_named(self._library_dir, path.stem[:160])
+            project.set_setting('conversion_mode', str(self.library_mode.currentData()))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            _warn(self, f'Không tạo được dự án: {exc}')
+            return
+        self._set_project(project)
+        self.import_epub(path)
+
+    def _quick_mode(self) -> bool:
+        project = self._read_project()
+        return bool(project is not None and project.setting('conversion_mode', 'edit') == 'quick')
+
+    def _change_conversion_mode(self) -> None:
+        if self.project is None or self._busy():
+            return
+        self._auto_running = False
+        self.project.set_setting('conversion_mode', str(self.conversion_mode.currentData()))
+        self._update_controls()
+
+    def _update_readiness(self) -> None:
+        if self.project is not None and self._busy() and self._reader is None:
+            return
+        reader = self._read_project()
+        source = reader if reader is not None else self._MachineDefaults(self.machine)
+        missing: list[str] = []
+        try:
+            ChatConfig(source.setting('base_url'), source.setting('model'), source.setting('mode', 'prompt'))
+        except ValueError:
+            missing.append('kết nối AI')
+        try:
+            self._render_config()
+        except ValueError:
+            missing.append('giọng đọc / FFmpeg')
+        self.readiness_label.setText('Cần thiết lập: ' + ', '.join(missing) if missing else
+                                     'Đã có cấu hình AI và giọng đọc. Kết nối và model được kiểm tra khi chạy.')
+        self.setup_btn.setText('Thiết lập để bắt đầu' if missing else 'Cài đặt giọng và AI')
+
+    def _prepare_project_change(self) -> bool:
+        if not self._save_translation_drafts():
+            return False
+        self._auto_running = False
+        self.audio_player.clear()
+        return True
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, 'section_picker'):
+            self._adapt_workspace()
+
+    def _adapt_workspace(self) -> None:
+        compact = self.height() < 740
+        self.section_nav.setVisible(not compact)
+        self.section_picker.setVisible(compact)
+        self.restart_btn.setVisible(not compact)
+        self.project_lbl.setVisible(not compact)
+        self.chapter_heading.setVisible(not compact)
+        self.address_btn.setVisible(not compact)
+        self.sidebar_layout.setSpacing(4 if compact else 8)
 
     def _build_ui(self) -> None:
         self.pages = QStackedWidget()
@@ -1258,10 +346,9 @@ class MainWindow(RunControlsMixin, QMainWindow):
         landing.setContentsMargins(32, 28, 32, 24)
         landing.setSpacing(16)
         library_header = QHBoxLayout()
-        library_header.addWidget(heading("Dự án sách nói", "Mở một bộ truyện để tiếp tục sản xuất."), 1)
-        self.new_btn = PrimaryPushButton("Tạo dự án…")
+        library_header.addWidget(heading('Thư viện sách nói', 'Chọn sách để chuyển thành audio hoặc tiếp tục biên tập.'), 1)
+        self.new_btn = PushButton('Tạo bộ truyện trống…')
         self.new_btn.clicked.connect(lambda: self._open_project(True))
-        self.new_btn.setDefault(True)
         library_header.addWidget(self.new_btn)
         self.library_menu_btn = ToolButton(FluentIcon.MORE)
         self.library_menu_btn.setAccessibleName("Thao tác với dự án đã chọn")
@@ -1271,6 +358,32 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.library_menu_btn.setMenu(library_actions)
         library_header.addWidget(self.library_menu_btn)
         landing.addLayout(library_header)
+        import_panel = QGroupBox('Chuyển sách thành audio')
+        import_layout = QVBoxLayout(import_panel)
+        import_layout.setContentsMargins(20, 16, 20, 16)
+        import_layout.setSpacing(12)
+        import_layout.addWidget(StrongBodyLabel('Thả một tệp EPUB hoặc PDF vào cửa sổ'))
+        self.library_mode = QComboBox()
+        self.library_mode.setAccessibleName('Cách chuyển sách mới')
+        self.library_mode.addItem('Nhanh · Tự động đến MP3', 'quick')
+        self.library_mode.addItem('Chuyên nghiệp · Duyệt giọng và bản dịch', 'edit')
+        import_actions = QHBoxLayout()
+        import_actions.addWidget(self.library_mode)
+        self.import_book_btn = PrimaryPushButton('Chọn EPUB / PDF…')
+        self.import_book_btn.clicked.connect(self._choose_book)
+        import_actions.addWidget(self.import_book_btn)
+        self.setup_btn = PushButton('Thiết lập để bắt đầu')
+        self.setup_btn.clicked.connect(self._open_settings)
+        import_actions.addWidget(self.setup_btn)
+        import_actions.addStretch(1)
+        import_layout.addLayout(import_actions)
+        self.readiness_label = BodyLabel()
+        self.readiness_label.setWordWrap(True)
+        import_layout.addWidget(self.readiness_label)
+        import_hint = BodyLabel('Nhanh tự đi tiếp đến MP3 sau khi kiểm tra từng bước. Chuyên nghiệp dừng sau từng bước để bạn duyệt và chỉnh sửa. Bản đọc mặc định: tiếng Việt.')
+        import_hint.setWordWrap(True)
+        import_layout.addWidget(import_hint)
+        landing.addWidget(import_panel)
         self.library_search = search_field("Tìm dự án theo tên hoặc đường dẫn…")
         self.library_search.textChanged.connect(self._filter_library)
         landing.addWidget(self.library_search)
@@ -1292,11 +405,11 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.recent_list.customContextMenuRequested.connect(show_library_menu)
         landing.addWidget(self.recent_list, 1)
         open_row = QHBoxLayout()
-        open_row.addStretch(1)
         self.open_recent_btn = PushButton("Mở dự án đã chọn")
         self.open_recent_btn.clicked.connect(self._open_selected_project)
         open_row.addWidget(self.open_recent_btn)
-        landing.addLayout(open_row)
+        open_row.addStretch(1)
+        landing.insertLayout(4, open_row)
         self.pages.addWidget(welcome)
         root = QWidget()
         self.pages.addWidget(root)
@@ -1313,14 +426,8 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.tools_menu.addSeparator()
         self.import_action = self.tools_menu.addAction("Nhập truyện…", self._import_story)
         self.split_action = self.tools_menu.addAction("Chia chương…", self._edit_chapters)
-        self.address_action = self.tools_menu.addAction("Xưng hô & Người nghe…", self._open_address_editor)
-        self.manual_address_action = self.tools_menu.addAction("Duyệt xưng hô đã lưu trước khi dịch")
-        self.manual_address_action.setCheckable(True)
-        self.manual_address_action.toggled.connect(self._toggle_quick_manual_address)
-        self.manual_action = self.tools_menu.addAction("Thao tác thủ công")
-        self.manual_action.setCheckable(True)
-        self.manual_action.toggled.connect(self._toggle_manual)
-        self.continue_series_action = self.tools_menu.addAction("Tiếp tục cả bộ…", lambda: self._continue_epub(None))
+        self.address_action = self.tools_menu.addAction('Xưng hô và người nghe…', self._open_address_editor)
+        self.continue_series_action = self.tools_menu.addAction('Tiếp tục cả bộ…', lambda: self._run_header_action(all_volumes=True))
         self.tools_menu.addSeparator()
         self.stats_action = self.tools_menu.addAction("Thống kê token…", self._open_usage)
         self.log_action = self.tools_menu.addAction("Nhật ký tiến trình")
@@ -1334,6 +441,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         sidebar.setObjectName("studioSidebar")
         sidebar.setMinimumWidth(225)
         side = QVBoxLayout(sidebar)
+        self.sidebar_layout = side
         side.setContentsMargins(12, 12, 12, 12)
         side.setSpacing(8)
         self.library_btn = PushButton("Tất cả dự án")
@@ -1359,6 +467,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.recap_action = volume_menu.addAction("Xem tóm tắt tập…", self._show_volume_summary)
         volume_menu.addSeparator()
         self.delete_volume_action = volume_menu.addAction("Xóa tập khỏi dự án…", self._delete_volume)
+        volume_menu.addAction('Phiên bản dự án…', self._manage_project_runs)
         self.volume_menu_btn.setMenu(volume_menu)
         volume_row.addWidget(self.volume_menu_btn)
         side.addLayout(volume_row)
@@ -1372,7 +481,15 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.section_nav.addItems(["Đọc và sửa", "Hồ sơ", "Phân vai", "Xuất và nghe"])
         self.section_nav.setFixedHeight(164)
         side.addWidget(self.section_nav)
-        side.addWidget(StrongBodyLabel("Chương"))
+        self.section_picker = QComboBox()
+        self.section_picker.setAccessibleName('Khu vực làm việc')
+        self.section_picker.addItems([self.section_nav.item(i).text() for i in range(self.section_nav.count())])
+        self.section_picker.currentIndexChanged.connect(self.section_nav.setCurrentRow)
+        self.section_nav.currentRowChanged.connect(self.section_picker.setCurrentIndex)
+        self.section_picker.hide()
+        side.addWidget(self.section_picker)
+        self.chapter_heading = StrongBodyLabel('Chương')
+        side.addWidget(self.chapter_heading)
         self.chapter_search = search_field("Tìm chương…")
         self.chapter_search.textChanged.connect(self._filter_chapters)
         side.addWidget(self.chapter_search)
@@ -1380,16 +497,28 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.chapters_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.chapters_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.chapters_list.setAccessibleName("Danh sách chương")
+        self.chapters_list.setMinimumHeight(70)
         self.chapters_list.currentRowChanged.connect(self._on_chapter_changed)
         side.addWidget(self.chapters_list, 1)
         self.chapter_count = BodyLabel()
         self.chapter_count.setObjectName("designMutedHint")
         side.addWidget(self.chapter_count)
-        self.skip_chapter_btn = PushButton("Bỏ qua chương")
-        self.skip_chapter_btn.setToolTip("Không gửi chương này cho AI và không tạo audio. Giữ nguyên nguồn và kết quả đã có; có thể chọn lại.")
+        self.skip_chapter_btn = PushButton('Bỏ qua chương')
+        self.skip_chapter_btn.setToolTip('Giữ nguồn và kết quả cũ; không xử lý chương này trong lần chạy tới.')
         self.skip_chapter_btn.clicked.connect(self._toggle_chapter_included)
-        side.addWidget(self.skip_chapter_btn)
-        self.address_btn = PushButton("Xưng hô & Người nghe…")
+        self.chapters_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        def chapter_menu(point: QPoint) -> None:
+            item = self.chapters_list.itemAt(point)
+            if item is not None:
+                self.chapters_list.setCurrentItem(item)
+                menu = QMenu(self)
+                try:
+                    menu.addAction(self.skip_chapter_btn.text(), self.skip_chapter_btn.click)
+                    menu.exec(self.chapters_list.viewport().mapToGlobal(point))
+                finally:
+                    menu.deleteLater()
+        self.chapters_list.customContextMenuRequested.connect(chapter_menu)
+        self.address_btn = PushButton('Xưng hô và người nghe…')
         self.address_btn.clicked.connect(self.address_action.trigger)
         side.addWidget(self.address_btn)
         self.sidebar_settings = PushButton("Cài đặt…")
@@ -1408,9 +537,15 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.workspace_scope.setObjectName("designMutedHint")
         self.workspace_scope.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         top.addWidget(self.workspace_scope, 1)
+        self.conversion_mode = QComboBox()
+        self.conversion_mode.setAccessibleName('Chế độ làm sách')
+        self.conversion_mode.addItem('Nhanh', 'quick')
+        self.conversion_mode.addItem('Chuyên nghiệp', 'edit')
+        self.conversion_mode.currentIndexChanged.connect(self._change_conversion_mode)
+        top.addWidget(self.conversion_mode)
         self.append_epub_btn = PrimaryPushButton("Thêm tập EPUB/PDF…")
         self.append_epub_btn.clicked.connect(self._append_epub)
-        self.resume_btn = PushButton()
+        self.resume_btn = PrimaryPushButton()
         self.resume_btn.clicked.connect(self._run_header_action)
         self.listen_btn = PushButton("Nghe sách nói")
         self.listen_btn.clicked.connect(self._listen_to_volume)
@@ -1424,61 +559,29 @@ class MainWindow(RunControlsMixin, QMainWindow):
         pipeline = QVBoxLayout(self.phase_controls)
         pipeline.setContentsMargins(12, 8, 12, 8)
         pipeline.setSpacing(6)
-        self.phase_steps: list[BodyLabel] = []
+        self.phase_nav = QTabBar()
+        self.phase_nav.setAccessibleName('Các bước làm sách nói')
+        self.phase_nav.setExpanding(False)
+        self.phase_nav.setDrawBase(False)
+        self.phase_nav.setElideMode(Qt.TextElideMode.ElideRight)
+        for title in ('1. Giọng', '2. Bản dịch', '3. Audio'):
+            self.phase_nav.addTab(title)
         steps = QHBoxLayout()
-        self.phase_combo = QComboBox()
-        self.phase_combo.setAccessibleName("Phase cần xem hoặc chạy lại")
-        for phase, label in ((1, "Dịch, phân vai và giọng"), (2, "Duyệt bản dịch"), (3, "TTS")):
-            self.phase_combo.addItem(f"{phase}. {label}", phase)
-            step = BodyLabel()
-            step.setWordWrap(True)
-            step.setObjectName("pipelineStep")
-            steps.addWidget(step, 1)
-            self.phase_steps.append(step)
+        steps.addWidget(self.phase_nav, 1)
         pipeline.addLayout(steps)
         self.phase_status = BodyLabel()
         self.phase_status.setWordWrap(True)
         pipeline.addWidget(self.phase_status)
-        phase_actions = QHBoxLayout()
-        self.phase_combo.currentIndexChanged.connect(self._update_phase_controls)
-        phase_actions.addWidget(self.phase_combo)
-        self.retry_chapter_btn = PushButton("Chạy lại chương…")
+        self.phase_nav.currentChanged.connect(self._view_phase)
+        self.phase_nav.tabBarClicked.connect(self._on_phase_tab_clicked)
+        phase_actions = steps
+        self.retry_chapter_btn = PushButton('Chương…')
         self.retry_chapter_btn.clicked.connect(lambda: self._restart_phase(chapter_only=True))
-        self.retry_phase_btn = PushButton("Toàn phase…")
+        self.retry_phase_btn = PushButton('Cả bước…')
         self.retry_phase_btn.clicked.connect(self._restart_phase)
         phase_actions.addWidget(self.retry_chapter_btn)
         phase_actions.addWidget(self.retry_phase_btn)
-        phase_actions.addStretch(1)
-        self.approve_phase_btn = PrimaryPushButton()
-        self.approve_phase_btn.clicked.connect(self._approve_phase)
-        phase_actions.addWidget(self.approve_phase_btn)
-        pipeline.addLayout(phase_actions)
         column.addWidget(self.phase_controls)
-
-        self.manual_controls = QWidget()
-        manual = QHBoxLayout(self.manual_controls)
-        manual.setContentsMargins(0, 0, 0, 0)
-        self.task_combo = QComboBox()
-        for kind in ("analyze", "translate", "audio"):
-            self.task_combo.addItem(_KINDS[kind], kind)
-        self.task_combo.currentIndexChanged.connect(self._on_task_changed)
-        self.audio_ver = QComboBox()
-        self.audio_ver.addItem("Bản dịch", "target")
-        self.audio_ver.addItem("Bản gốc", "original")
-        self.audio_ver.currentIndexChanged.connect(self._on_task_changed)
-        self.run_one_btn = PushButton("Chạy chương")
-        self.approve_btn = PushButton("Duyệt mẫu tác vụ")
-        self.run_all_btn = PushButton("Chạy hàng loạt")
-        self.retry_btn = PushButton("Gửi lại phần chưa rõ")
-        self.run_one_btn.clicked.connect(lambda: self._start_run(False, False))
-        self.approve_btn.clicked.connect(self._approve_sample)
-        self.run_all_btn.clicked.connect(lambda: self._start_run(True, False))
-        self.retry_btn.clicked.connect(self._retry_uncertain)
-        for control in (self.task_combo, self.audio_ver, self.run_one_btn, self.approve_btn, self.run_all_btn, self.retry_btn):
-            manual.addWidget(control)
-        manual.addStretch(1)
-        self.manual_controls.hide()
-        column.addWidget(self.manual_controls)
         self.empty_project = BodyLabel("Thêm tập EPUB/PDF từ menu của tập để bắt đầu làm sách nói.")
         self.empty_project.setWordWrap(True)
         column.addWidget(self.empty_project)
@@ -1514,7 +617,9 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.activity_split.setSizes([640, 160])
         self.progress_log.hide()
         self.log_action.toggled.connect(self.progress_log.setVisible)
+        self.audio_player = AudioPlayer(self)
         outer.addWidget(self.activity_split, 1)
+        outer.addWidget(self.audio_player)
         status = QStatusBar()
         status.setSizeGripEnabled(True)
         self.setStatusBar(status)
@@ -1536,6 +641,14 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.activity_btn = QToolButton()
         self.activity_btn.setDefaultAction(self.log_action)
         status.addPermanentWidget(self.activity_btn)
+        save_shortcut = QShortcut(QKeySequence.StandardKey.Save, self)
+        save_shortcut.activated.connect(self._save_translation)
+        for index in range(4):
+            shortcut = QShortcut(QKeySequence(f'Ctrl+{index + 1}'), self)
+            shortcut.activated.connect(lambda index=index: self.tabs.setCurrentIndex(index))
+        for sequence, delta in (('Alt+Up', -1), ('Alt+Down', 1)):
+            shortcut = QShortcut(QKeySequence(sequence), self)
+            shortcut.activated.connect(lambda delta=delta: self._move_span(delta))
         self._refresh_recent_projects()
         self._on_span_changed(-1)
 
@@ -1547,20 +660,43 @@ class MainWindow(RunControlsMixin, QMainWindow):
         split.setChildrenCollapsible(False)
         texts = QSplitter(Qt.Orientation.Horizontal)
         self.source_edit = PlainTextEdit()
-        self.translation_edit = PlainTextEdit()
-        for label, editor in (("Nguyên văn chương", self.source_edit), ("Bản dịch đoạn đang chọn", self.translation_edit)):
-            editor.setReadOnly(True)
-            editor.setAccessibleName(label)
-            setFont(editor, 15)
-            editor.document().setDocumentMargin(12)
-            pane = QWidget()
-            column = QVBoxLayout(pane)
-            column.setContentsMargins(0, 0, 0, 0)
-            column.addWidget(StrongBodyLabel(label))
-            column.addWidget(editor, 1)
-            texts.addWidget(pane)
-        self.source_edit.setPlaceholderText("Chọn chương ở danh sách bên trái.")
-        self.translation_edit.setPlaceholderText("Chọn đoạn để xem bản dịch.")
+        self.source_edit.setReadOnly(True)
+        self.source_edit.setAccessibleName('Nguyên văn chương')
+        self.source_edit.setPlaceholderText('Chọn chương ở danh sách bên trái.')
+        source = QWidget()
+        source_layout = QVBoxLayout(source)
+        source_layout.setContentsMargins(0, 0, 0, 0)
+        source_layout.addWidget(StrongBodyLabel('Nguyên văn'))
+        source_layout.addWidget(self.source_edit, 1)
+        texts.addWidget(source)
+        translated = QWidget()
+        editing = QVBoxLayout(translated)
+        editing.setContentsMargins(0, 0, 0, 0)
+        title = QHBoxLayout()
+        title.addWidget(StrongBodyLabel('Bản dịch · sửa trực tiếp'), 1)
+        self.preview_span_btn = PushButton('Nghe đoạn này')
+        self.preview_span_btn.clicked.connect(self._preview_selected_span)
+        title.addWidget(self.preview_span_btn)
+        editing.addLayout(title)
+        self.translation_input = PlainTextEdit()
+        self.translation_input.setAccessibleName('Bản dịch đoạn đang chọn, tự lưu hoặc Ctrl+S')
+        self.translation_input.setPlaceholderText('Bản dịch sẽ xuất hiện sau khi chuẩn bị sách.')
+        self.translation_input.textChanged.connect(self._translation_changed)
+        editing.addWidget(self.translation_input, 1)
+        edit_actions = QHBoxLayout()
+        self.translation_save_status = BodyLabel('Tự lưu · Ctrl+S lưu ngay · Ctrl+Z hoàn tác')
+        edit_actions.addWidget(self.translation_save_status, 1)
+        self.confirm_tr_btn = PushButton('Giữ bản dịch đã kiểm tra')
+        self.confirm_tr_btn.clicked.connect(self._confirm_translation)
+        edit_actions.addWidget(self.confirm_tr_btn)
+        self.save_tr_btn = PushButton('Lưu')
+        self.save_tr_btn.clicked.connect(self._save_translation)
+        edit_actions.addWidget(self.save_tr_btn)
+        editing.addLayout(edit_actions)
+        texts.addWidget(translated)
+        for editor in (self.source_edit, self.translation_input):
+            setFont(editor, 16)
+            editor.document().setDocumentMargin(16)
         texts.setChildrenCollapsible(False)
         texts.setSizes([500, 500])
         split.addWidget(texts)
@@ -1568,11 +704,11 @@ class MainWindow(RunControlsMixin, QMainWindow):
         form = QVBoxLayout(inspector)
         form.setContentsMargins(0, 0, 0, 0)
         filters = QHBoxLayout()
-        self.span_search = search_field("Tìm trong nguyên văn, bản dịch hoặc người nói…")
+        self.span_search = search_field('Tìm nguyên văn, bản dịch hoặc người nói…')
         self.span_search.textChanged.connect(self._filter_spans)
         filters.addWidget(self.span_search, 1)
         self.span_filter = QComboBox()
-        for label, value in (("Mọi đoạn", "all"), ("Cần xem lại", "review"), ("Chưa có bản dịch", "missing"), ("Dịch tay", "manual")):
+        for label, value in (('Mọi đoạn', 'all'), ('Cần xem lại', 'review'), ('Chưa có bản dịch', 'missing'), ('Dịch tay', 'manual')):
             self.span_filter.addItem(label, value)
         self.span_filter.currentIndexChanged.connect(self._filter_spans)
         filters.addWidget(self.span_filter)
@@ -1581,8 +717,8 @@ class MainWindow(RunControlsMixin, QMainWindow):
         form.addLayout(filters)
         self.spans_table = style_table(TableWidget())
         self.spans_table.setColumnCount(5)
-        self.spans_table.setAccessibleName("Các đoạn trong chương")
-        self.spans_table.setHorizontalHeaderLabels(["Khoảng", "Nguyên văn", "Người nói", "Bản dịch", "Trạng thái"])
+        self.spans_table.setAccessibleName('Các đoạn trong chương')
+        self.spans_table.setHorizontalHeaderLabels(['Vị trí', 'Nguyên văn', 'Người nói', 'Bản dịch', 'Trạng thái'])
         self.spans_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.spans_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         header = self.spans_table.horizontalHeader()
@@ -1594,50 +730,36 @@ class MainWindow(RunControlsMixin, QMainWindow):
         form.addWidget(self.spans_table, 1)
         role_row = QHBoxLayout()
         self.role_combo = QComboBox()
-        self.role_combo.setAccessibleName("Vai người nói")
+        self.role_combo.setAccessibleName('Vai người nói')
         self.role_combo.setMaximumWidth(300)
         self.role_combo.setMinimumContentsLength(12)
         self.role_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.save_role_btn = PushButton("Lưu người nói")
+        self.save_role_btn = PushButton('Lưu người nói')
         self.save_role_btn.clicked.connect(self._save_speaker)
-        role_row.addWidget(QLabel("Người nói"))
+        role_row.addWidget(QLabel('Người nói'))
         role_row.addWidget(self.role_combo)
         role_row.addWidget(self.save_role_btn)
         role_row.addStretch(1)
-        self.edit_translation_btn = ToggleButton("Sửa bản dịch…")
-        role_row.addWidget(self.edit_translation_btn)
         form.addLayout(role_row)
-        self.translation_editor = QWidget()
-        editing = QVBoxLayout(self.translation_editor)
-        editing.setContentsMargins(0, 0, 0, 0)
-        self.translation_input = PlainTextEdit()
-        self.translation_input.setAccessibleName("Nhập bản dịch tay cho đoạn đang chọn")
-        self.translation_input.setMaximumHeight(120)
-        editing.addWidget(self.translation_input)
-        edit_actions = QHBoxLayout()
-        edit_actions.addWidget(QLabel("Chỉ lưu đoạn đang chọn. Không tự lưu."), 1)
-        self.confirm_tr_btn = PushButton("Xác nhận giữ bản dịch")
-        self.save_tr_btn = PrimaryPushButton("Lưu bản dịch")
-        self.confirm_tr_btn.clicked.connect(self._confirm_translation)
-        self.save_tr_btn.clicked.connect(self._save_translation)
-        edit_actions.addWidget(self.confirm_tr_btn)
-        edit_actions.addWidget(self.save_tr_btn)
-        editing.addLayout(edit_actions)
-        form.addWidget(self.translation_editor)
-        self.translation_editor.hide()
-        self.edit_translation_btn.toggled.connect(self.translation_editor.setVisible)
         split.addWidget(inspector)
-        self.segments_btn = ToggleButton("Đoạn và người nói")
+        self.segments_btn = ToggleButton('Danh sách đoạn và người nói')
         self.segments_btn.toggled.connect(inspector.setVisible)
-        self.segments_btn.setChecked(False)
         inspector.hide()
-        split.setSizes([220, 380])
-        split.setStretchFactor(0, 2)
-        split.setStretchFactor(1, 3)
+        split.setSizes([520, 180])
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 1)
         layout.addWidget(split, 1)
         footer = QHBoxLayout()
+        self.previous_span_btn = PushButton('Đoạn trước')
+        self.previous_span_btn.clicked.connect(lambda: self._move_span(-1))
+        self.next_span_btn = PushButton('Đoạn sau')
+        self.next_span_btn.clicked.connect(lambda: self._move_span(1))
+        footer.addWidget(self.previous_span_btn)
+        footer.addWidget(self.next_span_btn)
+        self.span_context = BodyLabel('Chưa chọn đoạn')
+        footer.addWidget(self.span_context, 1)
         footer.addWidget(self.segments_btn)
-        footer.addStretch(1)
+        footer.addWidget(self.skip_chapter_btn)
         layout.addLayout(footer)
         return tab
 
@@ -1799,15 +921,16 @@ class MainWindow(RunControlsMixin, QMainWindow):
         controls.addWidget(self.propose_btn)
         controls.addWidget(self.propose_ai_btn)
         bar.addWidget(self.load_voices_btn)
-        bar.addWidget(self.cast_controls)
-        self.voice_whitelist_btn = PushButton("Whitelist giọng…")
-        self.voice_whitelist_btn.clicked.connect(lambda: self._open_settings(section="Whitelist giọng"))
-        bar.addWidget(self.voice_whitelist_btn)
+        self.voice_whitelist_btn = PushButton('Giọng được phép dùng…')
+        self.voice_whitelist_btn.clicked.connect(lambda: self._open_settings(section='Giọng đọc offline'))
+        controls.addWidget(self.voice_whitelist_btn)
+        controls.addStretch(1)
         bar.addStretch(1)
         self.review_voices_btn = PushButton("Xem lại giọng đọc")
         self.review_voices_btn.clicked.connect(self._show_epub_review)
         bar.addWidget(self.review_voices_btn)
         layout.addLayout(bar)
+        layout.addWidget(self.cast_controls)
         self.catalog_status = BodyLabel("Chưa nạp danh mục. Giữ nguyên giọng đã lưu.")
         layout.addWidget(self.catalog_status)
         self.omni_cast_controls = QWidget()
@@ -1837,7 +960,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.cast_banner.setWordWrap(True)
         layout.addWidget(self.cast_banner)
         self.cast_stack = QStackedWidget()
-        self.cast_stack.setMinimumHeight(120)
+        self.cast_stack.setMinimumHeight(80)
         self.cast_table = style_table(TableWidget())
         self.cast_table.setColumnCount(5)
         self.cast_table.setHorizontalHeaderLabels(["Vai", "Model đã lưu", "Giọng đọc", "Khóa", "Trạng thái"])
@@ -1877,9 +1000,6 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.preview_voice_btn = PushButton("Nghe câu mẫu")
         self.preview_voice_btn.clicked.connect(self._preview_voice)
         actions.addWidget(self.preview_voice_btn)
-        self.approve_render_btn = PrimaryPushButton("Duyệt giọng và xem bản dịch")
-        self.approve_render_btn.clicked.connect(self._approve_and_render)
-        actions.addWidget(self.approve_render_btn)
         layout.addLayout(actions)
         self.omni_voice_details = QGroupBox("Giọng OmniVoice đang chọn")
         details = QFormLayout(self.omni_voice_details)
@@ -1932,7 +1052,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.audio_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.audio_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.audio_table, 1)
-        self.playback_target = BodyLabel("Chọn chương trong bảng để phát bằng ứng dụng âm thanh mặc định.")
+        self.playback_target = BodyLabel('Chọn chương rồi bấm Phát MP3 chương để nghe ngay bên dưới.')
         self.playback_target.setTextFormat(Qt.TextFormat.PlainText)
         self.playback_target.setWordWrap(True)
         layout.addWidget(self.playback_target)
@@ -2073,7 +1193,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         available = item is not None and self._output_available.get(item.data(Qt.ItemDataRole.UserRole), False)
         self.play_audio_btn.setEnabled(bool(available))
         label = item.text() if item is not None else "Chưa chọn chương trong bảng"
-        self.playback_target.setText(f"Phát từ bảng: {label} · {self.export_ver.currentText()}. Ứng dụng âm thanh mặc định.")
+        self.playback_target.setText(f'Nghe trong ứng dụng: {label} · {self.export_ver.currentText()}')
         self.play_audio_btn.setToolTip(label if available else "Chương trong bảng chưa có tệp MP3.")
 
     def _update_workspace_context(self, *_args: object) -> None:
@@ -2086,7 +1206,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.workspace_scope.setText(scope)
         self.workspace_scope.setToolTip(scope)
         if self._quick_project and self.project is not None:
-            self._update_phase_controls()
+            self._update_header()
 
     def _read_project(self) -> Project | None:
         return self._reader if self._busy() else self.project
@@ -2108,20 +1228,8 @@ class MainWindow(RunControlsMixin, QMainWindow):
             return "original"
         return self._target_lang()
 
-    def _toggle_manual(self, visible: bool) -> None:
-        self.manual_controls.setVisible(visible)
-        self._update_cast_controls()
-
-    def _toggle_quick_manual_address(self, checked: bool) -> None:
-        value = "1" if checked else "0"
-        self.machine.setValue("quick/quick_manual_address", value)
-        if self.project is not None:
-            self.project.set_setting("quick_manual_address", value)
-            self._refresh_epub_action()
-            self._update_controls()
-
     def _open_address_editor(self) -> bool:
-        if self.project is None or self._busy():
+        if self.project is None or self._busy() or not self._save_translation_drafts():
             return False
         from .address_editor import open_address_editor
 
@@ -2133,12 +1241,16 @@ class MainWindow(RunControlsMixin, QMainWindow):
         project = self.project
         if self._busy() or project is None or not project.pending_identity_pairs():
             return
-        IdentityReviewDialog(project, on_open_address=self._open_address_editor, parent=self).exec()
+        dialog = IdentityReviewDialog(project, on_open_address=self._open_address_editor, parent=self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
         self._refresh_all(refresh_glossary=False)
 
     def _review_address(self, *, auto_continue: bool = False) -> None:
         project = self.project
-        if self._busy() or not self._quick_project or project is None or project.setting("goal_mode") == "1":
+        if self._busy() or not self._quick_project or project is None or self._quick_mode():
             return
         if self._open_address_editor():
             project.set_setting("quick_address_reviewed", "1")
@@ -2194,7 +1306,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
                 project.set_setting('quick_run_volume', str(volume_id))
                 self._refresh_all()
             if first:
-                self._quick_project = project.setting('quick_import_state') == 'ready' and self._target_lang() == TARGET
+                self._quick_project = self._target_lang() == TARGET
                 self._refresh_all()
             self._select_chapter(next(c for c in self._chapters if c.volume_id == volume_id))
             self.tabs.setCurrentIndex(0)
@@ -2213,7 +1325,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
     def _delete_volume(self) -> None:
         project = self.project
         chapter = self._current_chapter()
-        if project is None or self._busy() or chapter is None:
+        if project is None or self._busy() or chapter is None or not self._save_translation_drafts():
             return
         volume = chapter.volume_id
         label = f'Tập {volume}: {self._volume_titles[volume]}'
@@ -2224,6 +1336,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
                     'Giữ lại dự án, các tập khác, giọng đã gán và tệp gốc bên ngoài dự án.'):
             return
         try:
+            self.audio_player.clear()
             project.delete_volume(volume)
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             _warn(self, str(exc))
@@ -2232,7 +1345,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
                 self._run_volume = None
                 project.set_setting('quick_run_volume', '')
             self._set_progress(f'Đã xóa {label}.')
-        self._quick_project = project.setting('quick_import_state') == 'ready' and self._target_lang() == TARGET
+        self._quick_project = self._target_lang() == TARGET
         self._quick_action = ''
         self._quick_roles = {}
         self._refresh_all()
@@ -2261,7 +1374,10 @@ class MainWindow(RunControlsMixin, QMainWindow):
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         dialog.resize(640, 420)
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
 
     def _refresh_recent_projects(self, opened: Path | None = None) -> None:
@@ -2290,7 +1406,9 @@ class MainWindow(RunControlsMixin, QMainWindow):
             group = self._legacy_groups.get(path)
             label = (f'{group.title} · Nhập {len(group.paths)} lần chạy cũ…' if group
                      else project_library.display_title(root))
-            item = QListWidgetItem(label, self.recent_list)
+            summary = '' if group else '\n' + project_library.progress_summary(root)
+            item = QListWidgetItem(label + summary, self.recent_list)
+            item.setSizeHint(QSize(0, 76))
             item.setData(Qt.ItemDataRole.UserRole, path)
             item.setToolTip(path)
             if opened is None or Path(path) != opened:
@@ -2300,8 +1418,8 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.switch_menu.setEnabled(bool(self.switch_menu.actions()))
         has_recent = bool(self.recent_list.count())
         self.recent_list.setVisible(has_recent)
-        self.recent_hint.setText("Nhấp đúp hoặc nhấn Enter để mở một bộ truyện." if has_recent else
-                                 "Chưa có bộ truyện nào. Tạo dự án để thêm EPUB/PDF đầu tiên.")
+        self.recent_hint.setText('Nhấp đúp hoặc nhấn Enter để mở một bộ truyện.' if has_recent else
+                                 'Chưa có sách nào. Thả EPUB/PDF vào cửa sổ hoặc bấm Chọn EPUB / PDF.')
         self._filter_library()
 
     def _update_library_menu(self) -> None:
@@ -2355,7 +1473,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self._start_worker(copy, imported, stage='import')
 
     def _delete_project(self) -> None:
-        if self._busy():
+        if self._busy() or not self._save_translation_drafts():
             return
         item = self.recent_list.currentItem()
         if self.project is None and not item:
@@ -2384,7 +1502,10 @@ class MainWindow(RunControlsMixin, QMainWindow):
             def raise_error(exc: OSError) -> NoReturn:
                 raise exc
             for parent, dirs, files in os.walk(root, onerror=raise_error):
-                if Path(parent) != root and any(f.casefold() == 'project.db' for f in files):
+                parent_path = Path(parent)
+                if (parent_path != root
+                        and not project_runs.is_internal_run_dir(root, parent_path)
+                        and any(f.casefold() == 'project.db' for f in files)):
                     raise ValueError(f'Thư mục chứa dự án khác: {parent}. Hãy chuyển dự án đó ra ngoài trước.')
                 for dirname in dirs:
                     child = Path(parent, dirname)
@@ -2411,7 +1532,14 @@ class MainWindow(RunControlsMixin, QMainWindow):
             _warn(self, f'Chưa xóa hết dữ liệu. Kiểm tra tệp còn lại tại:\n{staged}\n\n{exc}')
 
     def _set_project(self, opened: Project | None, name: str = '') -> None:
-        assert not self._busy()
+        if self._busy():
+            if opened is not None and opened is not self.project:
+                opened.close()
+            return
+        if not self._prepare_project_change():
+            if opened is not None and opened is not self.project:
+                opened.close()
+            return
         if self.project is not None and self.project is not opened:
             self.project.close()
         self.project = opened
@@ -2419,8 +1547,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self._run_volume = next((v.id for v in opened.volumes() if str(v.id) == saved_volume), None) if opened else None
         if opened is not None:
             self._refresh_recent_projects(opened.root)
-        self._quick_project = bool(opened and opened.setting("quick_import_state") == "ready"
-                                   and self._target_lang() == TARGET)
+        self._quick_project = bool(opened and self._target_lang() == TARGET)
         self._quick_roles = {}
         self._voices_cache.clear()
         self._catalog_engine = str(self.machine.value("tts/engine", "vieneu"))
@@ -2433,6 +1560,11 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self._manual_translations.clear()
         self.cast_table.setRowCount(0)
         self._quick_action = ""
+        self._translation_drafts.clear()
+        self._editing_span_id = None
+        with QSignalBlocker(self.conversion_mode):
+            self.conversion_mode.setCurrentIndex(self.conversion_mode.findData(
+                opened.setting('conversion_mode', 'edit') if opened else 'edit'))
         self._set_progress("")
         self.progress_log.clear()
         self.project_lbl.setText(opened.setting('project_title', name or opened.root.name) if opened else '')
@@ -2448,9 +1580,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
             self.volume_combo.clear()
         self._spans = []
         self.source_edit.clear()
-        self.translation_edit.clear()
         self.translation_input.clear()
-        self.edit_translation_btn.setChecked(False)
         self.segments_btn.setChecked(False)
         self.dialogue_character.clear()
         self.audio_table.setRowCount(0)
@@ -2461,8 +1591,18 @@ class MainWindow(RunControlsMixin, QMainWindow):
             if chapter is not None:
                 self._select_chapter(chapter)
 
-    def _run_header_action(self) -> None:
-        self._continue_epub(self._header_volume())
+    def _run_header_action(self, *, all_volumes: bool = False) -> None:
+        if not self._save_translation_drafts():
+            return
+        self._auto_running = False
+        if self._quick_mode() and self._quick_action != 'uncertain':
+            try:
+                self._render_config()
+            except ValueError as exc:
+                self._set_progress(f'Thiết lập giọng đọc trước khi chạy: {exc}', recovery=self.settings_action)
+                return
+            self._auto_running = True
+        self._continue_epub(None if all_volumes else self._header_volume())
 
     def _header_volume(self) -> int | None:
         return self.volume_combo.currentData() if len(self._volume_titles) > 1 else self._run_volume
@@ -2523,7 +1663,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
             return "finished"
         if state == "done":
             return {1: "review", 2: "translation_review", 3: "audio_review"}[phase]
-        if phase in {1, 2} and (project.setting("goal_mode") != "1"
+        if phase in {1, 2} and (project.setting('conversion_mode') != 'quick' and project.setting('goal_mode') != '1'
                            and project.setting("quick_manual_address") == "1"
                            and project.setting("quick_address_reviewed") != "1"):
             return "address"
@@ -2553,15 +1693,51 @@ class MainWindow(RunControlsMixin, QMainWindow):
             self._start_epub_translation()
         elif self._quick_action == "render":
             self._start_epub_render()
-        elif self._quick_action in {"review", "translation_review", "audio_review"}:
-            self._show_phase_review(self._pending_phase(self.project, self._run_volume))
+        elif self._quick_action in {'review', 'translation_review', 'audio_review'}:
+            phase = self._pending_phase(self.project, self._run_volume)
+            if self._auto_running:
+                self._after_phase(phase)
+            elif (phase == 1 and self.tabs.currentWidget() is self.cast_tab and self._voices_cache.get(TARGET)
+                  or phase == 2 and self.tabs.currentIndex() == 0
+                  or phase == 3 and self.tabs.currentWidget() is self.export_tab):
+                self.phase_nav.setCurrentIndex(phase - 1)
+                self._approve_phase()
+            else:
+                self._show_phase_review(phase)
         else:
             self._start_epub_prepare()
+
+    def _after_phase(self, phase: int) -> None:
+        if self.project is None or self._closing:
+            return
+        if not self._auto_running or not self._quick_mode() or self._tasks.is_paused():
+            self._auto_running = False
+            self._show_phase_review(phase)
+            return
+        try:
+            _workflow.approve_phase(self.project, phase, self._run_volume,
+                                    engine=str(self.machine.value('tts/engine', 'vieneu')))
+        except (ValueError, sqlite3.Error) as exc:
+            self._auto_running = False
+            self._show_phase_review(phase)
+            self._set_progress(f'Cần kiểm tra bước {phase}: {exc}', recovery=self.error_log_action)
+            return
+        self._refresh_all(refresh_glossary=False)
+        if phase == 3:
+            self._auto_running = False
+            self._show_epub_exports()
+        else:
+            QTimer.singleShot(0, self._continue_automatic)
+
+    def _continue_automatic(self) -> None:
+        if self._auto_running and self._quick_mode() and not self._busy() and not self._closing:
+            self._advance_epub()
 
     def _retry_epub(self) -> None:
         if self._busy() or self._quick_action != "uncertain":
             return
         if _ask(self, "Máy chủ có thể đã xử lý và tính phí. Xác nhận gửi lại phần chưa rõ?"):
+            self._auto_running = self._quick_mode()
             assert self.project is not None
             phase = self._pending_phase(self.project, self._run_volume)
             if phase == 1:
@@ -2588,6 +1764,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
             self._set_progress(f"Mở Cài đặt để tiếp tục: {exc}", recovery=self.settings_action)
             return
         if client is not None and not self._require_consent(client):
+            self._auto_running = False
             self._set_progress("Chưa cấp quyền gửi truyện đến máy chủ. Nhấn Tiếp tục khi sẵn sàng.")
             return
 
@@ -2596,14 +1773,18 @@ class MainWindow(RunControlsMixin, QMainWindow):
         def done(voices: list[Voice]) -> None:
             self._voices_cache[TARGET] = voices
             self._refresh_epub_action()
-            self._show_epub_review()
+            self._after_phase(1)
 
-        self.phase_combo.setCurrentIndex(0)
-        self._set_progress("Phase 1/3 · Đang chuẩn bị dịch và phân vai…")
+        volume_id = self._run_volume
+        if restart:
+            self.audio_player.clear()
+        self.phase_nav.setCurrentIndex(0)
+        self._set_progress('Bước 1/3 · Đang chuẩn bị bản dịch, nhân vật và giọng đọc…')
         self._start_worker(
-            lambda progress: prepare_book(project, client, tts, progress, self._pause.is_set,
-                                          retry_uncertain=retry_uncertain, volume_id=self._run_volume,
-                                          chapter_id=chapter_id, restart=restart),
+            lambda progress: prepare_book(project, client, tts, progress, self._tasks.is_paused,
+                                          retry_uncertain=retry_uncertain, volume_id=volume_id,
+                                          chapter_id=chapter_id, restart=restart,
+                                          voice_cache_path=self._voice_cache_path),
             done, stage="prepare", chat=client,
         )
 
@@ -2620,148 +1801,134 @@ class MainWindow(RunControlsMixin, QMainWindow):
             self._set_progress(f"Mở Cài đặt để tiếp tục: {exc}", recovery=self.settings_action)
             return
         if client is not None and not self._require_consent(client):
+            self._auto_running = False
             self._set_progress("Chưa cấp quyền gửi truyện đến máy chủ. Phase 2 chưa chạy.")
             return
-        self.phase_combo.setCurrentIndex(1)
-        self._set_progress("Phase 2/3 · Đang kiểm tra bản dịch…")
+        volume_id = self._run_volume
+        engine = str(self.machine.value("tts/engine", "vieneu"))
+        self.phase_nav.setCurrentIndex(1)
+        self._set_progress('Bước 2/3 · Đang kiểm tra bản dịch…')
         self._start_worker(
             lambda progress: _workflow.translate_book(
-                project, client, progress, self._pause.is_set, retry_uncertain=retry_uncertain,
-                engine=str(self.machine.value("tts/engine", "vieneu")),
-                volume_id=self._run_volume, chapter_id=chapter_id, restart=restart,
+                project, client, progress, self._tasks.is_paused, retry_uncertain=retry_uncertain,
+                engine=engine, volume_id=volume_id, chapter_id=chapter_id, restart=restart,
             ),
-            lambda _result: self._show_phase_review(2), stage="prepare", chat=client,
+            lambda _result: self._after_phase(2), stage='prepare', chat=client,
         )
-
-    def _schedule_goal(self) -> None:
-        project = self.project
-        if project is None or self._busy() or self._closing or project.setting("goal_mode") != "1":
-            return
-        chapters = _workflow.included_chapters(self._chapters, self._run_volume)
-        if not chapters:
-            return
-        if self._quick_project:
-            self._refresh_epub_action()
-            self._update_controls()
-            if self._quick_action == "finished":
-                self._show_epub_exports()
-                return
-            if self._quick_action == "uncertain":
-                self._set_progress("Máy chủ có thể đã xử lý và tính phí. Chưa tự động gửi lại.")
-                return
-            if self._quick_action == "prepare":
-                self._start_epub_prepare()
-            return
-        uncertain = bool(_workflow.uncertain_work(project, chapters))
-        if uncertain:
-            self._set_progress("Máy chủ có thể đã xử lý và tính phí. Chưa tự động gửi lại.")
-            return
-        if not any(project.status(c.id, "analyze", "") != "done" or needs_scene(project, c.id) for c in chapters):
-            return
-        try:
-            client = self._chat_client()
-        except (ValueError, ChatError) as exc:
-            self._set_progress(f"Mở Cài đặt để tiếp tục: {exc}", recovery=self.settings_action)
-            return
-        if not project.has_consent(client.config.base_url):
-            self._set_progress("Chưa cấp quyền gửi nội dung đến máy chủ; bấm Chạy để xác nhận.")
-            return
-
-        def job(progress: _Progress) -> None:
-            Runner(project).analyze_chapters(chapters, client, False, self._pause.is_set, progress)
-            if self._pause.is_set():
-                raise PausedError("Đã tạm dừng phân tích.")
-
-        def done(_result: object) -> None:
-            self._set_progress("Đã phân tích xong các chương đã chọn.")
-
-        self._set_progress("Đang tự động phân tích các chương đã chọn…")
-        self._start_worker(job, done, stage="goal_manual", chat=client)
 
     def _show_epub_review(self) -> None:
         self.cast_ver.setCurrentIndex(0)
         self._refresh_cast()
         self.tabs.setCurrentWidget(self.cast_tab)
-        self._set_progress("Phase 1/3 · Kiểm tra nhân vật và giọng đọc. Duyệt để xem bản dịch đã tạo.")
+        self._set_progress('Bước 1/3 · Kiểm tra nhân vật và giọng đọc, rồi bấm Duyệt giọng và bản dịch.')
         self._update_header()
         if not self._voices_cache.get(TARGET) and not self._busy():
             self._load_voices()
 
     def _show_phase_review(self, phase: int) -> None:
-        self.phase_combo.setCurrentIndex(phase - 1)
+        self.phase_nav.setCurrentIndex(phase - 1)
         if phase == 1:
             self._show_epub_review()
         elif phase == 2:
             self.tabs.setCurrentIndex(0)
-            self._set_progress("Phase 2/3 · Đã dịch xong. Chọn chương để đọc và sửa, rồi duyệt để tạo MP3.")
+            self._set_progress('Bước 2/3 · Đã dịch xong. Đọc và sửa nếu cần, rồi bấm Duyệt và tạo MP3.')
             self._update_controls()
         else:
             self._show_epub_exports()
 
     def _update_phase_controls(self) -> None:
         project = self._read_project()
-        if not self._quick_project or project is None or not self._chapters:
-            self.phase_controls.setVisible(False)
+        visible = self._quick_project and project is not None and bool(self._chapters)
+        self.phase_controls.setVisible(visible)
+        if not visible or project is None:
             return
-        self.phase_controls.setVisible(True)
-        phase = self.phase_combo.currentData()
+        phase = self.phase_nav.currentIndex() + 1
         volume = self._run_volume
         chapters = _workflow.included_chapters(self._chapters, volume)
+        scope = [c for c in self._chapters if volume is None or c.volume_id == volume]
+        omitted = len(scope) - len(chapters)
         states = {number: _workflow.phase_state(project, number, volume,
-                                               engine=str(self.machine.value("tts/engine", "vieneu")))
+                                               engine=str(self.machine.value('tts/engine', 'vieneu')))
                   for number in (1, 2, 3)}
-        busy = self._busy()
-        active = self._execution_phase if busy and self._worker_stage in {"prepare", "render"} else None
-        pending = self._pending_phase(project, volume)
-        labels = {"pending": "Chưa hoàn tất", "done": "Đã xử lý · Chờ duyệt", "approved": "Đã duyệt"}
-        for number, step in enumerate(self.phase_steps, 1):
-            status = labels[states[number]]
-            if number == active:
-                status = "Đang tạm dừng…" if self._pause.is_set() else "Đang xử lý"
-            elif states[number] == "pending":
-                if number == self._execution_phase and self._pipeline_error:
-                    status = "Lỗi · Xem nhật ký"
-                elif number == pending and self._quick_action == "uncertain":
-                    status = "Chưa rõ kết quả · Cần xác nhận gửi lại"
-                elif number == pending and self._pause.is_set():
-                    status = "Đã tạm dừng"
-                elif number > pending:
-                    status = "Chờ duyệt phase trước"
-            title = self.phase_combo.itemText(number - 1)
-            step.setText(f"{title}\n{status}")
-            selected = "true" if number == phase else "false"
-            if step.property("pipelineSelected") != selected:
-                step.setProperty("pipelineSelected", selected)
-                step.style().unpolish(step)
-                step.style().polish(step)
-        scope = f"tập {volume}" if volume is not None else "cả bộ"
-        execution = f"Đang chạy phase {active}" if active else f"Phase cần tiếp tục: {pending}"
-        self.phase_status.setText(
-            f"{execution} · Đang xem phase {phase} · {scope}, {len(chapters)} chương đã chọn. "
-            "Pre-scan toàn tập trước khi dịch song song. Xử lý xong vẫn cần bạn duyệt."
-        )
-        ready = bool(chapters) and not busy and all(states[previous] == "approved" for previous in range(1, phase))
+        names = ('Giọng', 'Bản dịch', 'Audio')
+        labels = {'pending': 'chưa xong', 'done': 'chờ duyệt', 'approved': 'đã duyệt'}
+        active = self._execution_phase if self._busy() else None
+        for number, name in enumerate(names, 1):
+            state = 'đang chạy' if number == active else labels[states[number]]
+            self.phase_nav.setTabText(number - 1, f'{number}. {name} · {state}')
+        current_audio = sum(project.audio_current(c.id, TARGET) for c in chapters)
+        progress = f'{current_audio}/{len(chapters)} chương chọn có audio hiện hành'
+        if omitted:
+            progress += f' · {omitted} chương bỏ qua hoặc không có nội dung'
+        if self._pipeline_error:
+            progress += ' · Đã dừng do lỗi, mở hướng dẫn xử lý để tiếp tục'
+        elif current_audio and states[3] == 'pending':
+            progress += ' · Cần kiểm tra quy trình hiện tại; tệp đã có vẫn nghe được'
+        self.phase_status.setText(progress)
+        ready = bool(chapters) and not self._busy() and all(states[n] == 'approved' for n in range(1, phase))
         current = self._current_chapter()
-        self.phase_combo.setEnabled(not busy)
+        editing = not self._quick_mode()
+        self.phase_nav.setEnabled(not self._busy())
+        self.retry_phase_btn.setVisible(editing)
         self.retry_phase_btn.setEnabled(ready)
-        self.retry_phase_btn.setToolTip(f"Chạy lại phase {phase} cho {scope}. Có xác nhận trước khi chạy.")
-        self.retry_chapter_btn.setVisible(phase in {1, 2})
+        self.retry_phase_btn.setToolTip(f'Chạy lại bước {phase}. Có xác nhận trước khi xóa kết quả hoặc gọi AI.')
+        self.retry_chapter_btn.setVisible(editing and phase in {1, 2})
         self.retry_chapter_btn.setEnabled(ready and current is not None and current in chapters)
-        self.retry_chapter_btn.setToolTip(f"Phase {phase}: {current.title}" if current else "Chọn chương ở cột trái.")
-        self.approve_phase_btn.setText({1: "Duyệt giọng và xem bản dịch", 2: "Duyệt bản dịch và tạo MP3",
-                                       3: "Duyệt audio và hoàn tất"}[phase])
-        self.approve_phase_btn.setEnabled(ready and states[phase] == "done")
-        cast_approval = self._reviewing_epub() and self.tabs.currentWidget() is self.cast_tab
-        self.approve_phase_btn.setVisible(not (phase == 1 and cast_approval))
-        self.approve_render_btn.setVisible(cast_approval)
-        self.approve_render_btn.setEnabled(not busy and states[1] == "done" and bool(self._voices_cache.get(TARGET)))
+
+    def _hydrate_voices_from_cache(self, language: str) -> bool:
+        if self.machine.value("tts/engine", "vieneu") == "omnivoice":
+            omni_voices = list_omnivoice_voices(self._omni_voice_dir(), language)
+            if omni_voices:
+                self._voices_cache[language] = omni_voices
+                base_count = sum(1 for v in omni_voices if not v.base_voice_id and not v.emotion)
+                emotion_count = len(omni_voices) - base_count
+                self._catalog_state[language] = (
+                    f"Đã nạp {base_count} giọng gốc và {emotion_count} mẫu cảm xúc cho {language} từ thư mục giọng."
+                    if emotion_count else f"Đã nạp {base_count} giọng cho {language} từ thư mục giọng."
+                )
+                return True
+        if self._voices_cache.get(language):
+            return True
+        if not self._voice_cache_path.is_file():
+            return False
+        try:
+            cached = load_cached_voices(self._voice_cache_path, self._tts_config(), language)
+        except (OSError, ValueError):
+            return False
+        if not cached:
+            return False
+        self._voices_cache[language] = cached
+        self._catalog_state[language] = f"Đã nạp {len(cached)} giọng cho {language} (từ bộ nhớ đệm)."
+        return True
+
+    def _on_phase_tab_clicked(self, index: int) -> None:
+        if index != 0 or self._busy() or self.project is None:
+            return
+        if self._hydrate_voices_from_cache(TARGET):
+            self._refresh_cast()
+            return
+        engine = str(self.machine.value("tts/engine", "vieneu"))
+        if (engine, TARGET) in self._catalog_auto_attempted:
+            return
+        self._catalog_auto_attempted.add((engine, TARGET))
+        self.tabs.setCurrentWidget(self.cast_tab)
+        self._load_voices(silent_config_error=True)
+
+    def _view_phase(self, index: int) -> None:
+        if self._busy() or self.project is None:
+            return
+        if index == 0 and self._hydrate_voices_from_cache(TARGET):
+            self._refresh_cast()
+        self.tabs.setCurrentIndex({0: 2, 1: 0, 2: 3}[index])
+        self._update_phase_controls()
 
     def _approve_phase(self) -> None:
         project = self.project
         if project is None or self._busy():
             return
-        phase = self.phase_combo.currentData()
+        phase = self.phase_nav.currentIndex() + 1
         if phase == 1:
+            self._hydrate_voices_from_cache(TARGET)
             if not self._reviewing_epub() or not self._voices_cache.get(TARGET):
                 self._show_epub_review()
                 return
@@ -2783,7 +1950,8 @@ class MainWindow(RunControlsMixin, QMainWindow):
         project = self.project
         if project is None or self._busy() or not self._quick_project:
             return
-        phase = self.phase_combo.currentData()
+        self._auto_running = False
+        phase = self.phase_nav.currentIndex() + 1
         volume = self._run_volume
         chapter = self._current_chapter() if chapter_only else None
         chapters = _workflow.included_chapters(self._chapters, volume)
@@ -2802,7 +1970,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
             if phase == 1 and chapter is None else
             "Kết quả tự động và trạng thái duyệt phía sau cần cập nhật. Giữ sửa tay và giọng đã lưu.\n\n"
         )
-        if not _ask(self, f"Chạy lại phase {phase} cho {scope}?\n\n{reset_notice}"
+        if not _ask(self, f'Chạy lại bước {phase} cho {scope}?\n\n{reset_notice}'
                     "Yêu cầu AI có thể tính phí lại."):
             return
         self._run_volume = volume
@@ -2841,15 +2009,13 @@ class MainWindow(RunControlsMixin, QMainWindow):
                 return
             choices[role] = voice
         assert choices.keys() == self._quick_roles.keys()
-        relevant_roles = set(saved) | choices.keys()
-        selected_ids = valid_ids if allowed is None else valid_ids & allowed
-        if not (share and len(selected_ids) < len(relevant_roles)):
+        if not share:
             assignments = {role: value[1] for role, value in saved.items()}
             assignments.update(choices)
             for role, voice in choices.items():
                 if voice != saved.get(role, ("", "", False))[1] and any(
                         other != role and assigned == voice for other, assigned in assignments.items()):
-                    _warn(self, "Giọng mới đã dùng cho vai khác. Chỉ cho phép dùng chung khi thiếu giọng và đã lưu lựa chọn dùng chung.")
+                    _warn(self, "Giọng mới đã dùng cho vai khác. Bật tùy chọn Cho phép dùng chung giọng trong Cài đặt để dùng chung.")
                     return
         for role, voice in choices.items():
             project.set_voice(TARGET, role, identity, voice, True)
@@ -2877,12 +2043,15 @@ class MainWindow(RunControlsMixin, QMainWindow):
         except ValueError as exc:
             self._set_progress(f"Kiểm tra Cài đặt và FFmpeg để tiếp tục: {exc}", recovery=self.settings_action)
             return
-        self.phase_combo.setCurrentIndex(2)
-        self._set_progress("Phase 3/3 · Đang tạo MP3 từng chương…")
+        volume_id = self._run_volume
+        if restart:
+            self.audio_player.clear()
+        self.phase_nav.setCurrentIndex(2)
+        self._set_progress('Bước 3/3 · Đang tạo MP3 từng chương…')
         self._start_worker(
-            lambda progress: render_book(project, config, progress, self._pause.is_set,
-                                         volume_id=self._run_volume, restart=restart),
-            lambda _result: self._show_phase_review(3), stage="render",
+            lambda progress: render_book(project, config, progress, self._tasks.is_paused,
+                                         volume_id=volume_id, restart=restart),
+            lambda _result: self._after_phase(3), stage='render',
         )
 
     def _show_epub_exports(self) -> None:
@@ -2898,7 +2067,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         else:
             self._set_progress('Đã tạo MP3 và bản dịch TXT.')
         if self._quick_action == "audio_review":
-            self._set_progress("Phase 3/3 · Đã tạo MP3. Nghe kiểm tra rồi bấm Duyệt audio và hoàn tất.")
+            self._set_progress('Bước 3/3 · Đã tạo MP3. Nghe kiểm tra rồi bấm Hoàn tất bản audio.')
         self._update_controls()
 
     def _audio_lang(self, version: str) -> str:
@@ -2909,7 +2078,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         return self._chapters_by_id.get(item.data(Qt.ItemDataRole.UserRole)) if item else None
 
     def _busy(self) -> bool:
-        return self._worker is not None
+        return self._tasks.busy
 
     def _toggle_chapter_included(self) -> None:
         chapter = self._current_chapter()
@@ -3010,6 +2179,8 @@ class MainWindow(RunControlsMixin, QMainWindow):
         if self._busy():
             _warn(self, "Đợi tác vụ đang chạy kết thúc hoặc tạm dừng trước.")
             return
+        if not self._save_translation_drafts():
+            return
         try:
             if create:
                 title, ok = QInputDialog.getText(self, 'Tạo dự án', 'Tên bộ truyện:')
@@ -3069,27 +2240,45 @@ class MainWindow(RunControlsMixin, QMainWindow):
                     return
                 encoding = picked.strip()
         dialog = ChapterDialog(drafts, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
         try:
-            self.project.import_book(path, dialog.values())
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            values = dialog.values()
+        finally:
+            dialog.deleteLater()
+        try:
+            self.project.import_book(path, values)
         except (OSError, ValueError) as exc:
             _warn(self, str(exc))
             return
+        defaults = self._MachineDefaults(self.machine)
+        for key in self._QUICK_DEFAULTS:
+            val = defaults.setting(key)
+            if val and not self.project.setting(key):
+                self.project.set_setting(key, val)
+        if not self.project.setting('target_language'):
+            self.project.set_setting('target_language', TARGET)
+        if self.project.setting('target_language') == TARGET:
+            self.project.set_setting('quick_import_state', 'ready')
+        self._quick_project = self._target_lang() == TARGET
         self._refresh_all()
 
     def _edit_chapters(self) -> None:
-        if self.project is None or self._busy():
+        if self.project is None or self._busy() or not self._save_translation_drafts():
             return
         chapters = self.project.chapters()
         if not chapters:
             return
         drafts = [DraftChapter(c.title, c.text, c.included) for c in chapters]
         dialog = ChapterDialog(drafts, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
         try:
-            self.project.edit_chapters(dialog.values())
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            values = dialog.values()
+        finally:
+            dialog.deleteLater()
+        try:
+            self.project.edit_chapters(values)
         except ValueError as exc:
             _warn(self, str(exc))
             return
@@ -3102,41 +2291,43 @@ class MainWindow(RunControlsMixin, QMainWindow):
         defaults = self._MachineDefaults(self.machine)
         tts_keys = ("tts/engine", "tts/python", "tts/model", "tts/device", "tts/hf_cache")
         old_tts = [self.machine.value(key) for key in tts_keys]
-        old_goal = project.setting("goal_mode", "0") == "1" if project is not None else False
         dialog = SettingsDialog(project if project is not None else defaults, self.machine, self,
                                 log_root=project.root if project else self._library_dir,
-                                omni_voice_dir=self._omni_voice_dir())
+                                omni_voice_dir=self._omni_voice_dir(),
+                                voice_cache_path=self._voice_cache_path)
         dialog.usage_received.connect(self._record_usage)
         if section:
-            matches = dialog.section_nav.findItems(section, Qt.MatchFlag.MatchExactly)
+            target_section = "Giọng đọc offline" if section == "Giọng được phép dùng" else section
+            matches = dialog.section_nav.findItems(target_section, Qt.MatchFlag.MatchExactly)
             if matches:
                 dialog.section_nav.setCurrentItem(matches[0])
         if project is None or self._quick_project:
             dialog.target.setText(TARGET)
-            dialog.target.setReadOnly(True)
-            dialog.skip.hide()
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
+            dialog.target.setEnabled(False)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            has_voice_policy_drafts = bool(dialog.voice_policy_drafts)
+        finally:
+            dialog.key.clear()
+            dialog.deleteLater()
         tts_changed = old_tts != [self.machine.value(key) for key in tts_keys]
-        goal_changed = project is not None and old_goal != (project.setting("goal_mode", "0") == "1")
         if project is not None:
             for key in self._QUICK_DEFAULTS:
                 defaults.set_setting(key, project.setting(key))
-            if self._quick_project and (tts_changed or goal_changed):
+            if self._quick_project and tts_changed:
                 project.set_setting(_workflow.voice_approval_key(project, self._run_volume), '0')
                 _workflow.invalidate_phases(project, 1, _workflow.included_chapters(self._chapters, self._run_volume))
         if tts_changed:
             self._voices_cache.clear()
             self._catalog_state.clear()
-        if tts_changed or goal_changed or not self._quick_project:
+            self._catalog_auto_attempted.clear()
+        if tts_changed or not self._quick_project:
             self._refresh_all()
-        elif dialog.voice_policy_drafts:
+        elif has_voice_policy_drafts:
             self._refresh_cast()
         self._set_progress("Đã cập nhật cài đặt.")
-
-    def _on_task_changed(self) -> None:
-        self._refresh_chapters()
-        self._update_controls()
+        self._update_readiness()
 
     def _refresh_all(self, *, refresh_glossary: bool = True) -> None:
         self._refresh_chapters()
@@ -3146,10 +2337,13 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self._refresh_exports()
         self._update_controls()
 
-    def _refresh_epub_after_edit(self, phase: int = 1, *, all_chapters: bool = False) -> None:
+    def _refresh_epub_after_edit(self, phase: int = 1, *, all_chapters: bool = False,
+                                chapter_ids: set[int] | None = None) -> None:
         if self._quick_project and self.project is not None:
             current = self._current_chapter()
             chapters = self._chapters if all_chapters else ([current] if current is not None else [])
+            if chapter_ids is not None:
+                chapters = [chapter for chapter in self._chapters if chapter.id in chapter_ids]
             with self.project.db:
                 self.project.db.executemany(
                     "UPDATE chapter_runs SET state='done' WHERE chapter=? AND kind='phase' AND version=? AND state='approved'",
@@ -3256,6 +2450,14 @@ class MainWindow(RunControlsMixin, QMainWindow):
                              if previous is not None and span.id == previous.id), -1)
         if selected_row < 0 and self._spans:
             selected_row = 0
+        chapter_warnings = (
+            project.db.execute(
+                'SELECT start, end, message FROM script_warnings WHERE chapter=? ORDER BY code',
+                (chapter.id,),
+            ).fetchall()
+            if project and chapter
+            else []
+        )
         with QSignalBlocker(table):
             table.setRowCount(len(self._spans))
             for row, span in enumerate(self._spans):
@@ -3274,10 +2476,11 @@ class MainWindow(RunControlsMixin, QMainWindow):
                     flags.append("tay")
                 if span.stale:
                     flags.append("cần xem lại")
-                warnings = [message for message, in project.db.execute(
-                    'SELECT message FROM script_warnings WHERE chapter=? AND start<? AND end>? ORDER BY code',
-                    (chapter.id, span.end, span.start),
-                )] if project and chapter else []
+                warnings = [
+                    message
+                    for w_start, w_end, message in chapter_warnings
+                    if w_start < span.end and w_end > span.start
+                ]
                 if warnings:
                     flags.append("kiểm tra danh tính")
                 _set_table_row(table, row, (
@@ -3320,13 +2523,16 @@ class MainWindow(RunControlsMixin, QMainWindow):
             self.segments_btn.setChecked(False)
         self.role_combo.setEnabled(editable)
         self.save_role_btn.setEnabled(editable)
-        self.translation_edit.setReadOnly(True)
         self.translation_input.setReadOnly(not editable)
-        self.edit_translation_btn.setEnabled(editable)
+        self.preview_span_btn.setEnabled(editable and bool(span and span.translation))
         self.save_tr_btn.setEnabled(editable)
         needs_confirmation = bool(span and span.stale and span.translation)
         self.confirm_tr_btn.setVisible(needs_confirmation)
         self.confirm_tr_btn.setEnabled(editable and needs_confirmation)
+        row = self.spans_table.currentRow()
+        self.previous_span_btn.setEnabled(row > 0)
+        self.next_span_btn.setEnabled(0 <= row < self.spans_table.rowCount() - 1)
+        self.span_context.setText(f'Đoạn {row + 1}/{len(self._spans)} · Alt+↑ / Alt+↓' if span else 'Chưa chọn đoạn')
 
     def _on_span_changed(self, row: int, _col: int = -1, previous_row: int = -1, _previous_col: int = -1) -> None:
         if row == previous_row and row >= 0:
@@ -3334,19 +2540,52 @@ class MainWindow(RunControlsMixin, QMainWindow):
         span = self._current_span()
         self._show_span(span)
 
+    def _move_span(self, delta: int) -> None:
+        row = self.spans_table.currentRow() + delta
+        while 0 <= row < self.spans_table.rowCount() and self.spans_table.isRowHidden(row):
+            row += delta
+        if 0 <= row < self.spans_table.rowCount():
+            self.spans_table.setCurrentCell(row, 0)
+
+    def _translation_changed(self) -> None:
+        if self._editing_span_id is not None and not self._busy():
+            self._translation_drafts[self._editing_span_id] = self.translation_input.toPlainText()
+            self.translation_save_status.setText('Đang chờ lưu… · Ctrl+S lưu ngay')
+            self._translation_save_timer.start()
+
+    def _save_translation_drafts(self) -> bool:
+        self._translation_save_timer.stop()
+        if not self._translation_drafts:
+            return True
+        if self.project is None or self._busy():
+            return False
+        try:
+            chapter_ids = {chapter for span_id in self._translation_drafts for chapter, in self.project.db.execute(
+                'SELECT chapter FROM spans WHERE id=?', (span_id,))}
+            with self.project.script_transaction():
+                for span_id, text in self._translation_drafts.items():
+                    self.project.set_translation(span_id, self._target_lang(), text)
+        except (ValueError, sqlite3.Error) as exc:
+            self.translation_save_status.setText('Chưa lưu được · Bản nháp vẫn giữ trong cửa sổ')
+            self._set_progress(f'Không lưu được bản dịch: {exc}')
+            return False
+        self._translation_drafts.clear()
+        self.translation_save_status.setText('Đã lưu · Ctrl+Z hoàn tác')
+        self._refresh_epub_after_edit(2, chapter_ids=chapter_ids)
+        return True
+
     def _show_span(self, span: Span | None, *, reveal: bool = True, reset_translation: bool = True) -> None:
         self._update_span_controls(span)
+        self._editing_span_id = span.id if span else None
         project = self._read_project()
         evidence = project.scene_evidence(span.id) if span and project else ""
         self.role_combo.setToolTip(f"Căn cứ gán vai theo cảnh: {evidence}" if evidence else "")
         if span is None:
-            self.translation_input.clear()
+            with QSignalBlocker(self.translation_input):
+                self.translation_input.clear()
             self.source_edit.setExtraSelections([])
-            self.translation_edit.setPlaceholderText("Chương chưa có đoạn đã phân tích.")
-            if not self.translation_edit.document().isEmpty():
-                self.translation_edit.clear()
             return
-        self.translation_edit.setPlaceholderText("Đoạn đang chọn chưa có bản dịch.")
+        self.translation_input.setPlaceholderText('Đoạn đang chọn chưa có bản dịch.')
         target_data = (span.role, span.character_id)
         if span.role == "narrator" and span.pov_type == "first_person" and project is not None:
             bound = voice_role_for_span(project, span)
@@ -3358,14 +2597,13 @@ class MainWindow(RunControlsMixin, QMainWindow):
             index = next(i for i in range(self.role_combo.count())
                          if self.role_combo.itemData(i) == ("extra_male", None))
         self.role_combo.setCurrentIndex(index)
-        translation = span.translation or ""
+        translation = self._translation_drafts.get(span.id, span.translation or '')
         if reset_translation and self.translation_input.toPlainText() != translation:
-            self.translation_input.setPlainText(translation)
-        if reset_translation and self.translation_edit.toPlainText() != translation:
-            scroll = self.translation_edit.verticalScrollBar().value()
-            self.translation_edit.setPlainText(translation)
+            scroll = self.translation_input.verticalScrollBar().value()
+            with QSignalBlocker(self.translation_input):
+                self.translation_input.setPlainText(translation)
             if not reveal:
-                self.translation_edit.verticalScrollBar().setValue(scroll)
+                self.translation_input.verticalScrollBar().setValue(scroll)
         if not reveal:
             return
         cursor = self.source_edit.textCursor()
@@ -3374,9 +2612,11 @@ class MainWindow(RunControlsMixin, QMainWindow):
         cursor.setPosition(start_u16)
         cursor.setPosition(end_u16, cursor.MoveMode.KeepAnchor)
         marker = QTextEdit.ExtraSelection()
-        marker.cursor = cursor
+        marker.cursor = QTextCursor(cursor)
+        marker.cursor.clearSelection()
+        marker.cursor.select(QTextCursor.SelectionType.LineUnderCursor)
         tint = themeColor()
-        tint.setAlpha(44)
+        tint.setAlpha(24)
         marker.format.setBackground(tint)
         self.source_edit.setExtraSelections([marker])
         cursor.setPosition(start_u16)
@@ -3403,16 +2643,9 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self._update_controls()
 
     def _save_translation(self) -> None:
-        span = self._current_span()
-        if self.project is None or span is None or self._busy():
-            return
-        try:
-            self.project.set_translation(span.id, self._target_lang(), self.translation_input.toPlainText())
-        except ValueError as exc:
-            _warn(self, str(exc))
+        if not self._translation_drafts or not self._save_translation_drafts():
             return
         self._refresh_spans()
-        self._refresh_epub_after_edit(2)
         self._refresh_exports()
         self._update_controls()
 
@@ -3492,11 +2725,16 @@ class MainWindow(RunControlsMixin, QMainWindow):
         char_id = self.dialogue_character.currentData()
         entries: list[tuple[object, str, str]] = []
         if project is not None and char_id is not None:
-            for chapter in self._chapters:
-                for span in project.spans(chapter.id):
-                    if span.character_id == char_id and span.text.strip():
-                        quote = " ".join(span.text.split())
-                        entries.append(((chapter.id, span.id), f"{chapter.title}: {quote[:120]}", quote))
+            for chapter_id, title, span_id, text in project.db.execute(
+                '''SELECT c.id, c.title, s.id, substr(c.text, s.start + 1, s.end - s.start)
+                   FROM spans s JOIN active_chapters c ON c.id = s.chapter
+                   WHERE s.character = ?
+                   ORDER BY c.volume_id, c.id, s.start''',
+                (char_id,),
+            ):
+                if text.strip():
+                    quote = " ".join(text.split())
+                    entries.append(((chapter_id, span_id), f"{title}: {quote[:120]}", quote))
         _set_list_items(self.dialogue_list, entries)
 
     def _jump_dialogue(self, item: QListWidgetItem) -> None:
@@ -3606,7 +2844,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
 
     def _update_cast_controls(self) -> None:
         review = self._reviewing_epub()
-        manual = self.manual_action.isChecked() or not self._quick_project
+        pro = not self._quick_mode()
         self.cast_controls.setVisible(True)
         omni = self.machine.value("tts/engine") == "omnivoice"
         self.omni_cast_controls.setVisible(omni)
@@ -3614,8 +2852,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.preview_voice_btn.setText("Nghe WAV mẫu" if omni else "Nghe câu mẫu")
         self.preview_voice_btn.setToolTip("Phát WAV mẫu đã lưu, không tạo lại giọng." if omni else "")
         for column in (1, 3, 4):
-            self.cast_table.setColumnHidden(column, not manual)
-        self.approve_render_btn.setVisible(review and self.tabs.currentWidget() is self.cast_tab)
+            self.cast_table.setColumnHidden(column, not pro)
         self.review_voices_btn.setVisible(
             self._quick_project and not review and not self._busy()
         )
@@ -3640,12 +2877,14 @@ class MainWindow(RunControlsMixin, QMainWindow):
         if self._catalog_engine != engine:
             self._voices_cache.clear()
             self._catalog_state.clear()
+            self._catalog_auto_attempted.clear()
             self._catalog_engine = engine
         version = self._version_for("audio", str(self.cast_ver.currentData()))
         if getattr(self, "_cast_version", None) != (engine, version):
             pending = {}
         self._cast_version = (engine, version)
         language = self._audio_lang(version)
+        self._hydrate_voices_from_cache(language)
         review = self._reviewing_epub()
         if review:
             self._quick_roles = voice_roles(project, self._run_volume)
@@ -3664,7 +2903,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
                 model, saved_voice, locked = saved.get(role_key, ("", "", False))
                 voice_id, locked = pending.get(role_key, (saved_voice, locked))
                 voice = voices.get(voice_id)
-                voice_label = f"{voice.label} ({voice.language})" if voice else voice_id or "Chưa gán"
+                voice_label = f'{voice.label} ({voice.language})' if voice else f'Giọng đã lưu · {voice_id[:6]}' if voice_id else 'Chưa gán'
                 if saved_voice and voices and saved_voice not in voices:
                     missing_saved.append(f"{label}: {saved_voice}")
                 status = "Chưa lưu" if role_key in pending else "Đã lưu" if saved_voice else "Chưa gán"
@@ -3799,12 +3038,9 @@ class MainWindow(RunControlsMixin, QMainWindow):
             if allowed is not None and voice_id not in allowed:
                 _warn(self, "Giọng này không có trong danh sách cho phép đã lưu.")
                 return
-            selected_ids = valid_ids if allowed is None else valid_ids & allowed
-            relevant_roles = set(saved) | {_table_item(self.cast_table, r, 0).data(Qt.ItemDataRole.UserRole)
-                                           for r in range(self.cast_table.rowCount())}
             duplicate = any(key != role_key and value[1] == voice_id for key, value in saved.items())
-            if duplicate and not (share and len(selected_ids) < len(relevant_roles)):
-                _warn(self, "Giọng này đã được gán cho vai khác. Chỉ cho phép dùng chung khi thiếu giọng và đã lưu lựa chọn dùng chung.")
+            if duplicate and not share:
+                _warn(self, "Giọng này đã được gán cho vai khác. Bật tùy chọn Cho phép dùng chung giọng trong Cài đặt để dùng chung.")
                 return
         try:
             identity = model_identity(self._tts_config())
@@ -3822,23 +3058,29 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self._refresh_exports()
         self._update_controls()
 
-    def _load_voices(self) -> None:
+    def _load_voices(self, *, silent_config_error: bool = False) -> None:
         if self.project is None or self._busy():
-            return
-        try:
-            tts = self._tts_config()
-        except ValueError as exc:
-            _warn(self, str(exc))
             return
         version = self._version_for("audio", str(self.cast_ver.currentData()))
         language = self._audio_lang(version)
+        try:
+            tts = self._tts_config()
+        except ValueError as exc:
+            if silent_config_error:
+                self._catalog_state[language] = f"Chưa thể tự nạp danh mục ({exc}). Kiểm tra Cài đặt."
+                self._refresh_cast()
+            else:
+                _warn(self, str(exc))
+            return
         self._catalog_state[language] = f"Đang nạp danh mục {language}…"
         self.catalog_status.setText(self._catalog_state[language])
 
         def job(progress: _Progress) -> tuple[str, list[Voice]]:
             progress("Đang nạp danh mục giọng…")
             with TtsSession(tts) as session:
-                return language, session.voices(language)
+                matched = session.voices(language)
+            save_cached_voices(self._voice_cache_path, tts, language, matched)
+            return language, matched
 
         def done(result: tuple[str, list[Voice]]) -> None:
             lang, matched = result
@@ -3875,19 +3117,23 @@ class MainWindow(RunControlsMixin, QMainWindow):
             if not self._require_consent(client):
                 return
 
-        def job(progress: _Progress) -> None:
+        def job(progress: _Progress) -> list[Voice]:
             progress("Đang đề xuất phân vai…")
-            Runner(project).propose_voices(
+            return Runner(project).propose_voices(
                 version,
                 tts,
                 language,
                 chat=client,
                 retry_uncertain=retry_uncertain,
-                pause=self._pause.is_set,
+                pause=self._tasks.is_paused,
                 progress=progress,
+                voice_cache_path=self._voice_cache_path,
             )
 
-        def done(_result: object) -> None:
+        def done(voices: list[Voice]) -> None:
+            if voices:
+                self._voices_cache[language] = voices
+                self._catalog_state[language] = f"Đã nạp {len(voices)} giọng cho {language}."
             self._refresh_epub_after_edit(1, all_chapters=True)
             self._refresh_cast()
             self._refresh_exports()
@@ -4019,14 +3265,17 @@ class MainWindow(RunControlsMixin, QMainWindow):
                 sync_method(1)
             emotion.currentIndexChanged.connect(refresh_emotion)
         sync_method(method.currentIndex())
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        selected_emotion = str(emotion.currentData()) if emotion_sample else ""
-        name = (f"{base_voice.label[:77 - len(selected_emotion)]} ({selected_emotion})"
-                if base_voice is not None else label.text())
-        transcript = text.text()
-        instruction = instruct.text() if method.currentIndex() == 0 else ""
-        wav = reference.text() if method.currentIndex() == 1 else ""
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            selected_emotion = str(emotion.currentData()) if emotion_sample else ""
+            name = (f"{base_voice.label[:77 - len(selected_emotion)]} ({selected_emotion})"
+                    if base_voice is not None else label.text())
+            transcript = text.text()
+            instruction = instruct.text() if method.currentIndex() == 0 else ""
+            wav = reference.text() if method.currentIndex() == 1 else ""
+        finally:
+            dialog.deleteLater()
 
         def job(progress: _Progress) -> tuple[list[Voice], Path]:
             progress("Đang nạp OmniVoice và chuẩn bị giọng mẫu…")
@@ -4036,7 +3285,9 @@ class MainWindow(RunControlsMixin, QMainWindow):
                                                       base_voice_id=base_voice.id, emotion=selected_emotion)
                 else:
                     _, preview = session.create_voice(name, language, transcript, instruct=instruction, reference=wav)
-                return session.voices(language), preview
+                voices = session.voices(language)
+            save_cached_voices(self._voice_cache_path, tts, language, voices)
+            return voices, preview
 
         def done(result: tuple[list[Voice], Path]) -> None:
             self._voices_cache[language], preview = result
@@ -4044,7 +3295,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
             self._set_progress(f"Đã lưu mẫu {selected_emotion} cho {base_voice.label}. Phân vai và giọng kể giữ nguyên."
                                if base_voice is not None else
                                f"Đã lưu giọng {name.strip()}. Chọn giọng này cho vai muốn dùng.")
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(preview)))
+            self.audio_player.play(preview, f'Mẫu giọng · {name.strip()}')
 
         self._set_progress("Đang chuẩn bị giọng OmniVoice…")
         self._start_worker(job, done, stage="preview")
@@ -4065,8 +3316,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
             if voice is None or voice.preview is None or not voice.preview.is_file():
                 _warn(self, "Không tìm thấy WAV mẫu của giọng này. Nạp lại danh mục hoặc khôi phục thư mục giọng.")
                 return
-            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(voice.preview))):
-                _warn(self, "Không mở được WAV mẫu. Kiểm tra ứng dụng phát WAV mặc định của Windows.")
+            self.audio_player.play(voice.preview, voice.label)
             return
         try:
             tts = self._tts_config()
@@ -4083,10 +3333,40 @@ class MainWindow(RunControlsMixin, QMainWindow):
                 session.synthesize(_sample_text(language), voice_id, language, output)
             return str(output)
 
-        def done(path: object) -> None:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        def done(path: str) -> None:
+            self.audio_player.play(Path(path), 'Câu mẫu giọng đọc')
 
         self._start_worker(job, done, stage="preview")
+
+    def _preview_selected_span(self) -> None:
+        if not self._save_translation_drafts() or self.project is None or self._busy():
+            return
+        span = self._current_span()
+        if span is None:
+            return
+        text = self.translation_input.toPlainText().strip()
+        if not text:
+            self._set_progress('Đoạn này chưa có bản dịch để nghe.')
+            return
+        try:
+            config = self._tts_config()
+            role = voice_role_for_span(self.project, span)
+            saved = self.project.voice_assignments(self._target_lang(), config.engine).get(role)
+            if saved is None:
+                raise ValueError('Chọn giọng cho người nói trong Phân vai trước khi nghe.')
+        except ValueError as exc:
+            self._set_progress(str(exc), recovery=self.settings_action)
+            return
+        folder = Path(tempfile.mkdtemp(prefix='story-passage-'))
+        self._previews.append(folder)
+        output = folder / 'preview.wav'
+        language = self._target_lang()
+        def job(progress: _Progress) -> Path:
+            progress('Đang tạo audio cho đoạn đang chọn…')
+            with TtsSession(config) as session:
+                session.synthesize(text, saved[1], language, output)
+            return output
+        self._start_worker(job, lambda path: self.audio_player.play(path, 'Đoạn đang chọn'), stage='preview')
 
     def _audio_choice(self) -> tuple[int, int] | None:
         volume = self.volume_combo.currentData()
@@ -4141,7 +3421,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
                 elif not available and states[2] == "done":
                     labels[2] = "Thiếu tệp MP3"
                 for column, complete in enumerate((states[0] == "done", states[1] == "done", current and available)):
-                    totals[column] += int(complete)
+                    totals[column] += int(complete and chapter.included and bool(chapter.text.strip()))
                 if available and first_audio < 0:
                     first_audio = row
                 if not self._busy():
@@ -4151,16 +3431,18 @@ class MainWindow(RunControlsMixin, QMainWindow):
                     if other_key not in self._audio_rows and project.audio_playback_path(chapter.id, other).is_file():
                         self._audio_rows[other_key] = row
                 _set_table_row(self.audio_table, row, (
-                    f"Tập {chapter.volume_id} · {chapter.title}", *labels, mp3.name if available else "Chưa có tệp",
+                    f"Tập {chapter.volume_id} · {chapter.title}" + (' · Bỏ qua' if not chapter.included else ''),
+                    *labels, mp3.name if available else 'Chưa có tệp',
                 ))
                 _table_item(self.audio_table, row, 0).setData(Qt.ItemDataRole.UserRole, chapter.id)
                 _table_item(self.audio_table, row, 4).setToolTip(str(mp3))
             if first_audio >= 0 and self.audio_table.currentRow() < 0 and not self._busy():
                 self.audio_table.selectRow(first_audio)
-        total = len(self._chapters)
+        total = len(_workflow.included_chapters(self._chapters, None))
+        omitted = len(self._chapters) - total
         self.production_summary.setText(
-            f"Các tập và lần chạy đang mở · Phân tích {totals[0]}/{total} · "
-            f"Dịch {totals[1]}/{total} · Audio hiện hành có tệp {totals[2]}/{total}"
+            f'{total} chương chọn · {omitted} chương bỏ qua hoặc trống · '
+            f'Phân tích {totals[0]}/{total} · Dịch {totals[1]}/{total} · Audio hiện hành {totals[2]}/{total}'
         )
         self._update_playback_target()
         self._update_header()
@@ -4189,7 +3471,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         if not mp3.is_file():
             _warn(self, "Chương này chưa có tệp MP3.")
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(mp3)))
+        self.audio_player.play(mp3, item.text())
 
     def _open_audio_folder(self) -> None:
         if self.project is None or self._busy():
@@ -4238,148 +3520,13 @@ class MainWindow(RunControlsMixin, QMainWindow):
             return
         _info(self, f"Đã xuất bản dịch: {path_str}")
 
-    def _approve_sample(self) -> None:
-        if self.project is None or self._busy():
-            return
-        kind = str(self.task_combo.currentData())
-        version = self._version_for(kind, str(self.audio_ver.currentData()))
-        try:
-            self.project.approve(kind, version)
-        except ValueError as exc:
-            _warn(self, str(exc))
-            return
-        self._update_controls()
-        _info(self, f"Đã duyệt mẫu cho tác vụ {_KINDS[kind]}.")
-
-    def _confirm_run(self, scope: _RunScope) -> tuple[ChatClient | None, TtsConfig | None] | None:
-        assert self.project is not None
-        goal = self.project.setting("goal_mode") == "1"
-        kind, version, chapter_id = scope.kind, scope.version, scope.chapter_id
-        targets = [c for c in self.project.chapters() if c.included and c.text.strip()
-                   and (chapter_id is None or chapter_id == c.id)]
-        if not targets:
-            _warn(self, "Không có chương được chọn để chạy.")
-            return None
-        if chapter_id is None and not goal and not self.project.approved(kind, version):
-            _warn(self, "Duyệt chương mẫu của tác vụ này trước khi chạy hàng loạt.")
-            return None
-        if kind == "audio":
-            try:
-                tts = self._tts_config()
-            except ValueError as exc:
-                _warn(self, str(exc))
-                return None
-            if not goal:
-                collisions = Runner(self.project).audio_collisions(version, tts.engine)
-                if collisions and not _ask(
-                    self,
-                    "Có vai đang dùng chung giọng đọc:\n" + "\n".join(collisions) + "\n\nVẫn tiếp tục tạo audio?",
-                ):
-                    return None
-            return None, tts
-
-        try:
-            client = self._chat_client()
-        except (ValueError, ChatError) as exc:
-            _warn(self, str(exc))
-            return None
-        if not goal and self.project.setting("skip_estimate", "0") != "1":
-            chars = sum(len(c.text) for c in targets)
-            scan_volumes = {c.volume_id for c in targets if volume_prescan.eligible(self.project, c.volume_id)
-                            and volume_prescan.prescan_pending(self.project, c.volume_id)}
-            scan_chars = sum(len(c.text) for c in self.project.chapters()
-                             if c.volume_id in scan_volumes and c.included and c.text.strip())
-            approx_tokens = max(1, (chars + scan_chars) // 3)
-            rate_in = float(self.project.setting("input_rate", "0") or 0)
-            rate_out = float(self.project.setting("output_rate", "0") or 0)
-            if rate_in > 0 or rate_out > 0:
-                est = (approx_tokens / 1000.0) * (rate_in + rate_out)
-                cost_line = f"Ước tính sơ bộ: ~{approx_tokens:,} token vào/ra (~{est:.4f})."
-            else:
-                cost_line = "Chưa nhập đơn giá nên không tính được chi phí."
-            if not _ask(
-                self,
-                f"Phạm vi: {len(targets)} chương ({chars:,} ký tự)."
-                + (f"\n{targets[0].title}" if chapter_id is not None else "")
-                + (f"\nPre-scan gửi các chương không bị bỏ qua trong toàn bộ {len(scan_volumes)} tập, "
-                   f"gồm {scan_chars:,} ký tự, kể cả ngoài phạm vi dịch đã chọn." if scan_volumes else "")
-                + f"\n{cost_line}\n\nTiếp tục?",
-            ):
-                return None
-        if not self._require_consent(client):
-            return None
-        return client, None
-
-    def _start_run(self, bulk: bool, retry_uncertain: bool) -> None:
-        if self.project is None or self._busy():
-            return
-        current = self._current_chapter()
-        if not bulk and current is None:
-            _warn(self, "Không có chương được chọn để chạy.")
-            return
-        kind = str(self.task_combo.currentData())
-        version = self._version_for(kind, str(self.audio_ver.currentData()))
-        self._run_scope(_RunScope(kind, version, current.id if current and not bulk else None), retry_uncertain)
-
-    def _run_scope(self, scope: _RunScope, retry_uncertain: bool) -> None:
-        project = self.project
-        if project is None or self._busy():
-            return
-        confirmed = self._confirm_run(scope)
-        if confirmed is None:
-            return
-        client, tts = confirmed
-        source_lang = self._source_lang()
-
-        def job(progress: _Progress) -> None:
-            Runner(project).run(
-                scope.kind,
-                scope.version,
-                scope.chapter_id,
-                chat=client,
-                tts=tts,
-                language=source_lang,
-                retry_uncertain=retry_uncertain,
-                pause=self._pause.is_set,
-                progress=progress,
-            )
-
-        def done(_result: object) -> None:
-            self._set_progress("Đã tạm dừng." if self._pause.is_set() else "Hoàn tất.")
-
-        chapter = next((c for c in self._chapters if c.id == scope.chapter_id), None)
-        retry_label = chapter.title if chapter else "tất cả chương đã chọn"
-
-        def retry(message: str) -> None:
-            if _ask(self, f"{message}\n\nGửi lại các phần chưa rõ ({retry_label}) ngay bây giờ?"):
-                self._run_scope(scope, True)
-
-        self._start_worker(job, done, chat=client, retry=retry)
-
-    def _retry_uncertain(self) -> None:
-        if self.project is None or self._busy():
-            return
-        kind = str(self.task_combo.currentData())
-        version = self._version_for(kind, str(self.audio_ver.currentData()))
-        if not _ask(self, "Máy chủ có thể đã xử lý và tính phí. Xác nhận gửi lại phần chưa rõ?"):
-            return
-        self._start_run(self.project.approved(kind, version) or self.project.setting("goal_mode") == "1", True)
-
     def _view_error_log(self) -> None:
         root = self.project.root if self.project else self._library_dir
         path = root / 'chat-errors.jsonl'
         if path.is_symlink() or not path.is_file() or path.resolve().parent != root.resolve():
             _info(self, f"Chưa có tệp log lỗi tại {root}.")
             return
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Log lỗi đã lưu")
-        layout = QVBoxLayout(dialog)
-        location = LineEdit()
-        location.setText(str(path))
-        location.setReadOnly(True)
-        layout.addWidget(location)
-        view = PlainTextEdit()
-        view.setReadOnly(True)
+        text = ''
         try:
             with path.open('rb') as log:
                 size = log.seek(0, 2)
@@ -4388,14 +3535,16 @@ class MainWindow(RunControlsMixin, QMainWindow):
                     log.readline()
                 else:
                     log.seek(0)
-                view.setPlainText(log.read().decode('utf-8', errors='replace'))
+                text = log.read().decode('utf-8', errors='replace')
         except OSError as exc:
             _warn(self, f"Không đọc được tệp log: {exc}")
             return
-        layout.addWidget(view)
-        dialog.resize(820, 440)
-        view.verticalScrollBar().setValue(view.verticalScrollBar().maximum())
-        dialog.exec()
+        dialog = ErrorDialog(text, self)
+        try:
+            dialog.requested_settings.connect(self._open_settings)
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _set_progress(self, message: str, *, recovery: QAction | None = None) -> None:
         self.progress_lbl.setText(message)
@@ -4414,7 +3563,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
 
     @Slot(str)
     def _worker_progress(self, message: str) -> None:
-        if not self._pause.is_set():
+        if not self._tasks.is_paused():
             self._set_progress(message)
         else:
             self.progress_log.appendPlainText(" ".join(message.splitlines()))
@@ -4459,6 +3608,8 @@ class MainWindow(RunControlsMixin, QMainWindow):
                       stage: str = "manual", chat: ChatClient | None = None,
                       retry: Callable[[str], None] | None = None) -> None:
         assert not self._busy()
+        if not self._save_translation_drafts():
+            return
         if self.project is not None:
             try:
                 self._reader = self.project.open_read_only()
@@ -4469,59 +3620,29 @@ class MainWindow(RunControlsMixin, QMainWindow):
                 self._set_progress(f"Không thể mở dữ liệu để xem trong khi chạy: {exc}")
                 return
             self._read_timer.start()
-        self._worker_retry = retry
-        self._pause.clear()
-        self._worker_done = None
-        self._worker_result = None
-        self._worker_error = None
-        self._worker_stage = stage
-        self._worker_chat = chat
         if stage in {"prepare", "render"}:
-            self._execution_phase = self.phase_combo.currentData()
+            self._execution_phase = self.phase_nav.currentIndex() + 1
             self._pipeline_error = False
         self.recovery_btn.hide()
         if stage == "catalog":
             self.catalog_status.setText("Đang nạp danh mục giọng…")
 
-        def run(progress: _Progress) -> _Result:
-            result = job(progress)
-            self._worker_done = lambda: done(result)
-            return result
-
-        worker = Worker(run, self, log_root=self.project.root if self.project else self._library_dir, stage=stage)
-        self._worker = worker
+        self._tasks.start(job, done, log_root=self.project.root if self.project else self._library_dir,
+                          stage=stage, chat=chat, retry=retry)
         self._update_controls()
-        worker.progress.connect(self._worker_progress)
-        worker.finished_ok.connect(self._store_worker_result)
-        worker.failed.connect(self._store_worker_error)
-        worker.finished.connect(self._finish_worker)
-        worker.finished.connect(worker.deleteLater)
         self._elapsed_start = monotonic()
         self._update_elapsed()
         self.elapsed_lbl.show()
         self._elapsed_timer.start()
-        worker.start()
 
     @Slot(object)
-    def _store_worker_result(self, result: object) -> None:
-        self._worker_result = result
-
-    @Slot(str, bool)
-    def _store_worker_error(self, message: str, uncertain: bool) -> None:
-        self._worker_error = (message, uncertain)
-
-    @Slot()
-    def _finish_worker(self) -> None:
+    def _finish_worker(self, outcome: TaskOutcome) -> None:
         self._elapsed_timer.stop()
         self._update_elapsed()
         self._elapsed_start = None
         self.progress_log.appendPlainText(self.elapsed_lbl.text())
-        done, result, error = self._worker_done, self._worker_result, self._worker_error
-        retry, self._worker_retry = self._worker_retry, None
-        stage = self._worker_stage
-        self._worker_done = self._worker_result = self._worker_error = self._worker = None
-        self._worker_stage = ""
-        self._worker_chat = None
+        done, result, error = outcome.done, outcome.result, outcome.error
+        retry, stage = outcome.retry, outcome.stage
         self._stop_browsing()
         if self._closing:
             if isinstance(result, Project):
@@ -4533,6 +3654,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         else:
             self._refresh_all(refresh_glossary=False)
         if error is not None:
+            self._auto_running = False
             message, uncertain = error
             self._set_progress(message, recovery=None if uncertain else self.error_log_action)
             if stage in {"prepare", "render"}:
@@ -4547,21 +3669,18 @@ class MainWindow(RunControlsMixin, QMainWindow):
                 self._update_controls()
             elif uncertain and retry is not None:
                 retry(message)
-            elif stage == "goal_manual" or (
-                stage in {"prepare", "render"} and self.project is not None and self.project.setting("goal_mode") == "1"
-            ):
-                pass
             else:
                 _warn(self, message)
             return
         if _is_address_review(result):
             if (self._quick_project and self.project is not None
-                    and self.project.setting("goal_mode") != "1"
+                    and not self._quick_mode()
                     and self._quick_action in {"address", "prepare", "translate"}):
                 self._set_progress("Cần xem quy tắc xưng hô đã lưu trước khi dịch và phân đoạn.")
                 self._review_address(auto_continue=True)
             else:
                 self._set_progress("Đã tạm dừng. Nhấn Tiếp tục để chạy phần còn lại.")
+            self._auto_running = False
         elif isinstance(result, PausedError):
             self._set_progress("Đã tạm dừng. Nhấn Tiếp tục để chạy phần còn lại.")
         elif done is not None:
@@ -4570,17 +3689,18 @@ class MainWindow(RunControlsMixin, QMainWindow):
             done()
 
     def _request_pause(self) -> None:
+        self._auto_running = False
         if self._busy():
-            self._pause.set()
+            self._tasks.request_pause()
             self.pause_btn.setEnabled(False)
             self._set_progress("Đang tạm dừng sau bước hiện tại…")
 
     def _update_header(self) -> None:
         busy = self._busy()
         has_project = self.project is not None
-        can_pause = busy and self._worker_stage in {"prepare", "render", "manual", "goal_manual"}
+        can_pause = busy and self._tasks.stage in {"prepare", "render"}
         self.pause_btn.setVisible(can_pause)
-        self.pause_btn.setEnabled(can_pause and not self._pause.is_set())
+        self.pause_btn.setEnabled(can_pause and not self._tasks.is_paused())
         has_chapters = bool(self._chapters)
         self.append_epub_btn.setVisible(has_project and not has_chapters and not busy)
         self.append_epub_btn.setEnabled(not busy)
@@ -4592,42 +3712,51 @@ class MainWindow(RunControlsMixin, QMainWindow):
         series = len(self._volume_titles) > 1 and self._quick_project
         self.continue_series_action.setVisible(series)
         self.continue_series_action.setEnabled(series and not busy)
-        label = {"review": "Duyệt phase 1", "translation_review": "Duyệt bản dịch",
-                 "audio_review": "Duyệt audio", "uncertain": "Gửi lại phần chưa rõ"}.get(action, "")
-        if action in {"prepare", "translate", "render", "address"}:
-            label = "Tiếp tục"
-        self.resume_btn.setText(f"{label} · {scope}" if label and scope else label)
-        self.resume_btn.setToolTip("Mở phần kiểm tra, chưa phê duyệt và chưa chạy phase tiếp theo."
-                                   if action in {"review", "translation_review", "audio_review"} else
-                                   f"Tiếp tục xử lý {scope or 'cả bộ'} theo trạng thái đã lưu.")
+        review_labels = {'review': ('Duyệt giọng và bản dịch', self.cast_tab),
+                         'translation_review': ('Duyệt và tạo MP3', self.tabs.widget(0)),
+                         'audio_review': ('Hoàn tất bản audio', self.export_tab)}
+        label = {'prepare': 'Bắt đầu tạo audio', 'translate': 'Tiếp tục bản dịch',
+                 'render': 'Tạo MP3', 'address': 'Kiểm tra xưng hô',
+                 'uncertain': 'Xác nhận gửi lại'}.get(action, '')
+        if action in review_labels:
+            title, page = review_labels[action]
+            label = ('Tiếp tục tự động' if self._quick_mode() else
+                     title if self.tabs.currentWidget() is page else 'Mở bước cần duyệt')
+        self.resume_btn.setText(f'{label} · {scope}' if label and scope else label)
+        self.resume_btn.setToolTip('Tiếp tục từ kết quả đã lưu. Yêu cầu chưa rõ kết quả luôn cần xác nhận riêng.')
         self.resume_btn.setVisible(has_chapters and not busy and bool(label))
-        self.listen_btn.setVisible(has_chapters and not busy and not label and self._audio_choice() is not None)
+        self.listen_btn.setVisible(has_chapters and not busy and self._audio_choice() is not None)
+        reader = self._read_project()
         phase_view = (id(self.project), self._run_volume, self._quick_action)
-        if self._quick_project and self.project is not None and getattr(self, "_phase_view", None) != phase_view:
+        if self._quick_project and reader is not None and getattr(self, "_phase_view", None) != phase_view:
             self._phase_view = phase_view
-            with QSignalBlocker(self.phase_combo):
-                self.phase_combo.setCurrentIndex(self._pending_phase(self.project, self._run_volume) - 1)
+            with QSignalBlocker(self.phase_nav):
+                self.phase_nav.setCurrentIndex(self._pending_phase(reader, self._run_volume) - 1)
         self._update_phase_controls()
 
     def _update_controls(self) -> None:
         has_project = self.project is not None
         busy = self._busy()
         has_chapters = has_project and bool(self._chapters)
-        kind = str(self.task_combo.currentData())
-        version = self._version_for(kind, str(self.audio_ver.currentData())) if has_project and not busy else ""
         current = self._current_chapter()
         self.skip_chapter_btn.setEnabled(has_project and current is not None and not busy)
         self.skip_chapter_btn.setText("Chọn lại chương" if current is not None and not current.included
                                       else "Bỏ qua chương")
-        sample_done = bool(not busy and self.project is not None and any(
-            c.included and self.project.status(c.id, kind, version) == "done" for c in self._chapters
-        ))
-        approved = bool(not busy and self.project is not None and self.project.approved(kind, version))
 
         self.pages.setCurrentIndex(1 if has_project else 0)
         self.project_menu.menuAction().setVisible(has_project)
         self.project_menu.setEnabled(not busy)
         self.workspace.setVisible(has_project)
+        self.audio_player.setVisible(has_project)
+        self.conversion_mode.setEnabled(has_project and not busy)
+        self.conversion_mode.setVisible(has_project)
+        self.library_btn.setEnabled(not busy)
+        self.sidebar_settings.setEnabled(not busy)
+        self.address_btn.setEnabled(has_project and not busy)
+        self.import_book_btn.setEnabled(not busy)
+        self.library_mode.setEnabled(not busy)
+        self.setup_btn.setEnabled(not busy)
+        self._update_readiness()
         self.tabs.setVisible(has_chapters)
         self.empty_project.setVisible(has_project and not has_chapters)
         series = len(self._volume_titles) > 1
@@ -4638,18 +3767,7 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.settings_action.setEnabled(not busy)
         self.address_action.setEnabled(has_project and not busy)
         self.log_action.setEnabled(has_project)
-        self.manual_action.setEnabled(has_project)
         reader = self._read_project()
-        goal = reader is not None and reader.setting("goal_mode") == "1"
-        manual_addr = (
-            reader.setting("quick_manual_address", "0") == "1"
-            if reader is not None
-            else self.machine.value("quick/quick_manual_address", "0") == "1"
-        )
-        with QSignalBlocker(self.manual_address_action):
-            self.manual_address_action.setChecked(manual_addr)
-        self.manual_address_action.setVisible(has_project and not goal)
-        self.manual_address_action.setEnabled(not busy and not goal)
         self.restart_btn.setEnabled(not busy and has_project)
         if reader is not None:
             active = next((r for r in project_runs.list_runs(reader) if r.active), None)
@@ -4664,19 +3782,6 @@ class MainWindow(RunControlsMixin, QMainWindow):
         self.import_action.setEnabled(has_project and not busy and not has_chapters)
         self.split_action.setEnabled(has_chapters and not busy and not series)
         self.split_action.setToolTip("Không thể chia lại chương của dự án nhiều tập." if series else "")
-        self.task_combo.setEnabled(has_chapters and not busy)
-        self.audio_ver.setVisible(kind == "audio")
-        self.audio_ver.setEnabled(has_chapters and not busy and kind == "audio")
-        self.run_one_btn.setEnabled(has_chapters and current is not None and current.included and not busy)
-        self.approve_btn.setVisible(sample_done and not approved and not goal)
-        self.approve_btn.setEnabled(sample_done and not approved and not goal and not busy)
-        self.run_all_btn.setEnabled(has_chapters and (approved or goal) and not busy)
-        self.retry_btn.setEnabled(
-            has_chapters and not busy and (
-                kind in {"analyze", "translate"}
-                or (kind == "audio" and self.project is not None and self.project.setting("goal_mode") == "1")
-            )
-        )
         browse = has_project and not self._closing and (not busy or self._reader is not None)
         self.workspace.setEnabled(browse)
         editable = has_project and not busy
@@ -4696,10 +3801,13 @@ class MainWindow(RunControlsMixin, QMainWindow):
             if self._closing:
                 event.ignore()
                 return
+            was_auto = self._auto_running
+            self._auto_running = False
             question = ("Đóng và ngắt chờ phản hồi AI? Yêu cầu đã gửi có thể đã tính phí. "
-                        "App không tự gửi lại." if self._worker_chat is not None else
+                        "App không tự gửi lại." if self._tasks.chat is not None else
                         "Tạm dừng sau bước hiện tại rồi đóng?")
             if not _ask(self, question):
+                self._auto_running = was_auto
                 event.ignore()
                 return
             if self._busy():  # The worker can finish while the confirmation dialog is open.
@@ -4707,12 +3815,25 @@ class MainWindow(RunControlsMixin, QMainWindow):
                 self._stop_browsing()
                 self._update_controls()
                 self._request_pause()
-                if self._worker_chat is not None:
-                    self._worker_chat.cancel()
+                self._tasks.cancel()
                 self._set_progress("Đang đóng sau khi lưu tiến độ…")
                 event.ignore()
                 return
+        if not self._prepare_project_change():
+            if self._translation_drafts and _ask(
+                self,
+                "Không lưu được bản nháp dịch hiện tại (ví dụ còn ô trống). Bỏ bản nháp chưa lưu và vẫn đóng ứng dụng?",
+            ):
+                self._translation_drafts.clear()
+                self._auto_running = False
+                self.audio_player.clear()
+            else:
+                self._closing = False
+                self._update_controls()
+                event.ignore()
+                return
         self._stop_browsing()
+        self.audio_player.shutdown()
         if self.project is not None:
             self.project.close()
             self.project = None

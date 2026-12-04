@@ -18,9 +18,11 @@ from .chat_client import ChatClient
 from .diagnostics import record_failure
 from .exports import format_profile, write_text
 from .json_types import is_dict
-from .local_tts import TtsConfig, TtsSession, Voice, model_identity
+from .local_tts import (
+    TtsConfig, TtsSession, Voice, fast_voice_catalog, model_identity, save_cached_voices,
+)
 from .reading import has_paragraph_break, pause_target, reading_breaks
-from .script_pipeline import prepare_chapter, validate_chapter, voice_role_for_span
+from .script_pipeline import prepare_chapter, previous_translation_sample, validate_chapter, voice_role_for_span
 from .store import Chapter, Project, language_code
 
 __all__ = ['Runner', 'UncertainError', '_array', '_object', '_digest', '_STR', '_INT', '_VOICE_SCHEMA']
@@ -275,6 +277,8 @@ class Runner:
         *,
         version: str | None = None,
         before_translate: Callable[[int], None] | None = None,
+        run_kind: str = 'analyze',
+        run_version: str = '',
     ) -> None:
         from . import registry, volume_prescan
         from .series_context import earlier_background
@@ -292,11 +296,11 @@ class Runner:
             jobs = list(grouped)
             if not volume_prescan.eligible(self.project, volume_id):
                 self._run_chapters(
-                    jobs, 'analyze', '', pause, progress,
+                    jobs, run_kind, run_version, pause, progress,
                     lambda c: prepare_chapter(self.project, c, chat, version=target,
                         retry_uncertain=retry_uncertain, pause=pause, progress=progress),
                 )
-                if pause() or any(self.project.status(c.id, 'analyze', '') != 'done' for c in jobs):
+                if pause() or any(self.project.status(c.id, run_kind, run_version) != 'done' for c in jobs):
                     return
                 continue
             if not volume_prescan.prescan_volume(self.project, volume_id, chat,
@@ -326,6 +330,9 @@ class Runner:
                               if cid in earlier],
                     'chapter_povs': povs,
                     'glossary': self.project.glossary(target),
+                    'style_guide': self.project.setting('translation_style').strip(),
+                    'previous_translation_sample': previous_translation_sample(
+                        self.project, target, volume_id=volume_id),
                     'prior_pov_character_ids': sorted({row[0] for row in self.project.db.execute('''
                         SELECT DISTINCT s.pov_character_id FROM spans s JOIN active_chapters c ON c.id=s.chapter
                         WHERE c.volume_id<? AND s.pov_type='first_person' AND s.pov_character_id IS NOT NULL''',
@@ -333,38 +340,42 @@ class Runner:
                                          if pov and pov['pov_character_id'] is not None}),
                 }
             if not self._run_parallel_chapters(jobs, chat, target, concurrency, context,
-                                               retry_uncertain, pause, progress):
+                                               retry_uncertain, pause, progress,
+                                               run_kind=run_kind, run_version=run_version):
                 return
 
     def _run_parallel_chapters(
         self, chapters: list[Chapter], chat: ChatClient, version: str, concurrency: int, context: dict[str, Any],
         retry_uncertain: bool | set[tuple[int, str, str, int]], pause: Callable[[], bool],
-        progress: Callable[[str], None],
+        progress: Callable[[str], None], *, run_kind: str = 'analyze', run_version: str = '',
     ) -> bool:
         stopped = Event()
+
+        def stop_check() -> bool:
+            return stopped.is_set() or pause()
 
         def process(chapter: Chapter) -> bool:
             try:
                 with self.project.open_worker() as worker:
                     runner = Runner(worker)
-                    if pause():
+                    if stop_check():
                         stopped.set()
                         return False
-                    runner.chapter_state(chapter.id, 'analyze', '', 'running')
+                    runner.chapter_state(chapter.id, run_kind, run_version, 'running')
                     started = monotonic()
                     try:
                         done = prepare_chapter(worker, chapter, chat, version=version, context=context,
                             retry_uncertain=retry_uncertain, pause=pause, progress=progress)
                     except UncertainError:
                         stopped.set()
-                        runner.chapter_state(chapter.id, 'analyze', '', 'pending')
+                        runner.chapter_state(chapter.id, run_kind, run_version, 'pending')
                         raise
                     except Exception as exc:
                         stopped.set()
-                        record_failure(worker.root, exc, stage='analyze', chapter=chapter.id, started=started)
-                        runner.chapter_state(chapter.id, 'analyze', '', 'failed')
+                        record_failure(worker.root, exc, stage=run_kind, chapter=chapter.id, started=started)
+                        runner.chapter_state(chapter.id, run_kind, run_version, 'failed')
                         raise
-                    runner.chapter_state(chapter.id, 'analyze', '', 'done' if done else 'pending')
+                    runner.chapter_state(chapter.id, run_kind, run_version, 'done' if done else 'pending')
                     if not done:
                         stopped.set()
                     return done
@@ -497,13 +508,17 @@ class Runner:
                        chat: ChatClient | None = None,
                        retry_uncertain: bool = False,
                        pause: Callable[[], bool] = lambda: False,
-                       progress: Callable[[str], None] = lambda _: None) -> None:
+                       progress: Callable[[str], None] = lambda _: None,
+                       voice_cache_path: Path | None = None) -> list[Voice]:
         from .voice_selection import propose_voices as _propose_voices
 
         reading_language = _language_for_role(version, language)
         identity = model_identity(tts)
-        with TtsSession(tts) as session:
-            catalog = session.voices(reading_language)
+        catalog = fast_voice_catalog(tts, reading_language, cache_path=voice_cache_path)
+        if catalog is None:
+            with TtsSession(tts) as session:
+                catalog = session.voices(reading_language)
+            save_cached_voices(voice_cache_path, tts, reading_language, catalog)
         _propose_voices(
             self.project,
             version,
@@ -516,6 +531,7 @@ class Runner:
             pause=pause,
             progress=progress,
         )
+        return catalog
 
     def audio_collisions(self, version: str, engine: str) -> list[str]:
         groups: dict[tuple[str, str], list[str]] = {}

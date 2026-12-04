@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-03T19:07:33Z",
+  "title": "Design System: StoryAudiobook",
+  "extensions": {
+    "nativePlatform": {
+      "platform": "Windows desktop",
+      "toolkit": "PySide6 / Qt Widgets and PySide6-Fluent-Widgets",
+      "styling": "Shared QPalette, QSS and Fluent dark theme",
+      "measurements": "Qt logical pixels; the application font explicitly uses pixel size",
+      "tokenSource": "src/story_audiobook/design.py",
+      "tokenRecord": "DESIGN.md frontmatter",
+      "componentPreviewPolicy": "Native widgets have no faithful self-contained HTML/CSS equivalent here; web component previews are omitted."
+    },
+    "nativeLayout": {
+      "workspace": "Horizontal QSplitter, sidebar minimum width 225, flexible reading/editor column and audio transport below the workspace.",
+      "toolbarReflow": "Keep long Vietnamese actions in a separate native toolbar row when they crowd selectors. Cast actions Tự gán giọng, AI đề xuất giọng and Giọng được phép dùng have their own row for full labels at 960×600; cast table minimum height is 80 Qt logical pixels.",
+      "adaptation": {
+        "dimension": "window height",
+        "threshold": 740,
+        "unit": "Qt logical pixels",
+        "below": "Replace section list with synchronised native combo box; hide project title, chapter heading and duplicate version/address shortcuts; use compact sidebar spacing.",
+        "atOrAbove": "Restore expanded section list, labels, shortcuts and standard sidebar spacing.",
+        "retained": "Chapter search, chapter list, settings and menu access to hidden actions."
+      },
+      "fixedFooters": "Keep listener, rule and translation actions outside the address inspector's QScrollArea. Keep dialog cancel/finish actions below tabs and outside scrolling forms."
+    },
+    "controlRules": {
+      "button-primary": "Use the existing PrimaryPushButton with the configured brass Fluent theme. Library rendering owns its detailed states and metrics.",
+      "button-standard": "One-pixel border normally; two-pixel light brass focus border with padding reduced to preserve footprint. Hover uses hover-bg; pressed uses sidebar; disabled uses the three disabled tokens.",
+      "navigation-selected": "Use full selection fill, readable text and light brass outline. Keep native keyboard navigation and compact picker selection synchronised.",
+      "input": "Editable fields use surface; read-only text uses sidebar. Focus uses a light brass border; disabled fields use disabled tokens. Reuse accessible search fields with clear buttons.",
+      "table-row": "Use shared compact table helper, hidden row headers, no grid lines and no alternating row colours.",
+      "transport": "Reuse AudioPlayer and QtMultimedia with one source. Include title, play/pause, seek, elapsed/total time and rate. Disable play/seek before a source is available and show wrapped Vietnamese media errors. Space applies within player focus only.",
+      "reader": "Preserve inline autosave, Ctrl+S, native undo and passage navigation. Show chapter inclusion, review approval and actual current audio as separate facts.",
+      "dialogs": "Collapse advanced settings; retain native safe confirmations, readable Vietnamese errors, complete expandable details and native keyboard behaviour.",
+      "futureControls": "Inherit the shared native palette and house controls. Preserve Vietnamese diacritics, wrapped text, accessible names and visible focus."
+    },
+    "depth": "Tonal panels and thin borders; no custom drop shadows in shared QSS. Keep native menu and dialog rendering."
+  },
+  "components": [],
+  "narrative": {
+    "northStar": "Warm audiobook studio and reader",
+    "overview": "A deep teal and charcoal workspace supports long reading sessions with parchment text and brass actions. Native Windows controls keep book import, Vietnamese editing and listening familiar. Quick and Editing share the same visual language.",
+    "keyCharacteristics": [
+      "Native Qt and Fluent controls with readable Vietnamese labels.",
+      "Tonal panels, visible selection and restrained brass emphasis.",
+      "Reading and listening in one workspace."
+    ],
+    "rules": [],
+    "dos": [
+      "Do inherit the shared Qt palette, QSS helpers and installed Fluent controls for future additions.",
+      "Do keep Vietnamese labels, diacritics, wrapped explanations and visible focus readable at compact desktop sizes.",
+      "Do keep the primary action, chapter scope and real playback state clear."
+    ],
+    "donts": [
+      "Don't replace native widgets with HTML facsimiles or add web/mobile breakpoints.",
+      "Don't use colour alone to imply approval, audio availability or an error.",
+      "Don't place save or finish actions inside a scrolling inspector."
+    ]
+  }
+}

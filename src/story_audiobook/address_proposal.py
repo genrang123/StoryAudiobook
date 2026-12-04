@@ -24,7 +24,7 @@ def propose_address(project: Project, chapters: list[Chapter], version: str, cha
     if any(state == 'uncertain' for _, state in work.values()):
         if not retry_uncertain:
             raise UncertainError('Chưa rõ máy chủ đã xử lý bảng xưng hô. Cần xác nhận trước khi gửi lại.')
-        with project.db:
+        with project.script_transaction():
             project.db.execute("UPDATE work SET state='failed' WHERE chapter=? AND kind='address' AND version=? AND state='uncertain'",
                                (chapter, version))
     volume = project.chapter_volume(chapter)
@@ -73,7 +73,7 @@ def _propose_batch(project: Project, chapter: int, version: str, chat: ChatClien
     while not pause():
         attempt += 1
         progress(f'Đề xuất xưng hô cho {len(pairs)} cặp · lần {attempt}')
-        with project.db:
+        with project.script_transaction():
             project.db.executemany('INSERT OR REPLACE INTO work VALUES (?,?,?,?,?,?)', records)
         started, response = monotonic(), None
         try:
@@ -102,12 +102,12 @@ def _propose_batch(project: Project, chapter: int, version: str, chat: ChatClien
                            reason='Invalid address proposal' if not isinstance(exc, ChatError) else None)
             if isinstance(exc, ChatError) and exc.uncertain:
                 raise UncertainError('Chưa rõ máy chủ đã xử lý bảng xưng hô.') from exc
-            with project.db:
+            with project.script_transaction():
                 project.db.executemany("UPDATE work SET state='failed' WHERE chapter=? AND kind=? AND version=? AND unit=?", keys)
             if (isinstance(exc, ChatError) and not is_retryable_output(exc, goal)) or (not goal and attempt >= MAX_SCHEMA_ATTEMPTS):
                 raise
             continue
-        with project.db:
+        with project.script_transaction():
             project.db.executemany("UPDATE work SET state='done' WHERE chapter=? AND kind=? AND version=? AND unit=?", keys)
             rules = [v for v in entries.values() if v[3] or v[4]]
             if later_volume:

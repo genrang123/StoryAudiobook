@@ -170,7 +170,7 @@ def encode_chapter(
         if not clip.is_file():
             raise FileNotFoundError(f"Không tìm thấy tệp đoạn audio: {clip}")
 
-    target = Path(output)
+    target = Path(output).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
 
     # Giữ toàn bộ tệp tạm trong cùng thư mục đích để os.replace nguyên tử và không đụng file cũ khi lỗi.
@@ -262,8 +262,9 @@ def merge_chapters(chapters: Sequence[Path], output: Path, *,
     for chapter in chapters:
         if not chapter.is_file():
             raise FileNotFoundError(f'Không tìm thấy MP3 chương: {chapter}')
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=output.parent, prefix='.merge_chapters_') as folder:
+    target = Path(output).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix='.merge_chapters_') as folder:
         manifest = Path(folder) / 'chapters.txt'
         lines: list[str] = []
         for chapter in chapters:
@@ -280,4 +281,4 @@ def merge_chapters(chapters: Sequence[Path], output: Path, *,
             raise RuntimeError('MP3 ghép rỗng sau khi xuất.')
         _run_ffmpeg([ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-xerror',
                      '-i', str(temporary), '-map', '0:a:0', '-f', 'null', '-'], timeout=timeout)
-        os.replace(temporary, output)
+        os.replace(temporary, target)

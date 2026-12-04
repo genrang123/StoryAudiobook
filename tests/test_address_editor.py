@@ -213,6 +213,12 @@ def test_drift_review_preserves_translations_and_ignores_missing_pronouns(tmp_pa
             dialog.drift_confirm_btn.click()
             refreshed_after = {s.id: s for s in project.spans(1, "vi")}
             assert refreshed_after[conflict_span.id].translation == manual_text
+            dialog.drift_rule_btn.click()
+            assert dialog.tabs.currentIndex() == 0
+            assert dialog.rule_editor_btn.isChecked()
+            assert dialog.rule_scope_combo.currentData() == "from_marker"
+            assert dialog.rule_start_spin.value() == conflict_span.start
+            dialog.tabs.setCurrentIndex(1)
             dialog.drift_jump_btn.click()
             assert dialog.tabs.currentIndex() == 0
             assert dialog._current_span() is not None and dialog._current_span().id == conflict_span.id
@@ -272,7 +278,11 @@ def test_cross_volume_export_import_requires_exact_canonical_names(
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(export_path), "JSON (*.json)"))
         dlg1 = AddressEditorDialog(vol1, "vi")
         try:
-            dlg1.export_defaults_btn.click()
+            assert not dlg1.overwrite_import_action.isChecked()
+            assert dlg1.export_defaults_action in dlg1.rules_menu.actions()
+            assert dlg1.import_defaults_action in dlg1.rules_menu.actions()
+            assert dlg1.overwrite_import_action in dlg1.rules_menu.actions()
+            dlg1.export_defaults_action.trigger()
         finally:
             dlg1.close()
 
@@ -282,7 +292,19 @@ def test_cross_volume_export_import_requires_exact_canonical_names(
         monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(export_path), "JSON (*.json)"))
         dlg2 = AddressEditorDialog(vol2, "vi")
         try:
-            dlg2.import_defaults_btn.click()
+            dlg2.import_defaults_action.trigger()
+            aya2 = _char_id(vol2, "Ayanokouji Kiyotaka")
+            suz2 = _char_id(vol2, "Horikita Suzune")
+            upsert_address_rule(
+                vol2, "vi", aya2, "character", suz2, "default",
+                self_term="mình", address_term="bạn", manual=True, approved=True,
+            )
+            dlg2.import_defaults_action.trigger()
+            protected = resolve_address_rule(vol2, "vi", aya2, "character", suz2, 1, 0, 10)
+            assert protected is not None and protected.self_term == "mình"
+            dlg2.overwrite_import_action.trigger()
+            assert dlg2.overwrite_import_action.isChecked()
+            dlg2.import_defaults_action.trigger()
         finally:
             dlg2.close()
 
@@ -403,6 +425,125 @@ def test_contextual_rule_editor_preserves_scope_and_listener_values(tmp_path: Pa
 
         dialog.rule_target_kind_combo.setCurrentIndex(dialog.rule_target_kind_combo.findData("group"))
         assert not dialog.rule_target_char_combo.isVisible()
+    finally:
+        dialog.close()
+        project.close()
+
+
+@pytest.mark.parametrize("size", [(960, 600), (1380, 860)])
+def test_inspector_saves_stay_visible_while_fields_scroll(tmp_path: Path, size: tuple[int, int]) -> None:
+    qt = _qt()
+    project = _build_project(tmp_path)
+    dialog = AddressEditorDialog(project, "vi")
+    dialog.resize(*size)
+    dialog.show()
+    try:
+        dialog.rule_editor_btn.click()
+        dialog.rule_scope_combo.setCurrentIndex(dialog.rule_scope_combo.findData("scene"))
+        dialog.rule_note_edit.setText("Ghi chú dài " * 80)
+        qt.processEvents()
+        scroll = dialog.inspector_scroll
+        assert scroll.verticalScrollBar().maximum() > 0
+        footer = dialog.inspector_footer
+        buttons = (dialog.save_listener_btn, dialog.save_rule_btn, dialog.save_translation_btn,
+                   dialog.confirm_translation_btn)
+        for position in (0, scroll.verticalScrollBar().maximum()):
+            scroll.verticalScrollBar().setValue(position)
+            qt.processEvents()
+            for button in buttons:
+                assert button.isVisible()
+                assert footer.isAncestorOf(button)
+                assert dialog.rect().contains(button.mapTo(dialog, button.rect().topLeft()))
+                assert dialog.rect().contains(button.mapTo(dialog, button.rect().bottomRight()))
+                assert button.width() >= button.sizeHint().width()
+        assert dialog.width() == size[0] and dialog.height() == size[1]
+
+        dialog.listener_kind_combo.setCurrentIndex(dialog.listener_kind_combo.findData("group"))
+        dialog.save_listener_btn.click()
+        span = dialog._current_span()
+        assert span is not None
+        assert next(s for s in project.spans(1, "vi") if s.id == span.id).addressee_kind == "group"
+        dialog.self_term_edit.setText("tôi")
+        dialog.address_term_edit.setText("các bạn")
+        dialog.save_rule_btn.click()
+        assert any(rule.address_term == "các bạn" for rule in list_address_rules(project, "vi"))
+        dialog.translation_edit.setPlainText("Các bạn nghe tôi nhé.")
+        dialog.save_translation_btn.click()
+        assert next(s for s in project.spans(1, "vi") if s.id == span.id).translation == "Các bạn nghe tôi nhé."
+    finally:
+        dialog.close()
+        project.close()
+
+
+def test_empty_rules_and_drift_offer_working_next_steps(tmp_path: Path) -> None:
+    qt = _qt()
+    project = _build_project(tmp_path)
+    dialog = AddressEditorDialog(project, "vi")
+    dialog.show()
+    try:
+        dialog.tabs.setCurrentIndex(1)
+        qt.processEvents()
+        assert "Tiếp tục" in dialog.drift_context_view.toPlainText()
+        assert dialog.drift_continue_btn.isVisible()
+        dialog.drift_continue_btn.click()
+        assert dialog.tabs.currentIndex() == 0
+        dialog.tabs.setCurrentIndex(2)
+        assert "Tạo quy tắc" in dialog.rule_detail_lbl.text()
+        dialog.new_rule_btn.click()
+        qt.processEvents()
+        assert dialog.tabs.currentIndex() == 0
+        assert dialog.rule_editor_btn.isChecked()
+        assert dialog.self_term_edit.isVisible() and dialog.save_rule_btn.isVisible()
+    finally:
+        dialog.close()
+        project.close()
+
+
+def test_prefill_syncs_scope_editing_rule_replaces_old_and_pending_rule_notice(tmp_path: Path) -> None:
+    qt = _qt()
+    project = _build_project(tmp_path)
+    ayanokouji = _char_id(project, "Ayanokouji Kiyotaka")
+    suzune = _char_id(project, "Horikita Suzune")
+    chabashira = _char_id(project, "Chabashira Sae")
+    all_spans = project.spans(1, "vi")
+
+    # Seed a pending rule for turn 1 and a scene rule for turn 6 so both behaviors are exercised on open.
+    upsert_address_rule(
+        project, "vi", ayanokouji, "character", suzune, "default",
+        self_term="tớ", address_term="cậu", manual=False, approved=False,
+    )
+    scene_rule = upsert_address_rule(
+        project, "vi", chabashira, "character", ayanokouji, "scene",
+        chapter_id=1, start_offset=all_spans[5].start, end_offset=all_spans[8].end,
+        self_term="cô", address_term="em", manual=True, approved=True,
+    )
+    dialog = AddressEditorDialog(project, "vi")
+    dialog.show()
+    try:
+        # Pending rule notice is visible immediately on initial open (_refresh_rules ran before _refresh_turns).
+        assert "quy tắc chờ duyệt" in dialog.resolved_rule_lbl.text()
+
+        # Selecting a turn covered by a scene rule syncs rule_scope_combo to 'scene',
+        # then selecting a turn without an active rule resets scope back to 'default'.
+        dialog.rule_editor_btn.setChecked(True)
+        dialog._select_span(1, all_spans[5].id)
+        assert dialog.rule_scope_combo.currentData() == "scene"
+        assert dialog.self_term_edit.text() == "cô"
+        dialog._select_span(1, all_spans[6].id)
+        assert dialog.rule_scope_combo.currentData() == "default"
+        assert dialog.self_term_edit.text() == ""
+
+        # Loading a rule from the Rules tab and changing its scope replaces the old rule instead of duplicating it.
+        dialog.tabs.setCurrentIndex(2)
+        rule_row = next(i for i, r in enumerate(dialog._visible_rules) if r.id == scene_rule.id)
+        dialog.rules_table.setCurrentCell(rule_row, 0)
+        dialog.load_rule_btn.click()
+        assert dialog._editing_rule_id == scene_rule.id
+        dialog.rule_scope_combo.setCurrentIndex(dialog.rule_scope_combo.findData("default"))
+        dialog.save_rule_btn.click()
+        qt.processEvents()
+        remaining = [r for r in list_address_rules(project, "vi") if r.speaker_id == chabashira]
+        assert len(remaining) == 1 and remaining[0].scope == "default" and remaining[0].id != scene_rule.id
     finally:
         dialog.close()
         project.close()

@@ -1,10 +1,10 @@
-"""Shared Linear-inspired dark design tokens and native Qt helpers."""
+"""Shared warm audiobook studio tokens and native Qt helpers."""
 
 from __future__ import annotations
 from collections.abc import Sequence
 from typing import TypeVar
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTranslator
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -18,22 +18,37 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import LineEdit, Theme, setTheme, setThemeColor
 
-BG = "#101114"
-SIDEBAR = "#15161b"
-SURFACE = "#191b21"
-BORDER = "#30323c"
-TEXT = "#ededf2"
-MUTED = "#a9abba"
-ACCENT = "#7775E7"
-ACCENT_HOVER = "#8A88F0"
-WARNING = "#edbd6b"
-SUCCESS = "#7dceac"
-ERROR = "#f18a91"
-DISABLED_TEXT = "#7f8293"
-DISABLED_BG = "#14161b"
-DISABLED_BORDER = "#262830"
-HOVER_BG = "#20232b"
-SELECTION_BG = "#262c44"
+
+class _VietnameseControls(QTranslator):
+    def isEmpty(self) -> bool:
+        return False
+
+    def translate(self, context: str, sourceText: str, disambiguation: str | None = None, n: int = -1) -> str:
+        if context in {'QDialogButtonBox', 'QPlatformTheme', 'QMessageBox', 'QInputDialog'}:
+            return {'OK': 'Xác nhận', '&OK': 'Xác nhận', 'Cancel': 'Hủy', '&Cancel': 'Hủy',
+                    'Yes': 'Đồng ý', '&Yes': 'Đồng ý', 'No': 'Không', '&No': 'Không',
+                    'Close': 'Đóng', '&Close': 'Đóng'}.get(sourceText, '')
+        return ''
+
+
+_translator: _VietnameseControls | None = None
+
+BG = "#142322"
+SIDEBAR = "#192B29"
+SURFACE = "#203430"
+BORDER = "#425650"
+TEXT = "#F1E9D8"
+MUTED = "#B7C5B9"
+ACCENT = "#D6AF6A"
+ACCENT_HOVER = "#E8C88B"
+WARNING = "#E5BC76"
+SUCCESS = "#9BCDAA"
+ERROR = "#F1A398"
+DISABLED_TEXT = "#8A9C90"
+DISABLED_BG = "#1B2B28"
+DISABLED_BORDER = "#344640"
+HOVER_BG = "#2C433B"
+SELECTION_BG = "#3D5040"
 
 FONT_FAMILY = "Segoe UI"
 FONT_SIZE = 13
@@ -62,7 +77,7 @@ QCheckBox, QRadioButton {{
 }}
 QLabel#designHeadingTitle {{
     color: {TEXT};
-    font-size: 15px;
+    font-size: 20px;
     font-weight: 600;
 }}
 QLabel#designHeadingDescription {{
@@ -105,10 +120,6 @@ QListWidget#workspaceNav::item:selected {{
     background-color: {SELECTION_BG};
     color: {TEXT};
     border: 1px solid {ACCENT_HOVER};
-}}
-QLabel#pipelineStep[pipelineSelected="true"] {{
-    color: {ACCENT_HOVER};
-    font-weight: 600;
 }}
 QStatusBar {{
     background-color: {SIDEBAR};
@@ -168,7 +179,7 @@ QComboBox {{
     min-height: 26px;
 }}
 QComboBox:hover {{
-    border-color: #4a4d5c;
+    border-color: {MUTED};
 }}
 QComboBox:focus {{
     border-color: {ACCENT_HOVER};
@@ -238,13 +249,14 @@ QPushButton, QToolButton {{
 }}
 QPushButton:hover, QToolButton:hover {{
     background-color: {HOVER_BG};
-    border-color: #4a4d5c;
+    border-color: {MUTED};
 }}
 QPushButton:pressed, QToolButton:pressed {{
     background-color: {SIDEBAR};
 }}
 QPushButton:focus, QToolButton:focus {{
-    border-color: {ACCENT_HOVER};
+    border: 2px solid {ACCENT_HOVER};
+    padding: 3px 11px;
 }}
 QPushButton:disabled, QToolButton:disabled {{
     background-color: {DISABLED_BG};
@@ -252,12 +264,12 @@ QPushButton:disabled, QToolButton:disabled {{
     border-color: {DISABLED_BORDER};
 }}
 QPushButton#dangerButton {{
-    background-color: #1c1417;
+    background-color: #342C27;
     color: {ERROR};
-    border: 1px solid #61353b;
+    border: 1px solid #906457;
 }}
 QPushButton#dangerButton:hover {{
-    background-color: #29191e;
+    background-color: #46332C;
     border-color: {ERROR};
 }}
 QPushButton#dangerButton:focus {{
@@ -278,7 +290,7 @@ QTableView, QTreeView, QListView {{
     color: {TEXT};
     border: 1px solid {BORDER};
     border-radius: 6px;
-    gridline-color: #23252e;
+    gridline-color: {BORDER};
     selection-background-color: {SELECTION_BG};
     selection-color: {TEXT};
     outline: 0;
@@ -313,7 +325,7 @@ QHeaderView::section {{
     color: {MUTED};
     border: none;
     border-bottom: 1px solid {BORDER};
-    border-right: 1px solid #23252e;
+    border-right: 1px solid {BORDER};
     padding: 6px 8px;
     font-weight: 600;
 }}
@@ -359,9 +371,9 @@ QTabBar::tab:hover {{
     color: {TEXT};
 }}
 QTabBar::tab:selected {{
-    background-color: {SURFACE};
+    background-color: {SELECTION_BG};
     color: {TEXT};
-    border-bottom: 2px solid {ACCENT_HOVER};
+    border: 1px solid {ACCENT};
 }}
 QTabBar::tab:disabled {{
     color: {DISABLED_TEXT};
@@ -372,7 +384,7 @@ QScrollArea {{
     border: none;
 }}
 QSplitter::handle {{
-    background-color: #23252e;
+    background-color: {BORDER};
 }}
 QSplitter::handle:horizontal {{
     width: 2px;
@@ -394,7 +406,7 @@ QScrollBar::handle:vertical {{
     min-height: 24px;
 }}
 QScrollBar::handle:vertical:hover {{
-    background-color: #4a4d5c;
+    background-color: {MUTED};
 }}
 QScrollBar:horizontal {{
     background: transparent;
@@ -407,16 +419,55 @@ QScrollBar::handle:horizontal {{
     min-width: 24px;
 }}
 QScrollBar::handle:horizontal:hover {{
-    background-color: #4a4d5c;
+    background-color: {MUTED};
 }}
-QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{
+QScrollBar::add-line, QScrollBar::sub-line {{
     background: none;
     border: none;
     width: 0px;
     height: 0px;
 }}
+
+QScrollBar::add-page, QScrollBar::sub-page {{
+    background: none;
+}}
 QAbstractScrollArea::corner {{
     background: transparent;
+}}
+QWidget#audioTransport {{
+    background-color: {SIDEBAR};
+    border-top: 1px solid {BORDER};
+}}
+QLabel#audioTitle {{
+    font-size: 14px;
+    font-weight: 600;
+}}
+QLabel#audioTime {{
+    color: {MUTED};
+}}
+QSlider::groove:horizontal {{
+    height: 4px;
+    background-color: {BORDER};
+    border-radius: 2px;
+}}
+QSlider::sub-page:horizontal {{
+    background-color: {ACCENT};
+    border-radius: 2px;
+}}
+QSlider::handle:horizontal {{
+    background-color: {TEXT};
+    border: 1px solid {TEXT};
+    width: 12px;
+    margin: -5px 0;
+    border-radius: 6px;
+}}
+QSlider::handle:horizontal:hover, QSlider::handle:horizontal:focus {{
+    background-color: {ACCENT_HOVER};
+    border-color: {ACCENT_HOVER};
+}}
+QSlider::handle:horizontal:disabled, QSlider::sub-page:horizontal:disabled {{
+    background-color: {DISABLED_TEXT};
+    border-color: {DISABLED_TEXT};
 }}
 QToolTip {{
     background-color: {SURFACE};
@@ -447,7 +498,7 @@ def _dark_palette() -> QPalette:
         QPalette.ColorRole.PlaceholderText: MUTED,
         QPalette.ColorRole.Mid: BORDER,
         QPalette.ColorRole.Dark: SIDEBAR,
-        QPalette.ColorRole.Shadow: "#08090b",
+        QPalette.ColorRole.Shadow: "#0B1715",
     }
     for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
         for role, color in active_roles.items():
@@ -477,6 +528,9 @@ def apply_design(app: QApplication | None = None) -> None:
         return
     if target.property(_APPLIED_PROP):
         return
+    global _translator
+    _translator = _VietnameseControls(target)
+    target.installTranslator(_translator)
     target.setProperty(_APPLIED_PROP, True)
     setTheme(Theme.DARK)
     setThemeColor(ACCENT)
@@ -518,12 +572,12 @@ def search_field(placeholder: str, parent: QWidget | None = None) -> LineEdit:
 
 
 def heading(title: str, description: str = "") -> QWidget:
-    """Build a compact section heading with an optional wrapped description."""
+    """Build a readable section heading with an optional wrapped description."""
     container = QWidget()
     container.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
     layout = QVBoxLayout(container)
     layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(2)
+    layout.setSpacing(6)
 
     title_lbl = QLabel(title)
     title_lbl.setObjectName("designHeadingTitle")

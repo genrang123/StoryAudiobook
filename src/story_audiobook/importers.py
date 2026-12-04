@@ -326,26 +326,40 @@ def _load_epub(path: Path) -> tuple[list[DraftChapter], str | None]:
         members = _index_zip_members(zf)
         total_read = 0
 
+        def read_budgeted(info: zipfile.ZipInfo, max_bytes: int) -> bytes:
+            nonlocal total_read
+            remaining = _MAX_TOTAL_EPUB_BYTES - total_read
+            if remaining <= 0 or (info.file_size <= max_bytes and info.file_size > remaining):
+                raise ValueError("EPUB uncompressed content exceeds safety limit")
+            limit = min(max_bytes, remaining)
+            try:
+                data = _read_member_bytes(zf, info, limit)
+            except ValueError as exc:
+                if limit < max_bytes and "exceeds" in str(exc):
+                    raise ValueError("EPUB uncompressed content exceeds safety limit") from exc
+                raise
+            total_read += len(data)
+            if total_read > _MAX_TOTAL_EPUB_BYTES:
+                raise ValueError("EPUB uncompressed content exceeds safety limit")
+            return data
+
         for drm_marker in ("META-INF/rights.xml", "META-INF/sinf.xml", "META-INF/license.lcpl"):
             if drm_marker in members:
                 raise ValueError(f"DRM-protected EPUB is not supported ({drm_marker})")
 
         obfuscated_paths: set[str] = set()
         if "META-INF/encryption.xml" in members:
-            enc_bytes = _read_member_bytes(zf, members["META-INF/encryption.xml"], _MAX_META_BYTES)
-            total_read += len(enc_bytes)
+            enc_bytes = read_budgeted(members["META-INF/encryption.xml"], _MAX_META_BYTES)
             obfuscated_paths = _parse_encryption_xml(enc_bytes)
 
         if "META-INF/container.xml" not in members:
             raise ValueError("Invalid EPUB: missing META-INF/container.xml")
-        container_bytes = _read_member_bytes(zf, members["META-INF/container.xml"], _MAX_META_BYTES)
-        total_read += len(container_bytes)
+        container_bytes = read_budgeted(members["META-INF/container.xml"], _MAX_META_BYTES)
         opf_path = _parse_container_xml(container_bytes)
 
         if opf_path in obfuscated_paths or opf_path not in members:
             raise ValueError(f"EPUB package document unavailable or encrypted: {opf_path}")
-        opf_bytes = _read_member_bytes(zf, members[opf_path], _MAX_META_BYTES)
-        total_read += len(opf_bytes)
+        opf_bytes = read_budgeted(members[opf_path], _MAX_META_BYTES)
 
         opf_dir = posixpath.dirname(opf_path)
         manifest, spine_items, ncx_id, guide_non_reading, source_language = _parse_opf_xml(
@@ -355,11 +369,14 @@ def _load_epub(path: Path) -> tuple[list[DraftChapter], str | None]:
         nav_titles: dict[str, str] = {}
         nav_non_reading: set[str] = set()
         nav_items = [item for item in manifest.values() if "nav" in item.properties]
+        seen_nav: set[str] = set()
         for nav_item in nav_items:
+            if nav_item.href in seen_nav:
+                continue
+            seen_nav.add(nav_item.href)
             if nav_item.href in obfuscated_paths or nav_item.href not in members:
                 raise ValueError(f"EPUB navigation document unavailable or encrypted: {nav_item.href}")
-            nav_bytes = _read_member_bytes(zf, members[nav_item.href], _MAX_META_BYTES)
-            total_read += len(nav_bytes)
+            nav_bytes = read_budgeted(members[nav_item.href], _MAX_META_BYTES)
             parsed_titles, parsed_non_reading = _parse_nav_document(
                 nav_bytes, posixpath.dirname(nav_item.href)
             )
@@ -377,8 +394,7 @@ def _load_epub(path: Path) -> tuple[list[DraftChapter], str | None]:
         if ncx_item is not None and ncx_item.href in members:
             if ncx_item.href in obfuscated_paths:
                 raise ValueError(f"EPUB NCX document is encrypted: {ncx_item.href}")
-            ncx_bytes = _read_member_bytes(zf, members[ncx_item.href], _MAX_META_BYTES)
-            total_read += len(ncx_bytes)
+            ncx_bytes = read_budgeted(members[ncx_item.href], _MAX_META_BYTES)
             ncx_titles = _parse_ncx_xml(ncx_bytes, posixpath.dirname(ncx_item.href))
 
         non_reading_paths = guide_non_reading | nav_non_reading
@@ -399,10 +415,7 @@ def _load_epub(path: Path) -> tuple[list[DraftChapter], str | None]:
             if item.href not in members:
                 raise ValueError(f"EPUB spine item missing from archive: {item.href}")
 
-            doc_bytes = _read_member_bytes(zf, members[item.href], _MAX_DOC_BYTES)
-            total_read += len(doc_bytes)
-            if total_read > _MAX_TOTAL_EPUB_BYTES:
-                raise ValueError("EPUB uncompressed content exceeds safety limit")
+            doc_bytes = read_budgeted(members[item.href], _MAX_DOC_BYTES)
 
             doc_text = _decode_txt_bytes(doc_bytes)
             extracted_text, first_heading, head_title, doc_non_reading = _extract_html_content(

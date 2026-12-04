@@ -197,3 +197,26 @@ def test_empty_whitelist_does_not_remove_already_assigned_voices(tmp_path: Path)
         save_voice_policy(project, 'omnivoice', 'vi', [], False)
         propose_voices(project, 'vi', _IDENTITY, _CATALOG, {'narrator': 'N'})
         assert project.voice_assignments('vi', 'omnivoice') == {'narrator': (_IDENTITY, 'a', False)}
+
+
+def test_ai_sharing_payload_includes_usage_counts_and_narrator_separation_guidance(tmp_path: Path) -> None:
+    captured: list[tuple[str, dict]] = []
+
+    class _CapturingEndpoint(_Endpoint):
+        def complete(self, instruction, payload, schema, *, kind):
+            captured.append((instruction, payload))
+            return super().complete(instruction, payload, schema, kind=kind)
+
+    with Project(tmp_path / 'project', create=True) as project:
+        project.set_voice('vi', 'narrator', _IDENTITY, 'a', True)
+        save_voice_policy(project, 'omnivoice', 'vi', ['a', 'b'], True)
+        roles = {'narrator': 'N', 'unknown': 'U', 'crowd': 'C', 'extra_male': 'M'}
+        endpoint = _CapturingEndpoint({'unknown': 'b', 'crowd': 'b', 'extra_male': 'b'})
+        project.allow_endpoint(endpoint.config.base_url)
+        propose_voices(project, 'vi', _IDENTITY, _CATALOG, roles, chat=endpoint)
+        assert len(captured) == 1
+        instruction, payload = captured[0]
+        assert payload['allow_sharing'] is True
+        assert payload['usage_counts'] == {'a': 1, 'b': 0}
+        assert 'keep the narrator distinct' in instruction
+        assert 'usage_counts' in instruction

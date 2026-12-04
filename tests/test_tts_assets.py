@@ -649,3 +649,145 @@ def test_emotion_reference_keeps_existing_wav_duration_limits(omni_catalog, fram
         with pytest.raises(ValueError, match="1–20 giây"):
             worker.dispatch(payload)
         assert worker.voices() == [base]
+
+
+def test_tts_session_joins_stderr_on_crash_and_falls_back_when_taskkill_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import queue
+    import subprocess
+    import threading
+    from unittest.mock import MagicMock
+
+    session = local_tts.TtsSession.__new__(local_tts.TtsSession)
+    session.timeout = 2.0
+    session._responses = queue.Queue()
+    session._errors = local_tts.deque(maxlen=200)
+    session._threads = []
+
+    proc = MagicMock()
+    proc.pid = 424242
+    proc.poll.return_value = None
+    proc.stdin = MagicMock()
+    proc.stdout = MagicMock()
+    proc.stderr = MagicMock()
+    session._process = proc
+
+    def emit_stderr() -> None:
+        session._errors.append("CUDA out of memory traceback")
+
+    session._threads.append(threading.Thread(target=emit_stderr))
+    session._threads[0].start()
+    session._responses.put(None)
+
+    monkeypatch.setattr(
+        local_tts.subprocess,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(subprocess.TimeoutExpired(["taskkill"], 5)),
+    )
+    with pytest.raises(RuntimeError, match="CUDA out of memory traceback"):
+        session._request("voices")
+    if os.name == "nt":
+        proc.kill.assert_called()
+
+
+def test_voice_catalog_cache_roundtrip_and_invalidation(tmp_path: Path) -> None:
+    import sys
+
+    kokoro_dir = tmp_path / "kokoro"
+    kokoro_dir.mkdir()
+    model_file = kokoro_dir / "model.onnx"
+    model_file.write_bytes(b"v1")
+    config = local_tts.TtsConfig(engine="kokoro", python=Path(sys.executable), model=kokoro_dir)
+    cache_path = tmp_path / "voice-catalog-cache.json"
+
+    voices = [local_tts.Voice(id="k1", label="Kokoro 1", language="vi", description="Warm")]
+    local_tts.save_cached_voices(cache_path, config, "vi", voices)
+    assert local_tts.load_cached_voices(cache_path, config, "vi") == voices
+    assert local_tts.load_cached_voices(cache_path, config, "en") is None
+
+    model_file.write_bytes(b"v2-changed")
+    assert local_tts.load_cached_voices(cache_path, config, "vi") is None
+
+    omni_dir = tmp_path / "omni"
+    omni_dir.mkdir()
+    (omni_dir / "config.json").write_text("{}", encoding="utf-8")
+    voice_dir = tmp_path / "omni-voices"
+    voice_dir.mkdir()
+    omni_cfg = local_tts.TtsConfig(
+        engine="omnivoice", python=Path(sys.executable), model=omni_dir, voice_dir=voice_dir,
+    )
+    preview = voice_dir / "v1" / "reference.wav"
+    preview.parent.mkdir()
+    preview.write_bytes(b"RIFF1")
+    (preview.parent / "voice.json").write_text('{"label":"A"}', encoding="utf-8")
+    omni_voices = [local_tts.Voice(id="v1", label="A", language="vi", preview=preview)]
+    local_tts.save_cached_voices(cache_path, omni_cfg, "vi", omni_voices)
+    assert local_tts.load_cached_voices(cache_path, omni_cfg, "vi") == omni_voices
+
+    added = voice_dir / "v2" / "reference.wav"
+    added.parent.mkdir()
+    added.write_bytes(b"RIFF2")
+    (added.parent / "voice.json").write_text('{"label":"B"}', encoding="utf-8")
+    assert local_tts.load_cached_voices(cache_path, omni_cfg, "vi") is None
+
+
+def test_list_omnivoice_voices_reads_base_and_four_emotions_from_disk(tmp_path: Path) -> None:
+    voice_dir = tmp_path / "omnivoice-voices"
+    voice_dir.mkdir()
+    base_id = "1" * 32
+    en_id = "2" * 32
+
+    def write_entry(folder_id: str, data: dict[str, object], mtime_ns: int | None = None) -> None:
+        folder = voice_dir / folder_id
+        folder.mkdir()
+        (folder / "reference.wav").write_bytes(b"RIFF")
+        meta = folder / "voice.json"
+        meta.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        if mtime_ns is not None:
+            os.utime(meta, ns=(mtime_ns, mtime_ns))
+
+    write_entry(base_id, {"label": "An", "language": "vi", "text": "Xin chào.", "description": "Trầm ấm"})
+    write_entry(en_id, {"label": "Alex", "language": "en-us", "text": "Hello."})
+    emotions = ("neutral", "angry", "sad", "happy")
+    for idx, emotion in enumerate(emotions, 3):
+        write_entry(
+            f"{idx}" * 32,
+            {
+                "label": f"An ({emotion})",
+                "language": "vi",
+                "text": f"Mẫu {emotion}",
+                "description": emotion,
+                "base_voice_id": base_id,
+                "emotion": emotion,
+            },
+            mtime_ns=1_000_000_000 + idx,
+        )
+    # Duplicate older/newer sad tie-breaking: newer entry must be ignored in favor of older entry.
+    write_entry(
+        "9" * 32,
+        {
+            "label": "An (sad newer)",
+            "language": "vi",
+            "text": "Mẫu sad mới",
+            "base_voice_id": base_id,
+            "emotion": "sad",
+        },
+        mtime_ns=2_000_000_000,
+    )
+
+    vi_voices = local_tts.list_omnivoice_voices(voice_dir, "vi")
+    assert vi_voices[0].id == base_id
+    assert vi_voices[0].label == "An"
+    assert vi_voices[0].description == "Trầm ấm"
+    variants = [v for v in vi_voices if v.base_voice_id == base_id]
+    assert [(v.emotion, v.id, v.label) for v in variants] == [
+        ("neutral", "3" * 32, "An (neutral) [neutral]"),
+        ("angry", "4" * 32, "An (angry) [angry]"),
+        ("sad", "5" * 32, "An (sad) [sad]"),
+        ("happy", "6" * 32, "An (happy) [happy]"),
+    ]
+    assert all(v.id != en_id for v in vi_voices)
+
+    en_voices = local_tts.list_omnivoice_voices(voice_dir, "en")
+    assert [v.id for v in en_voices] == [en_id]

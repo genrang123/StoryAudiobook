@@ -1,6 +1,7 @@
 """Independent project databases. Stop workers and readers before changing versions."""
 from __future__ import annotations
 
+import re
 import shutil
 import sqlite3
 import uuid
@@ -8,13 +9,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import volume_prescan
-
 if TYPE_CHECKING:
     from .store import Project
 
 __all__ = ['Run', 'list_runs', 'select_run', 'set_main', 'new_run', 'delete_run',
+           'is_internal_run_dir', 'safe_database_path', 'run_paths',
            '_open_catalog', '_active_paths', '_paths']
+
+_STAGING_DIR_RE = re.compile(r'^\.creating-[0-9a-f]{32}$')
 
 
 @dataclass(frozen=True)
@@ -43,11 +45,33 @@ def _database(root: Path, path: Path) -> Path:
     return path
 
 
+def safe_database_path(root: Path, path: Path) -> Path:
+    """Validate that a SQLite database file and its journal sidecars have no symlinks outside root."""
+    return _database(root, path)
+
+
 def _paths(root: Path, number: int) -> tuple[Path, Path]:
     if type(number) is not int or number < 1:
         raise ValueError('Số lượt chạy không hợp lệ.')
     output = root if number == 1 else root / '.project-runs' / f'run-{number:06d}'
     return _database(root, output / 'project.db'), _safe(root, output)
+
+
+def run_paths(root: Path, number: int) -> tuple[Path, Path]:
+    """Return validated (database_path, output_dir) for a run number."""
+    return _paths(root, number)
+
+
+def is_internal_run_dir(root: Path, folder: Path) -> bool:
+    """Return True if folder is a project run or interrupted-creation directory managed by .project-runs."""
+    runs_dir = root / '.project-runs'
+    if folder.parent != runs_dir or not (runs_dir / 'catalog.sqlite3').is_file():
+        return False
+    name = folder.name
+    if name.startswith('run-'):
+        suffix = name[4:]
+        return len(suffix) >= 6 and suffix.isascii() and suffix.isdigit() and int(suffix) >= 2
+    return _STAGING_DIR_RE.fullmatch(name) is not None
 
 
 def _open_catalog(root: Path) -> sqlite3.Connection:
@@ -99,16 +123,12 @@ def _require(project: Project, number: int) -> Run:
 
 
 def _connect(project: Project, number: int) -> sqlite3.Connection:
+    from . import store
+
     filename, _ = _paths(project.root, number)
     db = sqlite3.connect(filename.as_uri() + '?mode=rw', uri=True, timeout=30, check_same_thread=False)
     try:
-        version = db.execute('PRAGMA user_version').fetchone()[0]
-        if version == 10:
-            with db:
-                volume_prescan.migrate(db)
-            version = 11
-        if version != 11:
-            raise ValueError('Phiên bản dữ liệu dự án không được hỗ trợ.')
+        store.migrate_database(db, project.root)
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('PRAGMA journal_mode=WAL')
         with db:

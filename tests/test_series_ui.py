@@ -1,5 +1,5 @@
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QPlainTextEdit, QPushButton
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QPlainTextEdit
 
 from story_audiobook import app as ui
 from story_audiobook.quick_project import open_epub
@@ -20,7 +20,6 @@ def test_create_project_then_append_two_volumes(tmp_path, monkeypatch):
         assert window.project is None
         assert window.new_btn.isVisible()
         assert not window.chapters_list.isVisible() and not window.append_epub_btn.isVisible()
-        assert not any(b.isVisible() and "EPUB" in b.text() for b in window.findChildren(QPushButton))
         project = _pick_project(window, monkeypatch, root, create=True)
         root = project.root
         assert project.chapters() == [] and project.volumes() == []
@@ -124,7 +123,7 @@ def test_open_legacy_project_from_library_list_then_append(tmp_path, monkeypatch
         assert not warnings
         project = window.project
         assert project.root != root and (root / 'project.db').is_file()
-        assert window.recent_list.count() == 1 and window.recent_list.item(0).text() == 'Bộ truyện cũ'
+        assert window.recent_list.count() == 1 and window.recent_list.item(0).text().splitlines()[0] == 'Bộ truyện cũ'
         assert window.restart_btn.isVisible()
         assert "Legacy volume." in window.source_edit.toPlainText()
         _append_epub(window, monkeypatch, second)
@@ -206,7 +205,7 @@ def test_reopen_recent_project_without_picker_after_restart(tmp_path, monkeypatc
         assert window.project.root == roots[0]
         monkeypatch.setattr(ui.QInputDialog, 'getText', lambda *_, **kw: ('Tên mới / phần II', True))
         window._rename_project()
-        assert window.project.root == roots[0] and window.recent_list.item(0).text() == 'Tên mới / phần II'
+        assert window.project.root == roots[0] and window.recent_list.item(0).text().splitlines()[0] == 'Tên mới / phần II'
         assert recent.count() == 1
     finally:
         window.close()
@@ -273,6 +272,6 @@ def test_listen_selects_a_recording_in_the_current_volume(tmp_path, monkeypatch)
         window.listen_btn.click()
         assert window.tabs.currentWidget() is window.export_tab
         assert window.export_ver.currentData() == 'original'
-        assert player == [recording.as_posix()]
+        assert window.audio_player.player.source() == ui.QUrl.fromLocalFile(str(recording))
     finally:
         window.close()

@@ -1497,3 +1497,114 @@ def test_invalid_concrete_pov_does_not_become_a_legitimate_unresolved_narrator(t
         assert (span.pov_type, span.pov_character_id, span.speaker_id) == ('third_person', None, 'SYS_EXTRA_MALE')
         assert project.db.execute('SELECT code FROM script_warnings').fetchall() == [('invalid_pov_id',)]
         assert voice_role_for_span(project, span) == 'extra_male'
+
+
+def test_prescanned_third_person_inner_thought_and_saved_metadata_recovery(tmp_path):
+    from story_audiobook.script_pipeline import _reconciliation
+
+    with Project(tmp_path / 'book', create=True) as project:
+        text = 'Alice thought carefully. Bob spoke softly.'
+        _create(project, text)
+        alice = register_character(project, 'Alice', gender='female')
+        bob = register_character(project, 'Bob', gender='male')
+        # Legacy protected span with empty speaker_id should normalize cleanly.
+        project.apply_analysis(1, 0, len(text), [
+            AnalysisSpan(0, len('Alice thought carefully. '), 'character', alice),
+            AnalysisSpan(len('Alice thought carefully. '), len(text), 'narrator', ''),
+        ], [], {})
+        spans = project.spans(1)
+        project.set_translation(spans[1].id, 'vi', 'Bob đã nói khẽ.')
+        with project.db:
+            project.db.execute("UPDATE spans SET speaker_id='' WHERE id=?", (spans[1].id,))
+            project.db.execute('INSERT INTO chapter_povs VALUES (?,?,?)', (1, 'third_person', None))
+
+        endpoint = Endpoint(lambda kind, payload: {'segments': [
+            {'first': 1, 'last': 1, 'type': 'inner_thought',
+             'speaker_id': next(r['id'] for r in payload['registry'] if r['canonical_name'] == 'Alice')},
+            {'first': 2, 'last': 2, 'type': 'narration', 'speaker_id': 'n'},
+        ], 'temp_entities': []})
+        assert prepare_chapter(project, project.chapters()[0], endpoint, force=True)
+        thought, _ = project.spans(1, 'vi')
+        assert thought.speaker_id == alice
+
+        # Cached metadata referencing a character dropped from reduced roster or invalid alias must not crash.
+        assert project.db.execute(
+            "SELECT 1 FROM script_chunks WHERE chapter=1 AND version='vi' AND unit=-2"
+        ).fetchone()
+        saved_row = project.db.execute(
+            "SELECT result, fingerprint FROM script_chunks WHERE chapter=1 AND version='vi' AND unit=-2"
+        ).fetchone()
+        cached_meta = json.loads(saved_row[0])
+        cached_meta['segments'][0]['speaker_id'] = bob
+        with project.db:
+            project.db.execute(
+                "UPDATE script_chunks SET result=? WHERE chapter=1 AND version='vi' AND unit=-2",
+                (json.dumps(cached_meta),),
+            )
+            project.db.execute("UPDATE chapter_runs SET state='pending' WHERE chapter=1")
+            project.db.execute("UPDATE work SET state='pending' WHERE chapter=1")
+        # Force saved_metadata validation failure with a bad character ID -> falls back cleanly to regeneration.
+        bad_meta = dict(cached_meta, segments=[dict(cached_meta['segments'][0], speaker_id='char_missing'),
+                                             cached_meta['segments'][1]])
+        with project.db:
+            project.db.execute(
+                "UPDATE script_chunks SET result=? WHERE chapter=1 AND version='vi' AND unit=-2",
+                (json.dumps(bad_meta),),
+            )
+        assert prepare_chapter(project, project.chapters()[0], endpoint)
+
+        # System/prefix alias in reconciliation must fail validation rather than crashing add_alias.
+        with pytest.raises(ValueError):
+            _reconciliation(
+                project,
+                {'mappings': [{
+                    'temp_id': 'TEMP_1', 'action': 'merge', 'speaker_id': alice,
+                    'canonical_name': None, 'gender': 'female',
+                    'aliases': ['SYS_NARRATOR'],
+                    'evidence': [{'quote': 'Alice'}],
+                }]},
+                {'TEMP_1': {'temp_id': 'TEMP_1', 'description': 'Alice', 'gender': 'female'}},
+                'Alice SYS_NARRATOR',
+            )
+
+
+def test_translation_prompt_continuity_and_style_guide_reuse_metadata(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        source = tmp_path / 'book.txt'
+        source.write_text('First line.\nSecond line.', encoding='utf-8')
+        project.append_volume(source, [
+            DraftChapter('Ch 1', 'First line.'),
+            DraftChapter('Ch 2', 'Second line.'),
+        ])
+        project.set_setting('translation_style', 'Mộc mạc, súc tích')
+
+        def translate(payload):
+            text = 'Bản dịch chương một.' if payload['chapter'] == 'Ch 1' else 'Bản dịch chương hai.'
+            return {'translations': [{'id': row['id'], 'text_vi': text} for row in payload['segments']]}
+
+        chat = Endpoint(translate=translate)
+        project.allow_endpoint(chat.config.base_url)
+        chapters = project.chapters()
+        assert prepare_chapter(project, chapters[0], chat)
+        assert prepare_chapter(project, chapters[1], chat)
+
+        ch1_script, ch1_trans, ch2_script, ch2_trans = chat.calls
+        assert ch1_script[0] == 'script' and ch1_trans[0] == 'script_translation'
+        assert ch2_script[0] == 'script' and ch2_trans[0] == 'script_translation'
+        assert 'style_guide' not in ch1_script[1]
+        assert 'previous_translation_sample' not in ch1_script[1]
+        assert ch1_trans[1]['style_guide'] == 'Mộc mạc, súc tích'
+        assert 'previous_translation_sample' not in ch1_trans[1]
+        assert 'style_guide' not in ch2_script[1]
+        assert 'previous_translation_sample' not in ch2_script[1]
+        assert ch2_trans[1]['style_guide'] == 'Mộc mạc, súc tích'
+        assert ch2_trans[1]['previous_translation_sample'] == 'Bản dịch chương một.'
+        for needle in ('inner_thought', 'dialogue', 'registry', 'một cách', 'style_guide'):
+            assert needle in ch1_trans[2]
+
+        project.set_setting('translation_style', 'Trang trọng, cổ phong')
+        chat2 = Endpoint(translate=translate)
+        assert prepare_chapter(project, chapters[1], chat2)
+        assert [kind for kind, _, _ in chat2.calls] == ['script_translation']
+        assert chat2.calls[0][1]['style_guide'] == 'Trang trọng, cổ phong'
+        assert chat2.calls[0][1]['previous_translation_sample'] == 'Bản dịch chương một.'

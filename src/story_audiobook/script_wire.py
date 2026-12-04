@@ -167,7 +167,9 @@ class ScriptWire:
                         listener = self._id(listener, character=True)
                     listener = normalized_listener_id(row.get('addressee_kind'), listener, row.get('speaker_id'))
                     row['addressee_id'] = self._id(listener, character=True)
-                if (chapter_pov is not None and row.get('type') in {'narration', 'inner_thought'}
+                if (chapter_pov is not None
+                        and (row.get('type') == 'narration'
+                             or (row.get('type') == 'inner_thought' and chapter_pov['pov_type'] == 'first_person'))
                         and row.get('speaker_id') is not None):
                     row['speaker_id'] = chapter_pov['pov_character_id'] or 'SYS_NARRATOR'
                 elif (row.get('pov_type') == 'first_person' and row.get('pov_character_id') is None

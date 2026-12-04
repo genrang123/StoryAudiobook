@@ -510,3 +510,24 @@ def test_scan_seed_drift_review_and_export_import(tmp_path: Path) -> None:
         )
         assert res2.imported == 0
         assert res2.skipped == (('Ayanokouji Manabu', 'Horikita Suzune', 'missing_speaker'),)
+
+
+def test_address_rules_acquire_script_transaction(tmp_path: Path, monkeypatch) -> None:
+    with Project(tmp_path / 'book', create=True) as project:
+        project.edit_chapters([DraftChapter('C1', 'Hello.\n')])
+        with project.db:
+            project.apply_analysis(1, 0, 7, [AnalysisSpan(0, 7, 'character', 'Alice')], [], {})
+        alice = project.characters()[0][0]
+        calls = 0
+        original_tx = project.script_transaction
+
+        def counted_tx():
+            nonlocal calls
+            calls += 1
+            return original_tx()
+
+        monkeypatch.setattr(project, 'script_transaction', counted_tx)
+        rule = upsert_address_rule(project, 'vi', alice, 'group', None, self_term='tôi', address_term='các bạn')
+        set_rule_approved(project, rule.id, False)
+        assert delete_address_rule(project, rule.id) is True
+        assert calls == 3

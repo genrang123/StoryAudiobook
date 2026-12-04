@@ -10,7 +10,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QTimer, Qt
 from PySide6.QtWidgets import QComboBox, QTableWidget, QTableWidgetItem, QTreeWidget
 
 from story_audiobook import app as ui
-from story_audiobook import design
+from story_audiobook import design, settings_dialog as settings_ui
 from story_audiobook.importers import DraftChapter
 from story_audiobook.store import AnalysisSpan, Project, StoryFact
 from test_goal_ui import _build_epub, _isolated_window, _qt, _wait_until
@@ -32,10 +32,6 @@ def test_design_tokens_and_idempotent_application():
     first_palette = qt.palette()
     first_qss = qt.styleSheet()
 
-    assert design.ACCENT == "#7775E7"
-    assert design.ACCENT_HOVER == "#8A88F0"
-    assert design.FONT_SIZE == 13
-    assert qt.font().pixelSize() == 13
     assert first_palette.highlight().color().name().lower() == design.ACCENT.lower()
     assert "QWidget#studioSidebar" in first_qss
     assert "QWidget#studioPipeline" in first_qss
@@ -171,45 +167,32 @@ def test_chapter_and_span_filters_preserve_indices_and_save_selected_target(tmp_
         window.close()
 
 
-def test_translation_preview_readonly_and_manual_input_persistence(tmp_path, monkeypatch):
-    _qt()
-    text = "Narrator speaks softly."
-    project = _create_book(tmp_path / "library" / "trbook", "Translation Book", [("One", text)])
+def test_inline_translation_autosave_and_manual_input_persistence(tmp_path, monkeypatch):
+    qt = _qt()
+    text = 'Narrator speaks softly.'
+    project = _create_book(tmp_path / 'library' / 'trbook', 'Translation Book', [('One', text)])
     chapter = project.chapters()[0]
     with project.db:
-        project.apply_analysis(chapter.id, 0, len(text), [AnalysisSpan(0, len(text), "narrator", "")], [], {})
+        project.apply_analysis(chapter.id, 0, len(text), [AnalysisSpan(0, len(text), 'narrator', '')], [], {})
         span_id = project.spans(chapter.id)[0].id
-        project.save_generated(chapter.id, "vi", {span_id: "Bản dịch máy."})
-
+        project.save_generated(chapter.id, 'vi', {span_id: 'Bản dịch máy.'})
     window = _isolated_window(tmp_path, monkeypatch)
     window._set_project(project)
     window.show()
     try:
-        assert window.translation_edit.isReadOnly()
-        assert "Bản dịch máy." in window.translation_edit.toPlainText()
-
-        window.segments_btn.click()
-        window.edit_translation_btn.click()
-        assert window.edit_translation_btn.isChecked()
-        assert window.translation_edit.isReadOnly()
+        assert not window.translation_input.isReadOnly()
         assert window.translation_input.isVisible()
-
-        window.translation_input.setPlainText("Bản dịch sửa tay.")
+        assert window.translation_input.toPlainText() == 'Bản dịch máy.'
+        window.translation_input.setPlainText('Bản dịch sửa tay.')
         window.save_tr_btn.click()
-
-        saved_span = project.spans(chapter.id, "vi")[0]
-        assert saved_span.translation == "Bản dịch sửa tay."
-        assert project.db.execute("SELECT edited FROM translations WHERE span=? AND language='vi'", (saved_span.id,)).fetchone() == ("Bản dịch sửa tay.",)
-        assert "Bản dịch sửa tay." in window.translation_edit.toPlainText()
-        assert window.translation_edit.isReadOnly()
-
-        window.translation_input.setPlainText("Bản nháp chưa lưu.")
+        saved_span = project.spans(chapter.id, 'vi')[0]
+        assert saved_span.translation == 'Bản dịch sửa tay.'
+        assert project.db.execute("SELECT edited FROM translations WHERE span=? AND language='vi'", (span_id,)).fetchone() == ('Bản dịch sửa tay.',)
+        window.translation_input.setPlainText('Bản sửa tự lưu.')
         window.tabs.setCurrentIndex(1)
-        window.tabs.setCurrentIndex(2)
         window.tabs.setCurrentIndex(0)
-        assert window.translation_input.toPlainText() == "Bản nháp chưa lưu."
-        assert window.edit_translation_btn.isChecked()
-        assert window.translation_edit.isReadOnly()
+        _wait_until(qt, window, lambda: project.spans(chapter.id, 'vi')[0].translation == 'Bản sửa tự lưu.')
+        assert window.translation_input.toPlainText() == 'Bản sửa tự lưu.'
     finally:
         window.close()
 
@@ -378,6 +361,7 @@ def test_engine_switch_restores_saved_cast_without_pending_voices_or_catalog_lea
     warnings = []
     opened = []
     monkeypatch.setattr(ui, "_warn", lambda _, message: warnings.append(message))
+    monkeypatch.setattr(settings_ui, "_warn", lambda _, message: warnings.append(message))
     monkeypatch.setattr(ui.QDesktopServices, "openUrl", lambda url: opened.append(Path(url.toLocalFile())) or True)
     project = _create_book(tmp_path / "library" / "engines", "Engine Voices", [("One", "First text.")])
     with project.db:
@@ -396,7 +380,7 @@ def test_engine_switch_restores_saved_cast_without_pending_voices_or_catalog_lea
 
     def switch(engine):
         def drive():
-            dialog = next(w for w in qt.topLevelWidgets() if isinstance(w, ui.SettingsDialog) and w.isVisible())
+            dialog = next(w for w in qt.topLevelWidgets() if isinstance(w, settings_ui.SettingsDialog) and w.isVisible())
             dialog.engine.setCurrentText(engine)
             dialog.python.setText(sys.executable)
             dialog.model_dir.setText(str(model))
@@ -424,7 +408,7 @@ def test_engine_switch_restores_saved_cast_without_pending_voices_or_catalog_lea
         window._refresh_cast()
         assert window.omni_voice_description.text() == "low pitch"
         window.preview_voice_btn.click()
-        assert opened == [preview]
+        assert Path(window.audio_player.player.source().toLocalFile()) == preview
 
         switch("vieneu")
         assert window.cast_table.item(0, 2).data(Qt.ItemDataRole.UserRole) == "saved-vieneu"
@@ -628,6 +612,7 @@ def test_import_emotion_sample_uses_selected_base_and_keeps_cast(tmp_path, monke
     window, project, voices = _emotion_import_window(tmp_path, monkeypatch)
     before = project.voice_assignments("vi", "omnivoice")
     reference = tmp_path / "my-reference.wav"
+    reference.write_bytes(b'RIFFsample')
     transcript = "Đây là đúng lời tôi nói trong bản thu."
     calls = []
     opened = []
@@ -683,7 +668,7 @@ def test_import_emotion_sample_uses_selected_base_and_keeps_cast(tmp_path, monke
         assert window.voice_picker.currentData() == "selected-base"
         assert window.voice_picker.findData("variant") == -1
         assert f"{emotion}: {variant.label}" in window.omni_voice_description.text()
-        assert opened == [reference]
+        assert Path(window.audio_player.player.source().toLocalFile()) == reference
     finally:
         _wait_until(_qt(), window, lambda: True)
         window.close()

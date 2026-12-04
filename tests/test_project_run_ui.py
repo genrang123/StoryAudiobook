@@ -20,7 +20,6 @@ def test_versions_switch_all_volumes_without_starting_processing(tmp_path, monke
     window, project = _series(tmp_path, monkeypatch)
     calls = []
     monkeypatch.setattr(window, '_start_epub_prepare', lambda **kwargs: calls.append(kwargs))
-    monkeypatch.setattr(window, '_schedule_goal', lambda: calls.append('goal'))
     original_db = project.database_path
     original_chapters = [(c.volume_id, c.title, c.text) for c in project.chapters()]
     with project.db:
@@ -76,20 +75,18 @@ def test_versions_switch_all_volumes_without_starting_processing(tmp_path, monke
         window.close()
 
 
-@pytest.mark.parametrize('goal', [False, True])
-def test_resume_keeps_results_and_scopes_only_current_volume(tmp_path, monkeypatch, goal):
+@pytest.mark.parametrize('mode', ['quick', 'edit'])
+def test_resume_keeps_results_and_scopes_only_current_volume(tmp_path, monkeypatch, mode):
     _qt()
     window, project = _series(tmp_path, monkeypatch)
     calls = []
-    project.set_setting('goal_mode', '1' if goal else '0')
-    window._quick_project = not goal
-    monkeypatch.setattr(window, '_advance_epub', lambda: calls.append(('quick', window._run_volume)))
-    monkeypatch.setattr(window, '_schedule_goal', lambda: calls.append(('goal', window._run_volume)))
+    project.set_setting('conversion_mode', mode)
+    monkeypatch.setattr(window, '_advance_epub', lambda: calls.append((mode, window._run_volume)))
     with project.db:
         project.db.execute("INSERT INTO chapter_runs VALUES (1,'analyze','','done')")
     try:
         _answer(_picker(window).resume)
-        assert calls == [('goal' if goal else 'quick', 2)]
+        assert calls == [(mode, 2)]
         assert project.setting('quick_run_volume') == '2'
         assert project.db.execute('SELECT * FROM chapter_runs').fetchall() == [(1, 'analyze', '', 'done')]
         assert len(project_runs.list_runs(project)) == 1
@@ -145,12 +142,35 @@ def test_phase_one_restart_warning_distinguishes_volume_from_chapter(tmp_path, m
     monkeypatch.setattr(ui, '_ask', lambda _, text: prompts.append(text) or False)
     try:
         window._run_volume = 2
-        window.phase_combo.setCurrentIndex(0)
+        window.phase_nav.setCurrentIndex(0)
         window._restart_phase()
         assert 'toàn tập 2' in prompts[-1] and 'Xóa toàn bộ' in prompts[-1]
         assert 'sửa tay' in prompts[-1] and 'Các tập ngoài phạm vi' in prompts[-1]
         window._restart_phase(chapter_only=True)
         assert 'Chapter 2' in prompts[-1] and 'Giữ sửa tay' in prompts[-1]
         assert project.setting('quick_run_volume') == ''
+    finally:
+        window.close()
+
+
+def test_failed_delete_run_cleanup_resyncs_ui_when_db_switched(tmp_path, monkeypatch):
+    _qt()
+    window, project = _series(tmp_path, monkeypatch)
+    original_db = project.database_path
+    try:
+        dialog = _picker(window)
+        _answer(dialog.new)
+        new_db = project.database_path
+        assert new_db != original_db
+
+        def fail_remove(_root, _folder):
+            raise OSError('locked dir')
+
+        monkeypatch.setattr(project_runs, '_remove_directory', fail_remove)
+        dialog = _picker(window)
+        dialog.rows.setCurrentRow(1)
+        _answer(dialog.remove)
+        assert project.database_path == original_db
+        assert window.restart_btn.text() == 'Phiên bản 1 · Bản chính'
     finally:
         window.close()

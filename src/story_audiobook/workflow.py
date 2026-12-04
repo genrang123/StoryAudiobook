@@ -8,7 +8,7 @@ from pathlib import Path
 from .audio import merge_chapters
 from .backend import Runner, UncertainError
 from .chat_client import ChatClient
-from .local_tts import TtsConfig, TtsSession, Voice, model_identity
+from .local_tts import TtsConfig, TtsSession, Voice, fast_voice_catalog, model_identity, save_cached_voices
 from .registry import SYSTEM_ROLES, SYSTEM_TO_ROLE
 from .script_pipeline import validate_chapter, voice_role_for_span
 from .store import Chapter, Project
@@ -23,6 +23,7 @@ __all__ = [
     'phase_state',
     'prepare_book',
     'render_book',
+    'requeue_stale_translations',
     'review_count',
     'selected_chapters',
     'translate_book',
@@ -40,6 +41,20 @@ class PausedError(RuntimeError):
 
 class AddressReviewRequired(PausedError):
     """Interactive Quick was configured to let the user set address preferences."""
+
+
+def requeue_stale_translations(project: Project) -> None:
+    with project.db:
+        project.db.execute(
+            """UPDATE chapter_runs SET state='pending'
+               WHERE chapter IN (SELECT id FROM active_chapters)
+               AND kind='translate' AND version=? AND state='done' AND EXISTS (
+                   SELECT 1 FROM spans s
+                   JOIN translations t ON t.span = s.id AND t.language = chapter_runs.version
+                   WHERE s.chapter = chapter_runs.chapter AND t.stale = 1 AND t.edited IS NULL
+               )""",
+            (TARGET,),
+        )
 
 
 def included_chapters(chapters: list[Chapter], volume_id: int | None) -> list[Chapter]:
@@ -61,12 +76,20 @@ def voice_roles(project: Project, volume_id: int | None = None) -> dict[str, str
 
 
 def review_count(project: Project, volume_id: int | None = None) -> int:
-    chapters = included_chapters(project.chapters(), volume_id)
-    return sum(1 for c in chapters for span in project.spans(c.id) if span.text.strip() and (
-        span.role in {'review', 'unknown'} or project.db.execute(
-            'SELECT 1 FROM script_warnings WHERE chapter=? AND start<? AND end>? LIMIT 1',
-            (c.id, span.end, span.start),
-        ).fetchone()))
+    scope = 'AND c.volume_id=? ' if volume_id is not None else ''
+    params: tuple[object, ...] = (volume_id,) if volume_id is not None else ()
+    count, = project.db.execute(
+        f'''SELECT COUNT(*)
+            FROM spans s JOIN active_chapters c ON c.id=s.chapter
+            WHERE c.included AND trim(c.text, char(9,10,13,32))<>'' {scope}
+              AND trim(substr(c.text, s.start+1, s.end-s.start), char(9,10,13,32))<>''
+              AND (s.role IN ('review','unknown') OR EXISTS (
+                  SELECT 1 FROM script_warnings w
+                  WHERE w.chapter=s.chapter AND w.start<s.end AND w.end>s.start
+              ))''',
+        params,
+    ).fetchone()
+    return int(count)
 
 
 def selected_chapters(project: Project, volume_id: int | None = None,
@@ -314,7 +337,8 @@ def _sync_other_phases(
 def prepare_book(project: Project, chat: ChatClient | None, tts: TtsConfig | None,
                  progress: Callable[[str], None], pause: Callable[[], bool],
                  retry_uncertain: bool = False, *, volume_id: int | None = None,
-                 chapter_id: int | None = None, restart: bool = False) -> list[Voice]:
+                 chapter_id: int | None = None, restart: bool = False,
+                 voice_cache_path: Path | None = None) -> list[Voice]:
     """Run the chapter passes, then assign existing voices before review."""
     if tts is None:
         raise ValueError('Chọn model và runtime TTS trước.')
@@ -328,8 +352,10 @@ def prepare_book(project: Project, chat: ChatClient | None, tts: TtsConfig | Non
     ]
     if pending_analysis and chat is None:
         raise ValueError('Sách còn phần chưa phân tích; cần máy chủ đã cấp quyền.')
+    if pending_analysis and chat is not None and not project.has_consent(chat.config.base_url):
+        raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
 
-    if (pending_analysis and project.setting('goal_mode') != '1'
+    if (pending_analysis and project.setting('conversion_mode') != 'quick' and project.setting('goal_mode') != '1'
             and project.setting('quick_manual_address') == '1'
             and project.setting('quick_address_reviewed') != '1'):
         raise AddressReviewRequired('Xem quy tắc xưng hô đã lưu trước khi dịch và phân đoạn.')
@@ -337,11 +363,7 @@ def prepare_book(project: Project, chat: ChatClient | None, tts: TtsConfig | Non
         raise UncertainError('Yêu cầu trước có thể đã tính phí. Xác nhận trước khi gửi lại.')
     if pause():
         raise PausedError('Đã tạm dừng quá trình chuẩn bị sách.')
-    if restart and chapter_id is None:
-        from .volume_state import reset_volume
-
-        for volume in sorted({c.volume_id for c in chosen}, reverse=True):
-            reset_volume(project, volume)
+    identity = model_identity(tts)
     before_marks = _phase_markers(project, 1, chosen)
     chosen_ids = {c.id for c in chosen}
     other_chapters = [c for c in included_chapters(project.chapters(), None) if c.id not in chosen_ids]
@@ -350,6 +372,12 @@ def prepare_book(project: Project, chat: ChatClient | None, tts: TtsConfig | Non
         for c in other_chapters
     }
     before_other_roles = {c.id: _chapter_roles(project, c.id) for c in other_chapters}
+    before_voices = project.voice_assignments(TARGET, tts.engine)
+    if restart and chapter_id is None:
+        from .volume_state import reset_volume
+
+        for volume in sorted({c.volume_id for c in chosen}, reverse=True):
+            reset_volume(project, volume)
     if restart:
         invalidate_phases(project, 1, chosen)
         project.set_setting(voice_approval_key(project, volume_id), '0')
@@ -389,8 +417,6 @@ def prepare_book(project: Project, chat: ChatClient | None, tts: TtsConfig | Non
         if pending_analysis or phase_state(project, 1, volume_id, engine=tts.engine) != 'approved':
             project.set_setting(voice_approval_key(project, volume_id), '0')
 
-    identity = model_identity(tts)
-    before_voices = project.voice_assignments(TARGET, tts.engine)
     catalog: list[Voice] | None = None
 
     def cast(roles: dict[str, str], scope: int | None) -> None:
@@ -398,9 +424,14 @@ def prepare_book(project: Project, chat: ChatClient | None, tts: TtsConfig | Non
         if pause():
             raise PausedError('Đã tạm dừng phân vai giọng đọc.')
         if catalog is None:
-            progress('Đang nạp danh mục giọng tiếng Việt…')
-            with TtsSession(tts) as session:
-                catalog = session.voices(TARGET)
+            cached = fast_voice_catalog(tts, TARGET, cache_path=voice_cache_path)
+            if cached is not None:
+                catalog = cached
+            else:
+                progress('Đang nạp danh mục giọng tiếng Việt…')
+                with TtsSession(tts) as session:
+                    catalog = session.voices(TARGET)
+                save_cached_voices(voice_cache_path, tts, TARGET, catalog)
             if not catalog:
                 raise ValueError('Chưa có giọng tiếng Việt. Chuẩn bị thư viện giọng trong Phân vai trước khi chạy sách.')
         progress('Đang đề xuất giọng đọc…')
@@ -453,6 +484,7 @@ def translate_book(project: Project, chat: ChatClient | None,
     ]
     manual_gate = (
         project.setting('goal_mode') != '1'
+        and project.setting('conversion_mode') != 'quick'
         and project.setting('quick_manual_address') == '1'
         and project.setting('quick_address_reviewed') != '1'
     )
@@ -460,6 +492,8 @@ def translate_book(project: Project, chat: ChatClient | None,
         raise AddressReviewRequired('Đặt cách xưng hô trước khi dịch.')
     if pending_chapters and chat is None:
         raise ValueError('Sách còn phần chưa dịch; cần máy chủ đã cấp quyền.')
+    if pending_chapters and chat is not None and not project.has_consent(chat.config.base_url):
+        raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
 
     if restart and not retry_uncertain and uncertain_work(project, chosen):
         raise UncertainError('Yêu cầu trước có thể đã tính phí. Xác nhận trước khi gửi lại.')
@@ -496,7 +530,10 @@ def translate_book(project: Project, chat: ChatClient | None,
     retry = uncertain_work(project, chosen) if retry_uncertain else False
     if pending_chapters:
         assert chat is not None
-        Runner(project).analyze_chapters(pending_chapters, chat, retry, pause, progress, version=TARGET)
+        Runner(project).analyze_chapters(
+            pending_chapters, chat, retry, pause, progress,
+            version=TARGET, run_kind='translate', run_version=TARGET,
+        )
     for chapter in chosen:
         if pause() or project.status(chapter.id, 'translate', TARGET) != 'done':
             raise PausedError('Đã tạm dừng quá trình dịch.')

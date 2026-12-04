@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import queue
+import re
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -157,6 +161,36 @@ def model_identity(config: object) -> str:
     return f"{config.engine}:{hasher.hexdigest()[:24]}"
 
 
+def parse_voice_metadata(item: Any) -> Voice:
+    """Validate and construct a Voice entry from worker or cache metadata."""
+    if not is_dict(item):
+        raise RuntimeError("TTS worker returned malformed voice metadata")
+    vid, label, lang = (item.get(key) for key in ("id", "label", "language"))
+    if (not isinstance(vid, str) or not vid.strip() or not isinstance(label, str) or not label.strip()
+            or not isinstance(lang, str) or not lang.strip()):
+        raise RuntimeError("TTS worker returned incomplete voice metadata")
+    description, sample_text, preview = (item.get(key, "") for key in ("description", "sample_text", "preview"))
+    if not all(isinstance(value, str) for value in (description, sample_text, preview)):
+        raise RuntimeError("TTS worker returned malformed voice sample metadata")
+    base_voice_id, emotion = (item.get(key, "") for key in ("base_voice_id", "emotion"))
+    if (not isinstance(base_voice_id, str) or not isinstance(emotion, str)
+            or base_voice_id != base_voice_id.strip()
+            or bool(base_voice_id) != bool(emotion)
+            or (emotion and emotion not in ("neutral", "angry", "sad", "happy"))
+            or (base_voice_id and base_voice_id == vid.strip())):
+        raise RuntimeError("TTS worker returned malformed voice emotion metadata")
+    return Voice(
+        id=vid.strip(),
+        label=label.strip(),
+        language=lang.strip(),
+        description=description.strip(),
+        sample_text=sample_text.strip(),
+        preview=Path(preview) if preview.strip() else None,
+        base_voice_id=base_voice_id,
+        emotion=emotion,
+    )
+
+
 class TtsSession:
     """Persistent offline TTS worker session."""
 
@@ -222,26 +256,7 @@ class TtsSession:
 
     @staticmethod
     def _parse_voice(item: Any) -> Voice:
-        if not is_dict(item):
-            raise RuntimeError("TTS worker returned malformed voice metadata")
-        vid, label, lang = (item.get(key) for key in ("id", "label", "language"))
-        if (not isinstance(vid, str) or not vid.strip() or not isinstance(label, str) or not label.strip()
-                or not isinstance(lang, str) or not lang.strip()):
-            raise RuntimeError("TTS worker returned incomplete voice metadata")
-        description, sample_text, preview = (item.get(key, "") for key in ("description", "sample_text", "preview"))
-        if not all(isinstance(value, str) for value in (description, sample_text, preview)):
-            raise RuntimeError("TTS worker returned malformed voice sample metadata")
-        base_voice_id, emotion = (item.get(key, "") for key in ("base_voice_id", "emotion"))
-        if (not isinstance(base_voice_id, str) or not isinstance(emotion, str)
-                or base_voice_id != base_voice_id.strip()
-                or bool(base_voice_id) != bool(emotion)
-                or (emotion and emotion not in ("neutral", "angry", "sad", "happy"))
-                or (base_voice_id and base_voice_id == vid.strip())):
-            raise RuntimeError("TTS worker returned malformed voice emotion metadata")
-        return Voice(id=vid.strip(), label=label.strip(), language=lang.strip(),
-                     description=description.strip(), sample_text=sample_text.strip(),
-                     preview=Path(preview) if preview.strip() else None,
-                     base_voice_id=base_voice_id, emotion=emotion)
+        return parse_voice_metadata(item)
 
     def _start_readers(self) -> None:
         proc = self._process
@@ -257,8 +272,11 @@ class TtsSession:
 
         def read_stderr() -> None:
             assert proc.stderr is not None
-            while chunk := proc.stderr.read(4096):
-                self._errors.append(chunk)
+            try:
+                while chunk := proc.stderr.read(4096):
+                    self._errors.append(chunk)
+            except (OSError, ValueError):
+                pass
 
         for target in (read_stdout, read_stderr):
             thread = threading.Thread(target=target, daemon=True)
@@ -290,8 +308,8 @@ class TtsSession:
                 continue
 
         if line is None:
-            stderr_tail = "".join(self._errors)[-4000:].strip()
             self._terminate_process()
+            stderr_tail = "".join(self._errors)[-4000:].strip()
             detail = f": {stderr_tail}" if stderr_tail else ""
             raise RuntimeError(f"TTS worker exited unexpectedly{detail}")
 
@@ -386,17 +404,33 @@ class TtsSession:
         try:
             if proc.poll() is None:
                 if os.name == "nt":
-                    subprocess.run(
-                        ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                        capture_output=True,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                            capture_output=True,
+                            creationflags=subprocess.CREATE_NO_WINDOW,
+                            timeout=5,
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        proc.kill()
                 else:
-                    proc.kill()
+                    killpg = getattr(os, "killpg", None)
+                    sigkill = getattr(signal, "SIGKILL", None)
+                    if killpg is not None and sigkill is not None:
+                        try:
+                            killpg(proc.pid, sigkill)
+                        except (ProcessLookupError, OSError):
+                            proc.kill()
+                    else:
+                        proc.kill()
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
         finally:
             for thread in self._threads:
                 thread.join(timeout=2)
@@ -429,3 +463,248 @@ class TtsSession:
 
     def __exit__(self, *_args: object) -> None:
         self.close()
+
+
+_CACHE_VERSION = 1
+_CACHE_LIMIT = 20
+_CACHE_LOCK = threading.Lock()
+_OMNI_ID_RE = re.compile(r"[0-9a-f]{32}")
+_OMNI_LANG_RE = re.compile(r"[a-z]{2,8}(?:-[a-z0-9]{1,8})*")
+_OMNI_EMOTIONS = frozenset({"neutral", "angry", "sad", "happy"})
+
+
+def list_omnivoice_voices(voice_dir: Path | None, language: str | None = None) -> list[Voice]:
+    """Read saved OmniVoice base voices and emotion samples from disk without loading the model."""
+    if voice_dir is None or not voice_dir.is_dir():
+        return []
+    registered: list[Voice] = []
+    base_langs: dict[str, str] = {}
+    variants: list[tuple[int, str, str, str, str, str, Path, str, str]] = []
+    try:
+        folders = sorted(voice_dir.glob("*"))
+    except OSError:
+        return []
+    for folder in folders:
+        if not _OMNI_ID_RE.fullmatch(folder.name) or not folder.is_dir():
+            continue
+        wav = folder / "reference.wav"
+        meta = folder / "voice.json"
+        if not wav.is_file() or not meta.is_file():
+            continue
+        try:
+            data: Any = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not is_dict(data):
+            continue
+        label, lang, text = (data.get(key) for key in ("label", "language", "text"))
+        description = data.get("description", "")
+        base_voice_id = data.get("base_voice_id", "")
+        emotion = data.get("emotion", "")
+        if (not isinstance(label, str) or not 1 <= len(label.strip()) <= 80
+                or not isinstance(lang, str) or not _OMNI_LANG_RE.fullmatch(lang)
+                or not isinstance(text, str) or not 1 <= len(text.strip()) <= 300
+                or not isinstance(description, str)
+                or not isinstance(base_voice_id, str) or not isinstance(emotion, str)
+                or base_voice_id != base_voice_id.strip()):
+            continue
+        if not base_voice_id and not emotion:
+            registered.append(Voice(
+                id=folder.name,
+                label=label.strip(),
+                language=lang,
+                description=description.strip(),
+                sample_text=text.strip(),
+                preview=wav,
+            ))
+            base_langs[folder.name] = lang
+            continue
+        try:
+            mtime = meta.stat().st_mtime_ns
+        except OSError:
+            continue
+        variants.append((mtime, folder.name, label.strip(), lang, text.strip(), description.strip(), wav,
+                         base_voice_id, emotion))
+    seen_variants: set[tuple[str, str]] = set()
+    for _, folder_name, label, lang, text, description, wav, base_voice_id, emotion in sorted(
+        variants, key=lambda item: (item[0], item[1]),
+    ):
+        if not base_voice_id or emotion not in _OMNI_EMOTIONS:
+            continue
+        base_lang = base_langs.get(base_voice_id)
+        if base_lang is None or not _language_matches(base_lang, lang):
+            continue
+        pair = (base_voice_id, emotion)
+        if pair in seen_variants:
+            continue
+        seen_variants.add(pair)
+        registered.append(Voice(
+            id=folder_name,
+            label=f"{label} [{emotion}]",
+            language=lang,
+            description=description,
+            sample_text=text,
+            preview=wav,
+            base_voice_id=base_voice_id,
+            emotion=emotion,
+        ))
+    if language is not None:
+        return [voice for voice in registered if _language_matches(voice.language, language)]
+    return registered
+
+
+def fast_voice_catalog(
+    config: TtsConfig,
+    language: str,
+    *,
+    cache_path: Path | None = None,
+) -> list[Voice] | None:
+    """Return voices from OmniVoice's saved library or the disk catalog cache without spawning a worker."""
+    if config.engine == "omnivoice":
+        voices = list_omnivoice_voices(config.voice_dir, language)
+        if voices:
+            return voices
+    return load_cached_voices(cache_path, config, language)
+
+
+def _normalized_language(language: str) -> str:
+    return language.strip().replace("_", "-").lower()
+
+
+def _omni_voice_dir_digest(voice_dir: Path | None) -> str:
+    if voice_dir is None or not voice_dir.is_dir():
+        return "missing"
+    hasher = hashlib.sha256()
+    try:
+        entries = sorted(voice_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return "unreadable"
+    for folder in entries:
+        if not folder.is_dir():
+            continue
+        has_files = False
+        for filename in ("voice.json", "reference.wav"):
+            target = folder / filename
+            if target.is_file():
+                has_files = True
+                stat = target.stat()
+                hasher.update(f"{folder.name}/{filename}\0{stat.st_size}\0{stat.st_mtime_ns}\0".encode("utf-8"))
+        if has_files:
+            hasher.update(b"\n")
+    return hasher.hexdigest()[:24]
+
+
+def catalog_cache_key(config: TtsConfig) -> str:
+    """Return a durable cache key incorporating model weights and OmniVoice custom voice files."""
+    identity = model_identity(config)
+    if config.engine == "omnivoice":
+        return f"{identity}:voices={_omni_voice_dir_digest(config.voice_dir)}"
+    return identity
+
+
+def _serialize_voice(voice: Voice) -> dict[str, str]:
+    return {
+        "id": voice.id,
+        "label": voice.label,
+        "language": voice.language,
+        "description": voice.description,
+        "sample_text": voice.sample_text,
+        "preview": str(voice.preview) if voice.preview is not None else "",
+        "base_voice_id": voice.base_voice_id,
+        "emotion": voice.emotion,
+    }
+
+
+def _read_cache_entries(cache_path: Path) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    if not cache_path.is_file():
+        return {}
+    try:
+        raw: Any = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not is_dict(raw) or raw.get("version") != _CACHE_VERSION:
+        return {}
+    entries_raw = raw.get("entries")
+    if not is_dict(entries_raw):
+        return {}
+    clean: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for key, bucket in entries_raw.items():
+        if not isinstance(key, str) or not is_dict(bucket):
+            continue
+        langs: dict[str, list[dict[str, Any]]] = {}
+        for lang, items in bucket.items():
+            if isinstance(lang, str) and is_list(items):
+                langs[lang] = [item for item in items if is_dict(item)]
+        if langs:
+            clean[key] = langs
+    return clean
+
+
+def load_cached_voices(cache_path: Path | None, config: TtsConfig, language: str) -> list[Voice] | None:
+    """Return cached Voice objects for (config, language), or None on miss/invalidation."""
+    if cache_path is None:
+        return None
+    norm = _normalized_language(language)
+    if not norm:
+        return None
+    try:
+        key = catalog_cache_key(config)
+    except (OSError, ValueError):
+        return None
+    with _CACHE_LOCK:
+        entries = _read_cache_entries(cache_path)
+        bucket = entries.get(key)
+        if not bucket or norm not in bucket:
+            return None
+        raw_items = bucket[norm]
+    parsed: list[Voice] = []
+    for item in raw_items:
+        try:
+            voice = parse_voice_metadata(item)
+        except (RuntimeError, ValueError):
+            return None
+        if config.engine == "omnivoice" and voice.preview is not None and not voice.preview.is_file():
+            return None
+        if _language_matches(voice.language, language):
+            parsed.append(voice)
+    if not parsed and config.engine != "omnivoice":
+        return None
+    return parsed
+
+
+def save_cached_voices(
+    cache_path: Path | None, config: TtsConfig, language: str, voices: Sequence[Voice],
+) -> None:
+    """Persist a validated voice catalog atomically per (catalog_cache_key, language)."""
+    if cache_path is None:
+        return
+    norm = _normalized_language(language)
+    if not norm:
+        return
+    try:
+        key = catalog_cache_key(config)
+    except (OSError, ValueError):
+        return
+    serialized = [_serialize_voice(voice) for voice in voices if _language_matches(voice.language, language)]
+    with _CACHE_LOCK:
+        entries = _read_cache_entries(cache_path)
+        bucket = dict(entries.pop(key, {}))
+        bucket[norm] = serialized
+        entries[key] = bucket
+        while len(entries) > _CACHE_LIMIT:
+            oldest = next(iter(entries))
+            del entries[oldest]
+        payload = json.dumps({"version": _CACHE_VERSION, "entries": entries}, ensure_ascii=False)
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".voice-cache-", suffix=".tmp", dir=str(cache_path.parent))
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.replace(tmp_path, cache_path)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        except OSError:
+            pass

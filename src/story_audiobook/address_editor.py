@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import defaultdict
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -20,26 +21,33 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QMessageBox,
+    QMenu,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTableWidgetItem,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import CheckBox, LineEdit, PlainTextEdit, PrimaryPushButton, PushButton, TableWidget, ToggleButton
+from qfluentwidgets import (
+    CheckBox, FluentIcon, LineEdit, PlainTextEdit, PrimaryPushButton, PushButton,
+    TableWidget, ToggleButton, ToolButton,
+)
 
 from .address_rules import (
     AddressRule,
     DriftItem,
     ImportRulesResult,
+    chapter_order,
     delete_address_rule,
     export_default_rules,
     import_default_rules,
     list_address_rules,
     resolve_address_rule,
+    resolve_rule_from_index,
     review_address_drift,
     set_listener,
     set_rule_approved,
@@ -58,6 +66,7 @@ from .design import (
 )
 from .json_types import is_dict, is_list
 from .store import Chapter, Project, Span, language_code
+from .ui_common import _info, _warn
 _SCENE_BREAK = re.compile(r'(?m)^[^\S\n]*(?:\*(?:[^\S\n]*\*){2,}|(?:[-=_~•·◆◇—][^\S\n]*){3,}|⁂)[^\S\n]*$')
 _LISTENER_LABELS = (
     ("character", "Nhân vật cụ thể"),
@@ -89,14 +98,6 @@ _SKIP_REASONS = {
 }
 
 _EXPORT_FORMAT = "story-audiobook-address-defaults"
-
-
-def _info(parent: QWidget, text: str) -> None:
-    QMessageBox.information(parent, "StoryAudiobook", text)
-
-
-def _warn(parent: QWidget, text: str) -> None:
-    QMessageBox.warning(parent, "StoryAudiobook", text)
 
 
 def _excerpt(text: str, limit: int = 56) -> str:
@@ -193,10 +194,12 @@ class AddressEditorDialog(QDialog):
         self._drift_items: list[DriftItem] = []
         self._visible_drift_items: list[DriftItem] = []
         self._drift_by_span_id: dict[int, DriftItem] = {}
+        self._drift_spans_by_chapter: dict[int, list[Span]] = {}
         self._rules: list[AddressRule] = []
         self._visible_rules: list[AddressRule] = []
         self._rules_by_id: dict[int, AddressRule] = {}
         self._scenes: list[tuple[int, int, str]] = []
+        self._editing_rule_id: int | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -213,28 +216,32 @@ class AddressEditorDialog(QDialog):
         header_col.addWidget(title_widget)
         header_col.addWidget(self.summary_lbl)
 
-        defaults_box = QHBoxLayout()
-        defaults_box.setContentsMargins(0, 0, 0, 0)
-        defaults_box.setSpacing(8)
-        self.export_defaults_btn = PushButton("Xuất mặc định đã duyệt…")
-        self.export_defaults_btn.setAccessibleName("Xuất quy tắc mặc định đã duyệt")
-        self.export_defaults_btn.setToolTip("Xuất các quy tắc mặc định đã duyệt ra tệp JSON để dùng cho tập khác.")
-        self.import_defaults_btn = PushButton("Nhập mặc định…")
-        self.import_defaults_btn.setAccessibleName("Nhập quy tắc mặc định từ JSON")
-        self.import_defaults_btn.setToolTip("Nhập quy tắc mặc định đã xuất theo đúng tên nhân vật chuẩn.")
-        self.overwrite_import_chk = CheckBox("Ghi đè quy tắc thủ công khi nhập")
-        self.overwrite_import_chk.setAccessibleName("Ghi đè quy tắc thủ công khi nhập mặc định")
-        self.overwrite_import_chk.setToolTip(
-            "Khi bật, các quy tắc mặc định nhập vào sẽ ghi đè cả quy tắc thủ công đã có cho cùng cặp nhân vật."
+        header = QHBoxLayout()
+        header.addLayout(header_col, 1)
+        self.rules_menu_btn = ToolButton(FluentIcon.MORE)
+        self.rules_menu_btn.setObjectName("addressRulesMenu")
+        self.rules_menu_btn.setText("Quy tắc")
+        self.rules_menu_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.rules_menu_btn.setAccessibleName("Nhập, xuất và tùy chọn quy tắc mặc định")
+        self.rules_menu_btn.setToolTip("Nhập hoặc xuất quy tắc mặc định đã duyệt cho tập khác.")
+        self.rules_menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.rules_menu = QMenu(self.rules_menu_btn)
+        self.rules_menu.setToolTipsVisible(True)
+        self.export_defaults_action = self.rules_menu.addAction(
+            "Xuất quy tắc mặc định đã duyệt…", self._export_defaults
         )
-        self.export_defaults_btn.clicked.connect(self._export_defaults)
-        self.import_defaults_btn.clicked.connect(self._import_defaults)
-        defaults_box.addWidget(self.export_defaults_btn)
-        defaults_box.addWidget(self.import_defaults_btn)
-        defaults_box.addWidget(self.overwrite_import_chk)
-        defaults_box.addStretch(1)
-        header_col.addLayout(defaults_box)
-        root.addLayout(header_col)
+        self.export_defaults_action.setToolTip("Lưu các quy tắc mặc định đã duyệt ra tệp JSON để dùng cho tập khác.")
+        self.import_defaults_action = self.rules_menu.addAction("Nhập quy tắc mặc định…", self._import_defaults)
+        self.import_defaults_action.setToolTip("Chỉ ghép nhân vật có tên chuẩn trùng khớp hoàn toàn.")
+        self.rules_menu.addSeparator()
+        self.overwrite_import_action = self.rules_menu.addAction("Ghi đè quy tắc thủ công khi nhập")
+        self.overwrite_import_action.setCheckable(True)
+        self.overwrite_import_action.setToolTip(
+            "Mặc định tắt để giữ quy tắc thủ công. Khi bật, nhập sẽ ghi đè quy tắc thủ công của cùng cặp nhân vật."
+        )
+        self.rules_menu_btn.setMenu(self.rules_menu)
+        header.addWidget(self.rules_menu_btn, 0, Qt.AlignmentFlag.AlignTop)
+        root.addLayout(header)
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
@@ -272,6 +279,17 @@ class AddressEditorDialog(QDialog):
         root.addLayout(bottom)
 
         self._reload_all()
+        for combo in (
+            self.chapter_combo, self.drift_chapter_combo, self.drift_reason_combo,
+            self.turns_filter_combo, self.rules_filter_combo, self.listener_kind_combo,
+            self.listener_char_combo, self.rule_speaker_combo, self.rule_target_kind_combo,
+            self.rule_target_char_combo, self.rule_scope_combo, self.scene_combo,
+        ):
+            combo.setMinimumContentsLength(12)
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            combo.setToolTip(combo.currentText())
+            combo.currentTextChanged.connect(combo.setToolTip)
 
     def _build_dialogue_tab(self) -> QWidget:
         tab = QWidget()
@@ -279,6 +297,14 @@ class AddressEditorDialog(QDialog):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
+        self.dialogue_splitter = splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setObjectName("addressWorkspace")
+        splitter.setChildrenCollapsible(False)
+        table_pane = QWidget()
+        table_pane.setMinimumWidth(380)
+        table_layout = QVBoxLayout(table_pane)
+        table_layout.setContentsMargins(0, 0, 0, 0)
+        table_layout.setSpacing(8)
         filters = QHBoxLayout()
         filters.setSpacing(8)
         chap_lbl = QLabel("Chương:")
@@ -329,16 +355,13 @@ class AddressEditorDialog(QDialog):
 
         filters.addWidget(chap_lbl)
         filters.addWidget(self.chapter_combo, 1)
-        filters.addWidget(self.turns_search_edit, 2)
-        filters.addWidget(self.turns_filter_combo)
-        filters.addWidget(self.dialogue_only_chk)
-        filters.addWidget(self.prev_turn_btn)
-        filters.addWidget(self.turn_position_lbl)
-        filters.addWidget(self.next_turn_btn)
-        layout.addLayout(filters)
-
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setChildrenCollapsible(False)
+        table_layout.addLayout(filters)
+        table_layout.addWidget(self.turns_search_edit)
+        status_filters = QHBoxLayout()
+        status_filters.setSpacing(8)
+        status_filters.addWidget(self.turns_filter_combo, 1)
+        status_filters.addWidget(self.dialogue_only_chk)
+        table_layout.addLayout(status_filters)
 
         self.turns_table = TableWidget()
         self.turns_table.setAccessibleName("Danh sách lượt thoại trong chương")
@@ -357,12 +380,27 @@ class AddressEditorDialog(QDialog):
         for column, width in ((0, 42), (1, 80), (2, 95), (3, 95), (4, 85), (5, 120), (6, 150), (7, 150)):
             header.resizeSection(column, width)
         self.turns_table.currentCellChanged.connect(self._on_turn_selected)
-        splitter.addWidget(self.turns_table)
+        table_layout.addWidget(self.turns_table, 1)
+        turn_nav = QHBoxLayout()
+        turn_nav.addWidget(self.prev_turn_btn)
+        turn_nav.addStretch(1)
+        turn_nav.addWidget(self.turn_position_lbl)
+        turn_nav.addStretch(1)
+        turn_nav.addWidget(self.next_turn_btn)
+        table_layout.addLayout(turn_nav)
+        splitter.addWidget(table_pane)
 
-        inspector_scroll = QScrollArea()
+        self.inspector = QWidget()
+        self.inspector.setMinimumWidth(440)
+        inspector_layout = QVBoxLayout(self.inspector)
+        inspector_layout.setContentsMargins(0, 0, 0, 0)
+        inspector_layout.setSpacing(8)
+        self.inspector_scroll = inspector_scroll = QScrollArea()
+        inspector_scroll.setObjectName("addressInspectorFields")
         inspector_scroll.setWidgetResizable(True)
         inspector_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        inspector_scroll.setAccessibleName("Khung chi tiết và chỉnh sửa lượt đang chọn")
+        inspector_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inspector_scroll.setAccessibleName("Chi tiết lượt đang chọn, cuộn để chỉnh sửa")
 
         right = QWidget()
         right_layout = QVBoxLayout(right)
@@ -397,6 +435,8 @@ class AddressEditorDialog(QDialog):
         listener_box = QGroupBox("Người nghe của lượt đang chọn")
         self.listener_form = listener_form = QFormLayout(listener_box)
         listener_form.setSpacing(6)
+        listener_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        listener_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.listener_origin_lbl = QLabel("—")
         self.listener_origin_lbl.setWordWrap(True)
         self.listener_origin_lbl.setTextFormat(Qt.TextFormat.PlainText)
@@ -416,12 +456,13 @@ class AddressEditorDialog(QDialog):
         listener_form.addRow("Trạng thái:", self.listener_origin_lbl)
         listener_form.addRow("Loại người nghe:", self.listener_kind_combo)
         listener_form.addRow("Nhân vật nghe:", self.listener_char_combo)
-        listener_form.addRow(self.save_listener_btn)
         right_layout.addWidget(listener_box)
 
         rule_box = QGroupBox("Quy tắc xưng hô thủ công")
         self.rule_form = rule_form = QFormLayout(rule_box)
         rule_form.setSpacing(6)
+        rule_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        rule_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.resolved_rule_lbl = QLabel("Chưa có quy tắc áp dụng.")
         self.resolved_rule_lbl.setWordWrap(True)
         self.resolved_rule_lbl.setTextFormat(Qt.TextFormat.PlainText)
@@ -476,16 +517,14 @@ class AddressEditorDialog(QDialog):
         self.rule_approved_chk = CheckBox("Đã duyệt (áp dụng khi dịch)")
         self.rule_approved_chk.setAccessibleName("Đã duyệt quy tắc")
         self.rule_approved_chk.setChecked(True)
-        rule_actions = QHBoxLayout()
-        rule_actions.setSpacing(8)
-        self.save_rule_btn = PushButton("Lưu quy tắc")
+        self.save_rule_btn = PrimaryPushButton("Lưu quy tắc")
         self.save_rule_btn.setAccessibleName("Lưu quy tắc xưng hô")
+        self.save_rule_btn.setToolTip("Lưu các trường quy tắc đang sửa; chỉ quy tắc đã duyệt mới được áp dụng khi dịch.")
         self.clear_rule_btn = PushButton("Xóa khung nhập")
         self.clear_rule_btn.setAccessibleName("Xóa khung nhập quy tắc")
+        self.clear_rule_btn.setToolTip("Xóa từ tự xưng, từ gọi và ghi chú trong khung nhập; giữ nguyên quy tắc đã lưu.")
         self.save_rule_btn.clicked.connect(self._save_rule)
         self.clear_rule_btn.clicked.connect(self._clear_rule_inputs)
-        rule_actions.addWidget(self.save_rule_btn)
-        rule_actions.addWidget(self.clear_rule_btn)
 
         rule_form.addRow("Người nói:", self.rule_speaker_combo)
         rule_form.addRow("Loại người nghe:", self.rule_target_kind_combo)
@@ -497,13 +536,17 @@ class AddressEditorDialog(QDialog):
         rule_form.addRow("Gọi đối phương:", self.address_term_edit)
         rule_form.addRow("Ghi chú:", self.rule_note_edit)
         rule_form.addRow(self.rule_approved_chk)
-        rule_form.addRow(rule_actions)
+        rule_form.addRow(self.clear_rule_btn)
         right_layout.addWidget(self.resolved_rule_lbl)
+        self.rule_box = rule_box
         self.rule_editor_btn = ToggleButton("Sửa hoặc tạo quy tắc…")
-        self.rule_editor_btn.toggled.connect(rule_box.setVisible)
+        self.rule_editor_btn.setAccessibleName("Mở hoặc đóng các trường quy tắc xưng hô")
+        self.rule_editor_btn.setToolTip("Chỉnh cặp nhân vật, phạm vi và từ xưng hô, rồi chọn Lưu quy tắc ở dưới.")
+        self.rule_editor_btn.toggled.connect(self._show_rule_editor)
         right_layout.addWidget(self.rule_editor_btn)
         right_layout.addWidget(rule_box)
         rule_box.hide()
+        self.save_rule_btn.hide()
 
         trans_box = QGroupBox("Bản dịch tay của lượt đang chọn")
         trans_layout = QVBoxLayout(trans_box)
@@ -519,25 +562,56 @@ class AddressEditorDialog(QDialog):
         trans_btns.setSpacing(8)
         self.save_translation_btn = PushButton("Lưu bản dịch tay")
         self.save_translation_btn.setAccessibleName("Lưu bản dịch tay")
+        self.save_translation_btn.setToolTip("Lưu nguyên văn nội dung đang nhập làm bản dịch thủ công cho lượt đang chọn.")
         self.confirm_translation_btn = PushButton("Xác nhận giữ bản dịch")
         self.confirm_translation_btn.setAccessibleName("Xác nhận giữ bản dịch hiện tại")
+        self.confirm_translation_btn.setToolTip("Giữ bản dịch đã lưu và xác nhận đã rà lại; không lưu nội dung đang nhập.")
         self.save_translation_btn.clicked.connect(self._save_translation)
         self.confirm_translation_btn.clicked.connect(self._confirm_selected_translation)
         trans_btns.addWidget(self.save_translation_btn)
         trans_btns.addWidget(self.confirm_translation_btn)
         trans_layout.addWidget(self.translation_status_lbl)
         trans_layout.addWidget(self.translation_edit)
-        trans_layout.addLayout(trans_btns)
         right_layout.addWidget(trans_box)
         right_layout.addStretch(1)
 
         inspector_scroll.setWidget(right)
-        splitter.addWidget(inspector_scroll)
+        inspector_layout.addWidget(inspector_scroll, 1)
+        self.inspector_footer = QFrame()
+        self.inspector_footer.setObjectName("addressInspectorFooter")
+        self.inspector_footer.setAccessibleName("Lưu người nghe, quy tắc và bản dịch của lượt đang chọn")
+        footer_layout = QVBoxLayout(self.inspector_footer)
+        footer_layout.setContentsMargins(4, 6, 6, 0)
+        footer_layout.setSpacing(8)
+        edit_actions = QHBoxLayout()
+        edit_actions.setSpacing(8)
+        edit_actions.addWidget(self.save_listener_btn)
+        edit_actions.addWidget(self.save_rule_btn)
+        edit_actions.addStretch(1)
+        footer_layout.addLayout(edit_actions)
+        footer_layout.addLayout(trans_btns)
+        inspector_layout.addWidget(self.inspector_footer)
+        splitter.addWidget(self.inspector)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
-        splitter.setSizes([820, 520])
+        splitter.setSizes([680, 520])
         layout.addWidget(splitter, 1)
         return tab
+
+    def _show_rule_editor(self, visible: bool) -> None:
+        self.rule_box.setVisible(visible)
+        self.save_rule_btn.setVisible(visible)
+        if visible:
+            self.rule_form.activate()
+            self.inspector_scroll.ensureWidgetVisible(self.rule_speaker_combo)
+
+    def _new_rule(self) -> None:
+        self._editing_rule_id = None
+        self.tabs.setCurrentIndex(0)
+        self.rule_editor_btn.setChecked(True)
+        self._clear_rule_inputs()
+        self.self_term_edit.setFocus()
+        self.inspector_scroll.ensureWidgetVisible(self.rule_speaker_combo)
 
     def _build_drift_tab(self) -> QWidget:
         tab = QWidget()
@@ -572,6 +646,7 @@ class AddressEditorDialog(QDialog):
         self.drift_reason_combo.currentIndexChanged.connect(self._refresh_drift)
 
         self.drift_search_edit = search_field("Tìm cặp xưng hô, từ xung đột, bản dịch…")
+        self.drift_search_edit.setToolTip("Lọc danh sách lệch xưng hô trong phạm vi chương và lý do đã chọn.")
         self.drift_search_edit.textChanged.connect(self._on_drift_search_changed)
 
         self.prev_drift_btn = PushButton("← Trước")
@@ -618,6 +693,7 @@ class AddressEditorDialog(QDialog):
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         self.drift_table.currentCellChanged.connect(self._on_drift_selected)
+        self.drift_table.setMinimumHeight(100)
         self.drift_table.cellDoubleClicked.connect(self._jump_to_drift)
         splitter.addWidget(self.drift_table)
 
@@ -638,8 +714,10 @@ class AddressEditorDialog(QDialog):
         self.drift_jump_btn.setAccessibleName("Đi tới lượt trong Hội thoại")
         self.drift_confirm_btn = PushButton("Xác nhận giữ nguyên bản dịch")
         self.drift_confirm_btn.setAccessibleName("Xác nhận giữ nguyên bản dịch")
+        self.drift_confirm_btn.setToolTip("Giữ bản dịch đã lưu và xác nhận đã rà soát; không tự thay từ xưng hô.")
         self.drift_rule_btn = PushButton("Tạo quy tắc từ mốc này")
         self.drift_rule_btn.setAccessibleName("Tạo quy tắc từ mốc này")
+        self.drift_rule_btn.setToolTip("Mở lượt trong Hội thoại và tạo quy tắc áp dụng từ vị trí lượt này trở đi.")
         self.drift_jump_btn.clicked.connect(self._jump_to_drift)
         self.drift_confirm_btn.clicked.connect(self._confirm_drift_translation)
         self.drift_rule_btn.clicked.connect(self._rule_from_drift)
@@ -647,6 +725,10 @@ class AddressEditorDialog(QDialog):
         actions.addWidget(self.drift_confirm_btn)
         actions.addWidget(self.drift_rule_btn)
         actions.addStretch(1)
+        self.drift_continue_btn = PushButton("Tiếp tục trong Hội thoại")
+        self.drift_continue_btn.setAccessibleName("Mở Hội thoại để kiểm tra người nghe hoặc quy tắc")
+        self.drift_continue_btn.clicked.connect(lambda: self.tabs.setCurrentIndex(0))
+        actions.addWidget(self.drift_continue_btn)
         bottom_layout.addLayout(actions)
 
         splitter.addWidget(bottom_pane)
@@ -682,6 +764,7 @@ class AddressEditorDialog(QDialog):
         self.rules_filter_combo.currentIndexChanged.connect(self._refresh_rules)
 
         self.rules_search_edit = search_field("Tìm theo người nói, người nghe, từ xưng hô, ghi chú…")
+        self.rules_search_edit.setToolTip("Lọc riêng danh sách quy tắc theo nhân vật, từ xưng hô hoặc ghi chú.")
         self.rules_search_edit.textChanged.connect(self._on_rules_search_changed)
 
         self.prev_rule_btn = PushButton("← Trước")
@@ -729,6 +812,11 @@ class AddressEditorDialog(QDialog):
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
+        self.new_rule_btn = PushButton("Tạo quy tắc…")
+        self.new_rule_btn.setAccessibleName("Tạo quy tắc xưng hô trong Hội thoại")
+        self.new_rule_btn.setToolTip("Mở khung quy tắc cho cặp nhân vật đang chọn trong Hội thoại.")
+        self.new_rule_btn.clicked.connect(self._new_rule)
+        actions.addWidget(self.new_rule_btn)
         self.toggle_approve_btn = PushButton("Duyệt / Bỏ duyệt")
         self.toggle_approve_btn.setAccessibleName("Duyệt hoặc bỏ duyệt quy tắc đang chọn")
         self.load_rule_btn = PushButton("Sửa trong khung quy tắc")
@@ -761,8 +849,8 @@ class AddressEditorDialog(QDialog):
 
         self._populate_character_combos()
         self._populate_chapter_combos(keep_chapter_id)
-        self._refresh_turns(keep_span_id=keep_span_id)
         self._refresh_rules()
+        self._refresh_turns(keep_span_id=keep_span_id)
         self._refresh_drift()
         self._update_summary()
 
@@ -1003,44 +1091,53 @@ class AddressEditorDialog(QDialog):
         self._span_by_id = {sp.id: sp for sp in self._visible_spans}
 
         keep_row: int | None = None
-        with QSignalBlocker(self.turns_table):
-            self.turns_table.setRowCount(len(self._visible_spans))
-            for row, span in enumerate(self._visible_spans):
-                if keep_span_id is not None and span.id == keep_span_id:
-                    keep_row = row
-                rule = (
-                    resolve_address_rule(
-                        self.project,
-                        self.version,
-                        span.character_id,
-                        span.addressee_kind,
-                        span.addressee_id,
-                        chapter.id,
-                        span.start,
-                        span.end,
+        rules_by_pair: dict[tuple[int, str, int | None], list[AddressRule]] = defaultdict(list)
+        for r in self._rules:
+            if r.approved:
+                rules_by_pair[(r.speaker_id, r.target_kind, r.target_id)].append(r)
+        order = chapter_order(self.project) if chapter is not None else {}
+        self.turns_table.setUpdatesEnabled(False)
+        try:
+            with QSignalBlocker(self.turns_table):
+                self.turns_table.setRowCount(len(self._visible_spans))
+                for row, span in enumerate(self._visible_spans):
+                    if keep_span_id is not None and span.id == keep_span_id:
+                        keep_row = row
+                    rule = (
+                        resolve_rule_from_index(
+                            order,
+                            rules_by_pair,
+                            span.character_id,
+                            span.addressee_kind,
+                            span.addressee_id,
+                            chapter.id,
+                            span.start,
+                            span.end,
+                        )
+                        if chapter is not None and span.role != "narrator"
+                        else None
                     )
-                    if chapter is not None and span.role != "narrator"
-                    else None
-                )
-                trans_preview = _excerpt(span.translation) if span.translation else "(chưa dịch)"
-                if span.stale:
-                    trans_preview = f"[Cũ] {trans_preview}"
-                listener_state = "—" if span.role == "narrator" else ("Gán tay" if span.addressee_manual else "Suy luận")
-                cells = (
-                    str(span.id),
-                    f"{span.start}–{span.end}",
-                    self._speaker_label(span),
-                    "—" if span.role == "narrator" else self._target_label(span.addressee_kind, span.addressee_id),
-                    listener_state,
-                    self._format_rule_brief(rule),
-                    _excerpt(span.text),
-                    trans_preview,
-                )
-                for col, text in enumerate(cells):
-                    item = QTableWidgetItem(text)
-                    if col == 0:
-                        item.setData(Qt.ItemDataRole.UserRole, span.id)
-                    self.turns_table.setItem(row, col, item)
+                    trans_preview = _excerpt(span.translation) if span.translation else "(chưa dịch)"
+                    if span.stale:
+                        trans_preview = f"[Cũ] {trans_preview}"
+                    listener_state = "—" if span.role == "narrator" else ("Gán tay" if span.addressee_manual else "Suy luận")
+                    cells = (
+                        str(span.id),
+                        f"{span.start}–{span.end}",
+                        self._speaker_label(span),
+                        "—" if span.role == "narrator" else self._target_label(span.addressee_kind, span.addressee_id),
+                        listener_state,
+                        self._format_rule_brief(rule),
+                        _excerpt(span.text),
+                        trans_preview,
+                    )
+                    for col, text in enumerate(cells):
+                        item = QTableWidgetItem(text)
+                        if col == 0:
+                            item.setData(Qt.ItemDataRole.UserRole, span.id)
+                        self.turns_table.setItem(row, col, item)
+        finally:
+            self.turns_table.setUpdatesEnabled(True)
         self._apply_search_filter(
             self.turns_table,
             self.turns_search_edit.text(),
@@ -1171,8 +1268,20 @@ class AddressEditorDialog(QDialog):
             self.translation_status_lbl.setStyleSheet(f"color: {SUCCESS};")
 
         if not is_dialogue:
+            self._editing_rule_id = None
+            with QSignalBlocker(self.rule_scope_combo):
+                didx = self.rule_scope_combo.findData("default")
+                if didx >= 0:
+                    self.rule_scope_combo.setCurrentIndex(didx)
+            self._clear_rule_inputs()
             self.resolved_rule_lbl.setText("Đoạn người kể không dùng quy tắc xưng hô.")
         elif span.character_id is None:
+            self._editing_rule_id = None
+            with QSignalBlocker(self.rule_scope_combo):
+                didx = self.rule_scope_combo.findData("default")
+                if didx >= 0:
+                    self.rule_scope_combo.setCurrentIndex(didx)
+            self._clear_rule_inputs()
             self.resolved_rule_lbl.setText("Chưa xác định người nói nên chưa áp dụng quy tắc xưng hô.")
         else:
             active = resolve_address_rule(
@@ -1205,6 +1314,7 @@ class AddressEditorDialog(QDialog):
         self._sync_rule_controls()
 
     def _prefill_rule_from_span(self, span: Span, active: AddressRule | None) -> None:
+        self._editing_rule_id = None
         if span.character_id is not None:
             with QSignalBlocker(self.rule_speaker_combo):
                 sidx = self.rule_speaker_combo.findData(span.character_id)
@@ -1220,17 +1330,35 @@ class AddressEditorDialog(QDialog):
                 if tidx >= 0:
                     self.rule_target_char_combo.setCurrentIndex(tidx)
 
+        target_scope = active.scope if active is not None else "default"
+        with QSignalBlocker(self.rule_scope_combo):
+            scidx = self.rule_scope_combo.findData(target_scope)
+            if scidx >= 0:
+                self.rule_scope_combo.setCurrentIndex(scidx)
+
         scope = self.rule_scope_combo.currentData()
         if scope == "scene":
+            scene_lo = active.start_offset if active is not None and active.scope == "scene" else None
+            scene_hi = active.end_offset if active is not None and active.scope == "scene" else None
+            matched_scene = False
             for idx, (lo, hi, _) in enumerate(self._scenes):
-                if lo <= span.start < hi:
+                if (scene_lo == lo and scene_hi == hi) or (scene_lo is None and lo <= span.start < hi):
                     with QSignalBlocker(self.scene_combo):
                         self.scene_combo.setCurrentIndex(idx)
                     self.rule_start_spin.setValue(lo)
                     self.rule_end_spin.setValue(max(lo + 1, hi))
+                    matched_scene = True
                     break
+            if not matched_scene and scene_lo is not None and scene_hi is not None:
+                self.rule_start_spin.setValue(scene_lo)
+                self.rule_end_spin.setValue(max(scene_lo + 1, scene_hi))
         elif scope == "from_marker":
-            self.rule_start_spin.setValue(span.start)
+            start = (
+                active.start_offset
+                if active is not None and active.scope == "from_marker" and active.start_offset is not None
+                else span.start
+            )
+            self.rule_start_spin.setValue(start)
 
         if active is not None:
             self.self_term_edit.setText(active.self_term)
@@ -1334,26 +1462,32 @@ class AddressEditorDialog(QDialog):
             start_offset = self.rule_start_spin.value()
             if scope == "scene":
                 end_offset = self.rule_end_spin.value()
+        editing_id = self._editing_rule_id
+        self._editing_rule_id = None
         try:
-            saved = upsert_address_rule(
-                self.project,
-                self.version,
-                speaker_id,
-                target_kind,
-                target_id,
-                scope,
-                chapter_id=chapter_id,
-                start_offset=start_offset,
-                end_offset=end_offset,
-                self_term=self.self_term_edit.text(),
-                address_term=self.address_term_edit.text(),
-                note=self.rule_note_edit.text(),
-                manual=True,
-                approved=self.rule_approved_chk.isChecked(),
-                overwrite_manual=True,
-                overwrite_existing=True,
-            )
+            with self.project.script_transaction():
+                saved = upsert_address_rule(
+                    self.project,
+                    self.version,
+                    speaker_id,
+                    target_kind,
+                    target_id,
+                    scope,
+                    chapter_id=chapter_id,
+                    start_offset=start_offset,
+                    end_offset=end_offset,
+                    self_term=self.self_term_edit.text(),
+                    address_term=self.address_term_edit.text(),
+                    note=self.rule_note_edit.text(),
+                    manual=True,
+                    approved=self.rule_approved_chk.isChecked(),
+                    overwrite_manual=True,
+                    overwrite_existing=True,
+                )
+                if editing_id is not None and saved.id != editing_id:
+                    delete_address_rule(self.project, editing_id)
         except ValueError as exc:
+            self._editing_rule_id = editing_id
             _warn(self, str(exc))
             return
         span = self._current_span()
@@ -1483,9 +1617,9 @@ class AddressEditorDialog(QDialog):
         self.delete_rule_btn.setEnabled(has_sel)
         if rule is None:
             self.rule_detail_lbl.setText(
-                "Không có quy tắc nào khớp bộ lọc hiện tại."
+                "Không có quy tắc khớp. Xóa từ tìm kiếm hoặc chọn Tất cả quy tắc để xem lại."
                 if self._rules
-                else "Chưa có quy tắc xưng hô nào."
+                else "Chưa có quy tắc. Chọn Tạo quy tắc để đặt cặp xưng hô, hoặc nhập tệp JSON trong menu Quy tắc."
             )
         else:
             speaker = self._char_names.get(rule.speaker_id, f"#{rule.speaker_id}")
@@ -1534,6 +1668,7 @@ class AddressEditorDialog(QDialog):
             idx = self.chapter_combo.findData(rule.chapter_id)
             if idx >= 0:
                 self.chapter_combo.setCurrentIndex(idx)
+        self._editing_rule_id = rule.id
         with QSignalBlocker(self.rule_speaker_combo):
             sidx = self.rule_speaker_combo.findData(rule.speaker_id)
             if sidx >= 0:
@@ -1551,6 +1686,12 @@ class AddressEditorDialog(QDialog):
             scidx = self.rule_scope_combo.findData(rule.scope)
             if scidx >= 0:
                 self.rule_scope_combo.setCurrentIndex(scidx)
+        if rule.scope == "scene" and rule.start_offset is not None and rule.end_offset is not None:
+            for idx, (lo, hi, _) in enumerate(self._scenes):
+                if lo == rule.start_offset and hi == rule.end_offset:
+                    with QSignalBlocker(self.scene_combo):
+                        self.scene_combo.setCurrentIndex(idx)
+                    break
         if rule.start_offset is not None:
             self.rule_start_spin.setValue(rule.start_offset)
         if rule.end_offset is not None:
@@ -1560,6 +1701,7 @@ class AddressEditorDialog(QDialog):
         self.rule_note_edit.setText(rule.note)
         self.rule_approved_chk.setChecked(rule.approved)
         self._sync_rule_controls()
+        self.inspector_scroll.ensureWidgetVisible(self.rule_speaker_combo)
 
     def _refresh_drift(
         self,
@@ -1590,43 +1732,48 @@ class AddressEditorDialog(QDialog):
 
         span_lookup: dict[tuple[int, int], Span] = {}
         chap_ids = {item.chapter_id for item in visible}
-        for cid in chap_ids:
-            for sp in self.project.spans(cid, self.version):
+        self._drift_spans_by_chapter = {cid: self.project.spans(cid, self.version) for cid in chap_ids}
+        for cid, chapter_spans in self._drift_spans_by_chapter.items():
+            for sp in chapter_spans:
                 span_lookup[(cid, sp.id)] = sp
 
         keep_row: int | None = None
-        with QSignalBlocker(self.drift_table):
-            self.drift_table.setRowCount(len(visible))
-            for row, item in enumerate(visible):
-                if keep_span_id is not None and item.span_id == keep_span_id:
-                    keep_row = row
-                span = span_lookup.get((item.chapter_id, item.span_id))
-                pair = "—"
-                trans = ""
-                pos = f"#{item.span_id}"
-                if span is not None:
-                    pair = f"{self._speaker_label(span)} → {self._target_label(span.addressee_kind, span.addressee_id)}"
-                    trans = _excerpt(span.translation or "")
-                    pos = f"{span.start}–{span.end}"
-                chap = self._chapter_map.get(item.chapter_id)
-                chap_label = f"{item.chapter_id}. {chap.title}" if chap is not None else str(item.chapter_id)
-                expected = f"{item.expected_self or '∅'} / {item.expected_address or '∅'}"
-                conflicts = ", ".join(item.conflicting_terms) or "—"
-                manual_tag = "[Sửa tay] " if item.manual_translation else ""
-                cells = (
-                    chap_label,
-                    pos,
-                    pair,
-                    _DRIFT_REASONS.get(item.reason, item.reason),
-                    expected,
-                    conflicts,
-                    manual_tag + trans,
-                )
-                for col, text in enumerate(cells):
-                    cell = QTableWidgetItem(text)
-                    if col == 0:
-                        cell.setData(Qt.ItemDataRole.UserRole, item.span_id)
-                    self.drift_table.setItem(row, col, cell)
+        self.drift_table.setUpdatesEnabled(False)
+        try:
+            with QSignalBlocker(self.drift_table):
+                self.drift_table.setRowCount(len(visible))
+                for row, item in enumerate(visible):
+                    if keep_span_id is not None and item.span_id == keep_span_id:
+                        keep_row = row
+                    span = span_lookup.get((item.chapter_id, item.span_id))
+                    pair = "—"
+                    trans = ""
+                    pos = f"#{item.span_id}"
+                    if span is not None:
+                        pair = f"{self._speaker_label(span)} → {self._target_label(span.addressee_kind, span.addressee_id)}"
+                        trans = _excerpt(span.translation or "")
+                        pos = f"{span.start}–{span.end}"
+                    chap = self._chapter_map.get(item.chapter_id)
+                    chap_label = f"{item.chapter_id}. {chap.title}" if chap is not None else str(item.chapter_id)
+                    expected = f"{item.expected_self or '∅'} / {item.expected_address or '∅'}"
+                    conflicts = ", ".join(item.conflicting_terms) or "—"
+                    manual_tag = "[Sửa tay] " if item.manual_translation else ""
+                    cells = (
+                        chap_label,
+                        pos,
+                        pair,
+                        _DRIFT_REASONS.get(item.reason, item.reason),
+                        expected,
+                        conflicts,
+                        manual_tag + trans,
+                    )
+                    for col, text in enumerate(cells):
+                        cell = QTableWidgetItem(text)
+                        if col == 0:
+                            cell.setData(Qt.ItemDataRole.UserRole, item.span_id)
+                        self.drift_table.setItem(row, col, cell)
+        finally:
+            self.drift_table.setUpdatesEnabled(True)
         self._apply_search_filter(
             self.drift_table,
             self.drift_search_edit.text(),
@@ -1657,14 +1804,22 @@ class AddressEditorDialog(QDialog):
         self.drift_jump_btn.setEnabled(has_sel)
         self.drift_confirm_btn.setEnabled(has_sel)
         self.drift_rule_btn.setEnabled(has_sel)
+        self.drift_continue_btn.setVisible(not has_sel)
+        for button in (self.drift_jump_btn, self.drift_confirm_btn, self.drift_rule_btn):
+            button.setVisible(has_sel)
         if item is None:
             self.drift_context_view.setPlainText(
-                "Không có lượt nào khớp bộ lọc hiện tại."
-                if self._drift_items
-                else "Không có lượt nào cần rà soát lệch xưng hô."
+                "Không có lượt khớp. Xóa từ tìm kiếm, chọn Tất cả lý do hoặc Tất cả chương để xem lại."
+                if self._drift_items or self.drift_chapter_combo.currentData() is not None
+                or self.drift_reason_combo.currentData() != "all" or self.drift_search_edit.text().strip()
+                else "Không có lượt cần rà soát lệch xưng hô. Tiếp tục trong Hội thoại để kiểm tra người nghe hoặc tạo quy tắc."
             )
             return
-        spans = self.project.spans(item.chapter_id, self.version)
+        spans = (
+            self._drift_spans_by_chapter[item.chapter_id]
+            if item.chapter_id in self._drift_spans_by_chapter
+            else self.project.spans(item.chapter_id, self.version)
+        )
         idx = next((i for i, sp in enumerate(spans) if sp.id == item.span_id), -1)
         if idx < 0:
             self.drift_context_view.setPlainText("")
@@ -1726,6 +1881,8 @@ class AddressEditorDialog(QDialog):
         if item is None:
             return
         self._select_span(item.chapter_id, item.span_id)
+        self._editing_rule_id = None
+        self.rule_editor_btn.setChecked(True)
         idx = self.rule_scope_combo.findData("from_marker")
         if idx >= 0:
             self.rule_scope_combo.setCurrentIndex(idx)
@@ -1777,7 +1934,7 @@ class AddressEditorDialog(QDialog):
                 self.project,
                 self.version,
                 Path(selected),
-                overwrite_manual=self.overwrite_import_chk.isChecked(),
+                overwrite_manual=self.overwrite_import_action.isChecked(),
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             _warn(self, str(exc))

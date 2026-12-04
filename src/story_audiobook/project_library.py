@@ -6,7 +6,7 @@ from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
-from .store import Project
+from .store import Project, language_code
 
 
 def checked_title(value: str) -> str:
@@ -32,13 +32,50 @@ def create_named(library: Path, title: str) -> Project:
     return project
 
 
+def _active_db_path(root: Path) -> tuple[int, Path]:
+    from .project_runs import run_paths, safe_database_path
+
+    resolved_root = root.resolve()
+    number = 1
+    catalog = safe_database_path(resolved_root, resolved_root / '.project-runs' / 'catalog.sqlite3')
+    if catalog.is_file():
+        with closing(sqlite3.connect(catalog.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as db:
+            row = db.execute('SELECT number FROM runs WHERE active=1').fetchone()
+        if row is None:
+            raise ValueError('Chưa có lượt chạy đang dùng.')
+        number = int(row[0])
+    database, _ = run_paths(resolved_root, number)
+    return number, database
+
+
 def display_title(root: Path) -> str:
     try:
-        uri = (root.resolve() / 'project.db').as_uri() + '?mode=ro'
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
+        _, database = _active_db_path(root)
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as db:
             row = db.execute("SELECT value FROM settings WHERE name='project_title'").fetchone()
         if row and row[0]:
             return row[0]
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, TypeError, ValueError):
         pass
     return root.name
+
+
+def progress_summary(root: Path) -> str:
+    """Read library metadata without opening/migrating a project or loading its text."""
+    try:
+        number, database = _active_db_path(root)
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as db:
+            volumes, = db.execute('SELECT count(*) FROM volumes').fetchone()
+            language_row = db.execute("SELECT value FROM settings WHERE name='target_language'").fetchone()
+            target_language = language_code(language_row[0] if language_row and language_row[0] else 'vi')
+            total, included = db.execute(
+                "SELECT count(*),coalesce(sum(included AND trim(text, char(9,10,13,32))<>''),0) FROM active_chapters"
+            ).fetchone()
+            audio, = db.execute(
+                "SELECT count(*) FROM active_chapters c JOIN audio a ON a.chapter=c.id "
+                "WHERE c.included AND trim(c.text, char(9,10,13,32))<>'' AND a.version=? AND a.current=1",
+                (target_language,),
+            ).fetchone()
+        return f'{volumes} tập · {total} chương · Audio đã ghi nhận {audio}/{included} · Phiên bản {number}'
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return 'Mở dự án để xem tiến độ'

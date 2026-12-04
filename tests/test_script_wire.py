@@ -394,3 +394,13 @@ def test_unresolved_authoritative_pov_never_hides_invalid_explicit_identity(iden
     compact.update(pov_type='first_person', pov_character_id=identity)
     with pytest.raises(ScriptValidationError):
         ScriptWire(roster).script(compact, _SCRIPT_SCHEMA, {'pov_type': 'first_person', 'pov_character_id': None})
+
+
+def test_prescanned_third_person_preserves_inner_thought_speaker():
+    roster, _, compact = script_fixture(fixed_pov=True)
+    pov = {'pov_type': 'third_person', 'pov_character_id': None}
+    result = ScriptWire(roster).script(compact, _SCRIPT_SCHEMA, pov)
+    assert result['segments'][0]['type'] == 'narration'
+    assert result['segments'][0]['speaker_id'] == 'SYS_NARRATOR'
+    assert result['segments'][2]['type'] == 'inner_thought'
+    assert result['segments'][2]['speaker_id'] == ALICE

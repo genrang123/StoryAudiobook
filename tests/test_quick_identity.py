@@ -314,7 +314,7 @@ def test_epub_prescan_resolves_cross_chapter_identity_before_voice_and_translati
         assert workflow.phase_state(project, 2, engine="kokoro") == "pending"
         assert not project.audio_current(1, TARGET) and not project.audio_current(2, TARGET)
         prepared_calls = list(kinds)
-        window.approve_render_btn.click()
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == "translation_review")
         assert kinds == prepared_calls
         assert workflow.phase_state(project, 1, engine="kokoro") == "approved"
@@ -541,15 +541,15 @@ def test_epub_omnivoice_uses_only_existing_presets(
         selected = next(voice for voice in voices if voice.id == selected_id)
         before_loads = len(loads)
         window.preview_voice_btn.click()
-        assert opened == [selected.preview] and len(loads) == before_loads
+        assert Path(window.audio_player.player.source().toLocalFile()) == selected.preview and len(loads) == before_loads
         prepared_calls = list(kinds)
-        window.approve_render_btn.click()
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == 'translation_review')
         assert kinds == prepared_calls
-        window.approve_phase_btn.click()
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == 'audio_review')
         assert project.audio_current(1, TARGET)
-        window.approve_phase_btn.click()
+        window.resume_btn.click()
         _wait_until(qt, window, lambda: window._quick_action == 'finished')
         assert not warnings
     finally:

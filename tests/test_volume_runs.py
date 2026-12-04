@@ -1,10 +1,12 @@
 import hashlib
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from story_audiobook import volume_delete, volume_state
 from story_audiobook.address_rules import list_address_rules, resolve_address_rule, scan_listener_pairs, upsert_address_rule
 from story_audiobook.backend import Runner
 from story_audiobook.importers import DraftChapter
@@ -311,3 +313,129 @@ def test_delete_legacy_run_rolls_back_then_releases_only_its_origin(tmp_path: Pa
         assert (root / 'source' / 'original.epub').read_bytes() == b'fixture EPUB'
     assert adopted_paths([root]) == {one}
     assert [snapshot(one), snapshot(two)] == originals
+
+
+def test_reset_and_delete_volume_cleanup_and_restore_column_safety(tmp_path: Path) -> None:
+    root = tmp_path / 'book'
+    src2 = tmp_path / 'vol2.epub'
+    src2.write_bytes(b'epub2')
+    with Project(root, create=True) as p:
+        p.edit_chapters([DraftChapter('C1', 'Hello.')])
+        v1_ch = p.chapters()[0]
+        v2_id = p.append_volume(src2, [DraftChapter('C2', 'World.')])
+        v2_ch = [c for c in p.chapters() if c.volume_id == v2_id][0]
+        assert v2_ch.id == 2 and v1_ch.id == 1
+
+        p.set_setting(f'quick_voice_approved:{v1_ch.id}', '1')
+        p.set_setting(f'quick_voice_approved:{v2_ch.id}', '1')
+        p.set_setting(f'omni_voice_design:vi:{v2_ch.id}', '{"desc":"soft"}')
+        p.set_setting(f'audio_export:vi:{v2_id}', json.dumps({'chapters': [[v2_ch.id, 'fp']], 'file': [4, 1]}))
+        p.set_setting('audio_export:vi:all', json.dumps({'chapters': [[v1_ch.id, 'fp'], [v2_ch.id, 'fp']], 'file': [4, 1]}))
+        with p.script_transaction():
+            volume_state._install(p)
+            p.db.execute("INSERT INTO reading_pauses VALUES (?, 'original', 0, 1, 'shorter')", (v2_ch.id,))
+            p.db.execute("INSERT INTO characters(public_id, name, gender, traits) VALUES ('char_a', 'Alice', 'female', 'calm')")
+            alice_id = p.db.execute("SELECT id FROM characters WHERE public_id='char_a'").fetchone()[0]
+            p.db.execute(
+                'INSERT INTO volume_state VALUES (?,?,?,?,?)',
+                (
+                    v2_id,
+                    'characters',
+                    json.dumps([alice_id]),
+                    json.dumps({'id': alice_id, 'traits': 'old', 'evil=1; DROP TABLE volumes;--': 'x'}),
+                    json.dumps({'id': alice_id, 'traits': 'calm'}),
+                ),
+            )
+            p.db.execute('INSERT INTO tracked_volumes VALUES (?)', (v2_id,))
+
+        audio_dir = p.audio_path(v2_ch.id, 'vi').parent
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        tap2 = audio_dir / f'tap-{v2_id:04d}.mp3'
+        all_mp3 = audio_dir / 'toan-bo.mp3'
+        tap2.write_bytes(b'tap2')
+        all_mp3.write_bytes(b'all')
+
+        volume_state.reset_volume(p, v2_id)
+        assert p.setting(f'quick_voice_approved:{v1_ch.id}') == '1'
+        assert p.setting(f'quick_voice_approved:{v2_ch.id}') == ''
+        assert p.setting(f'audio_export:vi:{v2_id}') == ''
+        assert p.setting('audio_export:vi:all') == ''
+        assert not p.db.execute('SELECT 1 FROM reading_pauses WHERE chapter=?', (v2_ch.id,)).fetchone()
+        assert not tap2.exists() and not all_mp3.exists()
+        assert p.db.execute('SELECT traits FROM characters WHERE id=?', (alice_id,)).fetchone()[0] == 'old'
+        assert p.audio_playback_path(v2_ch.id, 'vi') == p.audio_path(v2_ch.id, 'vi')
+
+        p.set_setting(f'omni_voice_design:vi:{v2_ch.id}', '{"desc":"soft"}')
+        p.set_setting(f'audio_export:vi:{v2_id}', json.dumps({'chapters': [[v2_ch.id, 'fp']], 'file': [4, 1]}))
+        p.set_setting('audio_export:vi:all', json.dumps({'chapters': [[v1_ch.id, 'fp'], [v2_ch.id, 'fp']], 'file': [4, 1]}))
+        tap2.write_bytes(b'tap2')
+        all_mp3.write_bytes(b'all')
+
+        volume_delete.delete(p, v2_id)
+        assert p.setting(f'omni_voice_design:vi:{v2_ch.id}') == ''
+        assert p.setting(f'audio_export:vi:{v2_id}') == ''
+        assert p.setting('audio_export:vi:all') == ''
+        assert not tap2.exists() and not all_mp3.exists()
+
+
+def test_file_transaction_restores_remaining_files_when_one_restore_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with Project(tmp_path / 'book', create=True) as p:
+        first = p.root / 'audio' / 'one.mp3'
+        second = p.root / 'audio' / 'two.mp3'
+        first.parent.mkdir(parents=True, exist_ok=True)
+        first.write_bytes(b'one')
+        second.write_bytes(b'two')
+        original_rename = Path.rename
+
+        def guarded_rename(self: Path, target: Path | str) -> Path:
+            dest = Path(target)
+            if self.is_relative_to(p.root / volume_delete._STAGE) and dest == second:
+                raise OSError('locked')
+            return original_rename(self, target)
+
+        monkeypatch.setattr(Path, 'rename', guarded_rename)
+        with pytest.raises(OSError) as exc_info:
+            with volume_delete.file_transaction(p, 1) as files:
+                files[first] = None
+                files[second] = 'wrong-digest'
+        assert isinstance(exc_info.value.__cause__, ValueError)
+        assert str(second) in str(exc_info.value)
+        assert first.read_bytes() == b'one'
+        assert not second.exists()
+
+
+def test_project_library_reads_active_run_target_language_and_rejects_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from story_audiobook import project_library, project_runs
+
+    book_root = tmp_path / 'book'
+    src = tmp_path / 'book.txt'
+    src.write_text('Hello', encoding='utf-8')
+    with Project(book_root, create=True) as p:
+        p.set_setting('project_title', 'Tiêu đề gốc')
+        p.import_book(src, [DraftChapter('Chương 1', 'Hello', True), DraftChapter('Chương 2', ' \n\t ', True)])
+        project_runs.new_run(p)
+        p.set_setting('project_title', 'Tên lượt hai')
+        p.set_setting('target_language', 'en')
+        ch_id = p.chapters()[0].id
+        with p.db:
+            p.db.execute("INSERT INTO audio(chapter, version, fingerprint, current) VALUES (?, 'en', 'fp', 1)", (ch_id,))
+
+    assert project_library.display_title(book_root) == 'Tên lượt hai'
+    assert project_library.progress_summary(book_root) == '1 tập · 2 chương · Audio đã ghi nhận 1/1 · Phiên bản 2'
+
+    catalog = book_root / '.project-runs' / 'catalog.sqlite3'
+    saved = tmp_path / 'saved-catalog.sqlite3'
+    catalog.replace(saved)
+    try:
+        catalog.symlink_to(saved)
+    except OSError:
+        saved.replace(catalog)
+        monkeypatch.setattr(Path, 'is_symlink', lambda self: self == catalog)
+    with pytest.raises(ValueError):
+        project_library._active_db_path(book_root)
+    assert project_library.display_title(book_root) == book_root.name
+    assert project_library.progress_summary(book_root) == 'Mở dự án để xem tiến độ'

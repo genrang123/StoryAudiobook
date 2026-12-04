@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .store import Project
 
-__all__ = ['check_interrupted', 'collect_exports', 'file_transaction', 'delete_chapters',
+__all__ = ['check_interrupted', 'collect_audio_exports', 'collect_exports', 'file_transaction', 'delete_chapters',
            'delete', '_owned_files']
 
 _STAGE = '.volume-delete'
@@ -74,48 +74,71 @@ def collect_exports(project: Project, include_single: bool, files: dict[Path, st
                     project.db.execute('DELETE FROM settings WHERE name=?', (key,))
 
 
+def collect_audio_exports(project: Project, volume: int, files: dict[Path, str | None]) -> None:
+    project.db.execute(
+        "DELETE FROM settings WHERE name LIKE ? OR name LIKE ?",
+        (f'audio_export:%:{volume}', 'audio_export:%:all'),
+    )
+    files.update(dict.fromkeys(_owned_files(
+        project.output_root, volume, None, {f'tap-{volume:04d}.mp3', 'toan-bo.mp3'}
+    )))
+
+
 @contextmanager
 def file_transaction(project: Project, volume: int) -> Generator[dict[Path, str | None], None, None]:
-    db, root = project.db, project.root
-    if db.in_transaction:
-        raise ValueError('Không thể thay đổi tập khi còn thay đổi chưa lưu.')
-    stage = root / _STAGE
-    check_interrupted(root)
-    moved: list[tuple[Path, Path]] = []
-    directories: set[Path] = set()
-    try:
-        with db:
-            db.execute('BEGIN IMMEDIATE')
-            files: dict[Path, str | None] = {}
-            yield files
-            if files:
-                stage.mkdir(mode=0o700)
-                directories.add(stage)
-            for path, digest in files.items():
-                backup = stage / str(volume) / path.relative_to(root)
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                directories.update(p for p in backup.parents if p.is_relative_to(stage))
-                path.rename(backup)
-                moved.append((path, backup))
-                if digest is not None:
-                    with backup.open('rb') as stream:
-                        if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
-                            raise ValueError(f'Bản xuất vừa được sửa: {path}')
-    except BaseException:
-        for path, backup in reversed(moved):
-            if _mode(path):
-                raise OSError(f'Không thể khôi phục {path}; bản sao còn ở {backup}.')
-            backup.rename(path)
-        for folder in sorted(directories, key=lambda p: len(p.parts), reverse=True):
-            folder.rmdir()
-        raise
-    try:
-        for _, backup in moved:
-            backup.unlink()
-        for folder in sorted(directories, key=lambda p: len(p.parts), reverse=True):
-            folder.rmdir()
-    except OSError as exc:
-        raise OSError(f'Đã cập nhật tập {volume}; chưa dọn hết tệp trong {stage}: {exc}') from exc
+    with project.script_lock:
+        db, root = project.db, project.root
+        if db.in_transaction:
+            raise ValueError('Không thể thay đổi tập khi còn thay đổi chưa lưu.')
+        stage = root / _STAGE
+        check_interrupted(root)
+        moved: list[tuple[Path, Path]] = []
+        directories: set[Path] = set()
+        try:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                files: dict[Path, str | None] = {}
+                yield files
+                if files:
+                    stage.mkdir(mode=0o700)
+                    directories.add(stage)
+                for path, digest in files.items():
+                    backup = stage / str(volume) / path.relative_to(root)
+                    directories.update(p for p in backup.parents if p.is_relative_to(stage))
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    path.rename(backup)
+                    moved.append((path, backup))
+                    if digest is not None:
+                        with backup.open('rb') as stream:
+                            if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                                raise ValueError(f'Bản xuất vừa được sửa: {path}')
+        except BaseException as exc:
+            restore_errors: list[str] = []
+            for path, backup in reversed(moved):
+                if _mode(path):
+                    restore_errors.append(f'Không thể khôi phục {path}; bản sao còn ở {backup}.')
+                    continue
+                try:
+                    backup.rename(path)
+                except OSError as restore_exc:
+                    restore_errors.append(f'Không thể khôi phục {path} ({restore_exc}); bản sao còn ở {backup}.')
+            for folder in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+                if folder.exists():
+                    try:
+                        folder.rmdir()
+                    except OSError as cleanup_exc:
+                        if not restore_errors:
+                            restore_errors.append(f'Không thể dọn thư mục tạm {folder}: {cleanup_exc}')
+            if restore_errors:
+                raise OSError('; '.join(restore_errors)) from exc
+            raise
+        try:
+            for _, backup in moved:
+                backup.unlink()
+            for folder in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+                folder.rmdir()
+        except OSError as exc:
+            raise OSError(f'Đã cập nhật tập {volume}; chưa dọn hết tệp trong {stage}: {exc}') from exc
 
 
 def delete_chapters(project: Project, volume: int, files: dict[Path, str | None], *,
@@ -124,7 +147,8 @@ def delete_chapters(project: Project, volume: int, files: dict[Path, str | None]
     scope = 'volume_id=?' if run is None else 'volume_id=? AND run_number=?'
     params = (volume,) if run is None else (volume, run)
     chapters = f'SELECT id FROM chapters WHERE {scope}'
-    names = {f'{cid:04d}.mp3' for cid, in db.execute(chapters, params)}
+    chapter_ids = [cid for cid, in db.execute(chapters, params)]
+    names = {f'{cid:04d}.mp3' for cid in chapter_ids}
     files.update(dict.fromkeys(_owned_files(project.output_root, volume, None, names)))
     if source is not None:
         source_path = project.root / source
@@ -136,6 +160,8 @@ def delete_chapters(project: Project, volume: int, files: dict[Path, str | None]
     for prefix in ('analysis_background:', 'quick_voice_approved:'):
         db.execute(f'DELETE FROM settings WHERE name IN (SELECT ? || id FROM chapters WHERE {scope})',
                    (prefix, *params))
+    for cid in chapter_ids:
+        db.execute("DELETE FROM settings WHERE name LIKE ?", (f'omni_voice_design:%:{cid}',))
     db.execute(f'DELETE FROM volume_prescans WHERE {scope}', params)
     for table in ('facts', 'spans', 'chapter_runs', 'work', 'audio', 'script_chunks', 'script_warnings', 'chapter_povs'):
         db.execute(f'DELETE FROM {table} WHERE chapter IN ({chapters})', params)
@@ -151,6 +177,7 @@ def delete(project: Project, volume: int) -> None:
         last = not db.execute('SELECT 1 FROM volumes WHERE id<>? LIMIT 1', (volume,)).fetchone()
         delete_chapters(project, volume, files, source=row[0])
         collect_exports(project, volume == 1 or last, files)
+        collect_audio_exports(project, volume, files)
         keys = [f'volume_summary:{volume}']
         if volume == 1 or last:
             keys.append('source_sha256')
