@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from story_audiobook.importers import DraftChapter
-from story_audiobook.store import AnalysisSpan, Project, StoryFact
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.store import AnalysisSpan, Project, StoryFact
 
 
 def test_reanalysis_keeps_manual_speaker_translation_and_source(tmp_path: Path) -> None:

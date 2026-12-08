@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from story_audiobook.sentences import numbered_sentences
+from story_audiobook.pipeline.sentences import numbered_sentences
 
 
 def _assert_contract(text: str, out: list[dict]) -> list[str]:

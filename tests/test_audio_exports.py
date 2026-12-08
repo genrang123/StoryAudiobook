@@ -11,7 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from story_audiobook import audio, exports
+from story_audiobook.speech import audio
+from story_audiobook.projects import exports
 
 
 def _write_wav(path: Path, samples: list[int], *, rate: int = 24_000, channels: int = 1) -> None:

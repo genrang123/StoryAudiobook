@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from story_audiobook.token_usage import UsageRow, record_usage, request_usage_rows, usage_rows, usage_totals
+from story_audiobook.chat.token_usage import UsageRow, record_usage, request_usage_rows, usage_rows, usage_totals
 
 
 def _old_app_record(path: Path, delta: tuple[int, int, int]) -> tuple[int, int, int]:

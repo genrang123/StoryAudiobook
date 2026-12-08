@@ -7,13 +7,13 @@ from threading import Barrier, Event, Lock
 
 import pytest
 
-from story_audiobook import local_tts
-from story_audiobook.backend import Runner, UncertainError
-from story_audiobook.chat_client import ChatConfig, ChatError
-from story_audiobook.importers import DraftChapter
-from story_audiobook.registry import internal_id, registry, resolve_id
-from story_audiobook.script_pipeline import validate_chapter, voice_role_for_span
-from story_audiobook.store import Project
+from story_audiobook.speech import local_tts
+from story_audiobook.pipeline.backend import Runner, UncertainError
+from story_audiobook.chat.chat_client import ChatConfig, ChatError
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.registry import internal_id, registry, resolve_id
+from story_audiobook.pipeline.script_pipeline import validate_chapter, voice_role_for_span
+from story_audiobook.projects.store import Project
 
 
 class Endpoint:
@@ -89,7 +89,6 @@ def test_prescan_callback_gates_bounded_workers_and_whole_chapter_requests(tmp_p
     mutex = Lock()
     active = peak = 0
     entered = set()
-    ready = False
     scanned = False
     calls_by_chapter = Counter()
     payloads = {}
@@ -99,11 +98,11 @@ def test_prescan_callback_gates_bounded_workers_and_whole_chapter_requests(tmp_p
         def respond(kind, payload):
             nonlocal active, peak, scanned
             if kind == 'prescan':
-                assert not ready and not entered
+                assert not entered
                 assert len(payload['chapters']) == 4
                 scanned = True
                 return _scan(payload)
-            assert kind == 'script' and scanned and ready
+            assert kind == 'script' and scanned
             name = payload['chapter']
             with mutex:
                 assert name not in entered
@@ -124,12 +123,7 @@ def test_prescan_callback_gates_bounded_workers_and_whole_chapter_requests(tmp_p
                 active -= 1
             return result
         endpoint = Endpoint(respond)
-        def before_translate(volume_id):
-            nonlocal ready
-            assert volume_id == 1 and scanned
-            assert not any(kind == 'script' for kind, _ in endpoint.calls)
-            ready = True
-        Runner(project).analyze_chapters(list(reversed(chapters)), endpoint, before_translate=before_translate)
+        Runner(project).analyze_chapters(list(reversed(chapters)), endpoint)
         assert peak == 2 and not entered and active == 0
         assert set(calls_by_chapter.values()) == {1}
         for rows in payloads.values():
@@ -137,27 +131,23 @@ def test_prescan_callback_gates_bounded_workers_and_whole_chapter_requests(tmp_p
             assert rows[0]['facts'] == []
         assert [kind for kind, _ in endpoint.calls].count('prescan') == 1
         assert 'reconcile' not in [kind for kind, _ in endpoint.calls]
+        assert 'script_translation' not in [kind for kind, _ in endpoint.calls]
+        assert all(project.status(c.id, 'analyze', '') == 'done' for c in chapters)
+        Runner(project).translate_chapters(chapters, endpoint, 'vi')
         assert all(project.status(c.id, 'translate', 'vi') == 'done' for c in chapters)
-        resume_callbacks = []
-        Runner(project).analyze_chapters(chapters, endpoint, before_translate=resume_callbacks.append)
-        assert resume_callbacks == [1]
+        Runner(project).analyze_chapters(chapters, endpoint)
         assert len(endpoint.calls) == 9
 
 
-@pytest.mark.parametrize('gate', ['prescan', 'callback'])
-def test_failed_gate_never_sends_a_script(tmp_path, gate):
+def test_failed_gate_never_sends_a_script(tmp_path):
     with Project(tmp_path / 'book', create=True) as project:
         chapters = _volume(project, tmp_path, ['The door opened.'] * 2)
         def respond(kind, payload):
             assert kind == 'prescan'
-            if gate == 'prescan':
-                raise ChatError('Prescan refused')
-            return _scan(payload)
+            raise ChatError('Prescan refused')
         endpoint = Endpoint(respond)
-        def before_translate(_volume):
-            raise ValueError('Voice approval failed')
         with pytest.raises((ChatError, ValueError)):
-            Runner(project).analyze_chapters(chapters, endpoint, before_translate=before_translate)
+            Runner(project).analyze_chapters(chapters, endpoint)
         assert all(kind == 'prescan' for kind, _ in endpoint.calls)
         assert all(project.spans(c.id) == [] for c in chapters)
 
@@ -180,8 +170,7 @@ def test_failed_quote_repairs_never_translate_or_resend_whole_volume(tmp_path):
 
         endpoint = Endpoint(respond)
         with pytest.raises((ChatError, ValueError)):
-            Runner(project).analyze_chapters(chapters, endpoint,
-                before_translate=lambda _: pytest.fail('Invalid evidence must block casting and translation'))
+            Runner(project).analyze_chapters(chapters, endpoint)
         assert requests == 4
         assert registry(project) == []
         assert all(project.spans(c.id) == [] for c in chapters)
@@ -208,6 +197,7 @@ def test_volumes_remain_source_ordered_and_translate_run_uses_hybrid_queue(tmp_p
             finished.add(payload['chapter'])
             return _script(payload)
         endpoint = Endpoint(respond)
+        Runner(project).analyze_chapters(chapters, endpoint, version='en')
         Runner(project).run('translate', 'en', None, chat=endpoint)
         assert scans == [1, 2]
         assert all(project.status(c.id, 'translate', 'en') == 'done' for c in chapters)
@@ -231,6 +221,7 @@ def test_concurrent_same_temp_promotion_deduplicates_and_keeps_manual_metadata(t
                 'evidence': [{'quote': 'Alice spoke.'}, {'quote': 'Alice smiled.'}]}]}
         endpoint = Endpoint(respond)
         Runner(project).analyze_chapters(chapters, endpoint)
+        Runner(project).translate_chapters(chapters, endpoint, 'vi')
         alice = resolve_id(project, 'Alice')
         assert alice is not None and len(registry(project)) == 1
         assert {project.spans(c.id, 'vi')[0].speaker_id for c in chapters} == {alice}
@@ -266,7 +257,7 @@ def test_failure_drains_inflight_stops_dequeue_and_resume_reuses_successes(tmp_p
         with pytest.raises(UncertainError if fault == 'uncertain' else ChatError):
             Runner(project).analyze_chapters(chapters, endpoint)
         assert second_returned.is_set()
-        assert project.status(second.id, 'translate', 'vi') == 'done'
+        assert project.status(second.id, 'analyze', '') == 'done'
         assert not project.spans(third.id)
         keys = {tuple(row) for row in project.db.execute(
             "SELECT chapter,kind,version,unit FROM work WHERE state='uncertain'")}
@@ -279,7 +270,7 @@ def test_failure_drains_inflight_stops_dequeue_and_resume_reuses_successes(tmp_p
         Runner(project).analyze_chapters(chapters, resumed, retry_uncertain=keys)
         assert Counter(payload['chapter'] for kind, payload in resumed.calls if kind == 'script') == {
             first.title: 1, third.title: 1}
-        assert all(project.status(c.id, 'translate', 'vi') == 'done' for c in chapters)
+        assert all(project.status(c.id, 'analyze', '') == 'done' for c in chapters)
 
 
 def test_pause_drains_current_chapters_and_resume_does_not_resend_them(tmp_path):
@@ -307,7 +298,7 @@ def test_pause_drains_current_chapters_and_resume_does_not_resend_them(tmp_path)
         scripts = [payload for kind, payload in resumed.calls if kind == 'script']
         assert Counter(row['chapter'] for row in scripts) == {chapters[2].title: 1}
         assert ''.join(row['text'] for row in scripts[0]['sentences']) == text
-        assert all(project.status(c.id, 'translate', 'vi') == 'done' for c in chapters)
+        assert all(project.status(c.id, 'analyze', '') == 'done' for c in chapters)
 
 
 def test_txt_stays_sequential_and_carries_confirmed_alias_forward(tmp_path):
@@ -333,10 +324,8 @@ def test_txt_stays_sequential_and_carries_confirmed_alias_forward(tmp_path):
             finally:
                 active = False
         endpoint = Endpoint(respond)
-        Runner(project).analyze_chapters(chapters, endpoint,
-            before_translate=lambda _volume: pytest.fail('TXT must not run pre-scan voice setup.'))
-        assert [kind for kind, _ in endpoint.calls] == [
-            'script', 'script_translation', 'reconcile', 'script', 'script_translation']
+        Runner(project).analyze_chapters(chapters, endpoint)
+        assert [kind for kind, _ in endpoint.calls] == ['script', 'reconcile', 'script']
         assert project.spans(chapters[0].id)[0].speaker_id == project.spans(chapters[1].id)[0].speaker_id
 
 
@@ -363,8 +352,8 @@ def test_prescanned_pov_uses_one_voice_for_narration_thought_and_dialogue(tmp_pa
     def encode(clips, output, **_kwargs):
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(b'MP3')
-    monkeypatch.setattr('story_audiobook.backend.TtsSession', Session)
-    monkeypatch.setattr('story_audiobook.backend.encode_chapter', encode)
+    monkeypatch.setattr('story_audiobook.pipeline.backend.TtsSession', Session)
+    monkeypatch.setattr('story_audiobook.pipeline.backend.encode_chapter', encode)
     with Project(tmp_path / 'book', create=True) as project:
         chapters = _volume(project, tmp_path, [text])
         def respond(kind, payload):
@@ -378,10 +367,12 @@ def test_prescanned_pov_uses_one_voice_for_narration_thought_and_dialogue(tmp_pa
                 {'first': 2, 'last': 2, 'type': 'inner_thought', 'speaker_id': 'n', 'text_vi': 'Tôi nhớ lại.'},
                 {'first': 3, 'last': 3, 'type': 'dialogue', 'speaker_id': codes['Alice'], 'text_vi': 'Tôi nói.'}],
                 'temp_entities': []}
-        def before_translate(_volume):
-            alice = resolve_id(project, 'Alice')
-            project.set_voice('vi', f'character:{internal_id(project, alice)}', identity, 'alice-voice', True)
-        Runner(project).analyze_chapters(chapters, Endpoint(respond), before_translate=before_translate)
+        endpoint = Endpoint(respond)
+        Runner(project).analyze_chapters(chapters, endpoint)
+        Runner(project).translate_chapters(chapters, endpoint, 'vi')
+        alice = resolve_id(project, 'Alice')
+        assert alice is not None
+        project.set_voice('vi', f'character:{internal_id(project, alice)}', identity, 'alice-voice', True)
         spans = project.spans(chapters[0].id, 'vi')
         assert len({voice_role_for_span(project, span) for span in spans}) == 1
         assert {span.pov_type for span in spans} == {'first_person'}
@@ -435,6 +426,7 @@ def test_parallel_scripts_share_resolved_context_without_merging_unknown_narrato
 
         endpoint = Endpoint(respond)
         Runner(project).analyze_chapters(chapters, endpoint)
+        Runner(project).translate_chapters(chapters, endpoint, 'vi')
         alice = resolve_id(project, 'Alice')
         assert alice is not None
         for chapter in chapters:

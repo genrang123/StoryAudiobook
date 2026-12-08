@@ -6,14 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from story_audiobook import volume_delete, volume_state
-from story_audiobook.address_rules import list_address_rules, resolve_address_rule, scan_listener_pairs, upsert_address_rule
-from story_audiobook.backend import Runner
-from story_audiobook.importers import DraftChapter
-from story_audiobook.legacy_runs import adopted_paths, discover_legacy, import_legacy
-from story_audiobook.series_context import refresh_volume_summary, volume_summary
-from story_audiobook.store import AnalysisSpan, Project, StoryFact
-from story_audiobook.volume_runs import add_import_run, delete_run, list_runs, new_run, select_run, set_main
+from story_audiobook.projects import volume_delete, volume_state
+from story_audiobook.projects.address_rules import list_address_rules, resolve_address_rule, scan_listener_pairs, upsert_address_rule
+from story_audiobook.pipeline.backend import Runner
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.legacy_runs import adopted_paths, discover_legacy, import_legacy
+from story_audiobook.projects.series_context import refresh_volume_summary, volume_summary
+from story_audiobook.projects.store import AnalysisSpan, Project, StoryFact
+from story_audiobook.projects.volume_runs import add_import_run, delete_run, list_runs, new_run, select_run, set_main
 
 from test_legacy_runs import old_run, snapshot
 
@@ -409,7 +409,7 @@ def test_file_transaction_restores_remaining_files_when_one_restore_fails(
 def test_project_library_reads_active_run_target_language_and_rejects_symlinks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from story_audiobook import project_library, project_runs
+    from story_audiobook.projects import project_library, project_runs
 
     book_root = tmp_path / 'book'
     src = tmp_path / 'book.txt'
@@ -439,3 +439,19 @@ def test_project_library_reads_active_run_target_language_and_rejects_symlinks(
         project_library._active_db_path(book_root)
     assert project_library.display_title(book_root) == book_root.name
     assert project_library.progress_summary(book_root) == 'Mở dự án để xem tiến độ'
+
+
+def test_library_summary_tracks_active_version_without_mutating_project(tmp_path: Path) -> None:
+    from story_audiobook.projects import project_library, project_runs
+
+    book_root = tmp_path / 'book'
+    source = tmp_path / 'book.txt'
+    source.write_text('A passage.', encoding='utf-8')
+    with Project(book_root, create=True) as project:
+        project.set_setting('project_title', 'Library book')
+        project.import_book(source, [DraftChapter('One', 'A passage.')])
+        before = project.db.total_changes
+        assert '1 tập · 1 chương' in project_library.progress_summary(project.root)
+        assert project.db.total_changes == before
+        project_runs.new_run(project)
+        assert 'Phiên bản 2' in project_library.progress_summary(project.root)

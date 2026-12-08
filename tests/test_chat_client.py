@@ -18,8 +18,8 @@ from unittest.mock import ANY, Mock
 
 import pytest
 
-from story_audiobook.backend import Runner
-from story_audiobook.chat_client import (
+from story_audiobook.pipeline.backend import Runner
+from story_audiobook.chat.chat_client import (
     ChatClient,
     ChatConfig,
     ChatError,
@@ -32,16 +32,16 @@ from story_audiobook.chat_client import (
     normalize_base_url,
     set_secret,
 )
-from story_audiobook.token_usage import record_usage
-from story_audiobook.diagnostics import record_failure
-from story_audiobook.importers import DraftChapter
-from story_audiobook.store import Project
+from story_audiobook.chat.token_usage import record_usage
+from story_audiobook.chat.diagnostics import record_failure
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.store import Project
 
 
 @pytest.mark.parametrize('fault', ['reset', 'timeout', 'tls', 'incomplete', 'eof', 'send', 'headers', 'connect'])
 def test_transport_failure_log_preserves_safe_cause_and_stream_progress(monkeypatch, tmp_path, fault):
     import ssl
-    import story_audiobook.chat_client as chat_module
+    import story_audiobook.chat.chat_client as chat_module
 
     secret = 'PRIVATE_API_KEY'
     body = (
@@ -193,7 +193,7 @@ def _write_json(handler: http.server.BaseHTTPRequestHandler, status: int, body: 
 
 @pytest.fixture(autouse=True)
 def _skip_connection_retry_delay(monkeypatch):
-    monkeypatch.setattr('story_audiobook.chat_client._CONNECTION_RETRY_DELAY', 0.0)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._CONNECTION_RETRY_DELAY', 0.0)
 
 
 @pytest.mark.parametrize('status', [504, 200])
@@ -475,7 +475,7 @@ def test_script_retries_record_each_attempt_and_save_once(tmp_path, disconnects)
         project.allow_endpoint(client.config.base_url)
         runner = Runner(project)
         if disconnects:
-            from story_audiobook.backend import UncertainError
+            from story_audiobook.pipeline.backend import UncertainError
             with pytest.raises(UncertainError):
                 runner.run("analyze", "", 1, chat=client)
             assert on_usage.call_count == 1
@@ -483,6 +483,7 @@ def test_script_retries_record_each_attempt_and_save_once(tmp_path, disconnects)
         else:
             runner.run("analyze", "", 1, chat=client)
         assert project.status(1, "analyze", "") == "done"
+        runner.run("translate", "vi", 1, chat=client)
         assert project.spans(1, "vi")[0].translation == "Một câu chuyện ngắn."
         rows = [json.loads(line) for line in (project.root / 'chat-errors.jsonl').read_text(encoding='utf-8').splitlines()]
         contexts = [call.args[3] for call in on_usage.call_args_list]
@@ -715,7 +716,7 @@ def _mock_chat_reply(monkeypatch: pytest.MonkeyPatch, content_type: str, body: b
 
 @pytest.mark.parametrize('invalid_schema', [False, True])
 def test_phase_timings_and_usage_follow_validation(monkeypatch, invalid_schema):
-    import story_audiobook.chat_client as chat_module
+    import story_audiobook.chat.chat_client as chat_module
 
     content = '{"ok":true,"text":"' + 'private candidate ' * 30 + '"}'
     usage = {'prompt_tokens': 40, 'completion_tokens': 10,
@@ -807,7 +808,7 @@ def test_invalid_json_retains_full_candidate_and_unknown_subsets(monkeypatch):
                                  'completion_tokens_details': {'reasoning_tokens': True},
                                  'prompt_tokens_details': {'cached_tokens': -1}}}).encode()
     _mock_chat_reply(monkeypatch, 'application/json', body)
-    monkeypatch.setattr('story_audiobook.chat_client._CAPTURE_LIMIT', 16)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._CAPTURE_LIMIT', 16)
     usage = Mock()
     client = ChatClient(ChatConfig('https://example.test/v1', 'm'), on_usage=usage)
     with pytest.raises(ChatError, match='content was not valid JSON') as failure:
@@ -824,7 +825,7 @@ def test_invalid_json_retains_full_candidate_and_unknown_subsets(monkeypatch):
 
 @pytest.mark.parametrize('reasoning', [False, True])
 def test_first_token_means_first_content_or_reasoning_event_not_headers(monkeypatch, reasoning):
-    import story_audiobook.chat_client as chat_module
+    import story_audiobook.chat.chat_client as chat_module
 
     events = [{'choices': [{'delta': {'role': 'assistant', 'content': ''}}]},
               {'choices': [{'index': 1, 'delta': {'content': 'ignored'}}]},
@@ -873,7 +874,7 @@ def test_stream_retains_usage_received_before_disconnect(monkeypatch):
 
 
 def test_diagnostics_keeps_only_safe_timing_fields(tmp_path):
-    from story_audiobook.chat_client import RequestCapture
+    from story_audiobook.chat.chat_client import RequestCapture
 
     captured = RequestCapture(content='private candidate', parsed={'private': 'chapter'}, timings={
         'total': 42.5, 'connect': 4, 'decode': -1, 'send': float('nan'), 'headers': True,
@@ -888,7 +889,7 @@ def test_diagnostics_keeps_only_safe_timing_fields(tmp_path):
 
 @pytest.mark.parametrize('stage', ['connect', 'send', 'headers'])
 def test_failed_stage_has_timing_and_exactly_one_usage_callback(monkeypatch, stage):
-    import story_audiobook.chat_client as chat_module
+    import story_audiobook.chat.chat_client as chat_module
 
     conn = _mock_chat_reply(monkeypatch, 'application/json', b'{}')
     clock = [0.0]
@@ -939,10 +940,10 @@ def test_stream_wire_overhead_does_not_count_as_content(monkeypatch, ensure_asci
         b'data: ' + json.dumps(event, ensure_ascii=ensure_ascii).encode('utf-8') + b'\n\n'
         for event in events
     ) + b'data: [DONE]\n\n'
-    monkeypatch.setattr('story_audiobook.chat_client._MAX_RESPONSE_BYTES', len(content.encode('utf-8')))
-    monkeypatch.setattr('story_audiobook.chat_client._MAX_STREAM_LINE_BYTES', 1024)
-    monkeypatch.setattr('story_audiobook.chat_client._MAX_STREAM_BYTES', 64 * 1024)
-    monkeypatch.setattr('story_audiobook.chat_client._CAPTURE_LIMIT', 256)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._MAX_RESPONSE_BYTES', len(content.encode('utf-8')))
+    monkeypatch.setattr('story_audiobook.chat.chat_client._MAX_STREAM_LINE_BYTES', 1024)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._MAX_STREAM_BYTES', 64 * 1024)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._CAPTURE_LIMIT', 256)
     conn = _mock_chat_reply(monkeypatch, 'text/event-stream', body)
     on_usage = Mock()
     client = ChatClient(ChatConfig('http://127.0.0.1:8080', 'm', streaming=True), on_usage=on_usage)
@@ -964,10 +965,10 @@ def test_stream_content_size_is_bounded_across_chunks(monkeypatch, value):
     events += [{'choices': [{'delta': {}, 'finish_reason': 'stop'}]},
                {'choices': [], 'usage': {'prompt_tokens': 42, 'completion_tokens': 16}}]
     body = b''.join(b'data: ' + json.dumps(event).encode() + b'\n\n' for event in events) + b'data: [DONE]\n\n'
-    monkeypatch.setattr('story_audiobook.chat_client._MAX_RESPONSE_BYTES', 24)
-    monkeypatch.setattr('story_audiobook.chat_client._MAX_STREAM_LINE_BYTES', 1024)
-    monkeypatch.setattr('story_audiobook.chat_client._MAX_STREAM_BYTES', 64 * 1024)
-    monkeypatch.setattr('story_audiobook.chat_client._CAPTURE_LIMIT', 64)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._MAX_RESPONSE_BYTES', 24)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._MAX_STREAM_LINE_BYTES', 1024)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._MAX_STREAM_BYTES', 64 * 1024)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._CAPTURE_LIMIT', 64)
     conn = _mock_chat_reply(monkeypatch, 'text/event-stream', body)
     on_usage = Mock()
     client = ChatClient(ChatConfig('http://127.0.0.1:8080', 'm', streaming=True), on_usage=on_usage)
@@ -1002,10 +1003,10 @@ def test_stream_transport_limits_bound_discarded_data(monkeypatch, limit, event_
         b'data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":16}}\n\n'
         b'data: [DONE]\n\n'
     )
-    monkeypatch.setattr('story_audiobook.chat_client._MAX_RESPONSE_BYTES', 4096)
-    monkeypatch.setattr('story_audiobook.chat_client._MAX_STREAM_LINE_BYTES', 256)
-    monkeypatch.setattr('story_audiobook.chat_client._MAX_STREAM_BYTES', 8192 if limit == 'line' else 512)
-    monkeypatch.setattr('story_audiobook.chat_client._CAPTURE_LIMIT', 64)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._MAX_RESPONSE_BYTES', 4096)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._MAX_STREAM_LINE_BYTES', 256)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._MAX_STREAM_BYTES', 8192 if limit == 'line' else 512)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._CAPTURE_LIMIT', 64)
     conn = _mock_chat_reply(monkeypatch, 'text/event-stream', body)
     on_usage = Mock()
     client = ChatClient(ChatConfig('http://127.0.0.1:8080', 'm', streaming=True), on_usage=on_usage)
@@ -1028,8 +1029,8 @@ def test_stream_transport_limits_bound_discarded_data(monkeypatch, limit, event_
 def test_nonstream_response_size_limit_remains_bounded(monkeypatch, overflow):
     body = json.dumps({'choices': [{'message': {'content': '{"text":"😀"}'}, 'finish_reason': 'stop'}],
                        'usage': {'prompt_tokens': 42, 'completion_tokens': 16}}, ensure_ascii=False).encode('utf-8')
-    monkeypatch.setattr('story_audiobook.chat_client._MAX_RESPONSE_BYTES', len(body) - int(overflow))
-    monkeypatch.setattr('story_audiobook.chat_client._CAPTURE_LIMIT', 64)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._MAX_RESPONSE_BYTES', len(body) - int(overflow))
+    monkeypatch.setattr('story_audiobook.chat.chat_client._CAPTURE_LIMIT', 64)
     conn = _mock_chat_reply(monkeypatch, 'application/json', body)
     on_usage = Mock()
     client = ChatClient(ChatConfig('http://127.0.0.1:8080', 'm', streaming=False), on_usage=on_usage)
@@ -1076,7 +1077,7 @@ def test_stream_read_tolerates_four_minute_idle_per_read(monkeypatch):
     sock = StreamSocket()
     sock.timeout = ChatClient(ChatConfig('http://127.0.0.1:8080', 'm', streaming=True))._timeout
     sock.cancelled = threading.Event()
-    monkeypatch.setattr('story_audiobook.chat_client.time', Mock(monotonic=lambda: now))
+    monkeypatch.setattr('story_audiobook.chat.chat_client.time', Mock(monotonic=lambda: now))
     buffer = bytearray(2)
     for ready_at in (240.0, 480.0):
         assert sock.recv_into(buffer) == 2
@@ -1586,7 +1587,7 @@ def test_secret_validation_and_win32_errors(monkeypatch: pytest.MonkeyPatch) -> 
             ctypes.set_last_error(5)
             return 0
 
-    monkeypatch.setattr("story_audiobook.chat_client._get_advapi32", lambda: _FakeAdvapi())
+    monkeypatch.setattr("story_audiobook.chat.chat_client._get_advapi32", lambda: _FakeAdvapi())
     with pytest.raises(ChatError):
         get_secret("acct")
     with pytest.raises(ChatError):
@@ -1621,7 +1622,7 @@ def test_truncated_failure_capture_retains_complete_redacted_output(monkeypatch,
     else:
         body = json.dumps({'choices': [{'message': {'content': content}, 'finish_reason': 'stop'}]}).encode()
     _mock_chat_reply(monkeypatch, 'text/event-stream' if streaming else 'application/json', body)
-    monkeypatch.setattr('story_audiobook.chat_client._CAPTURE_LIMIT', 64)
+    monkeypatch.setattr('story_audiobook.chat.chat_client._CAPTURE_LIMIT', 64)
     client = ChatClient(ChatConfig('https://9router.sondoan.dev/v1', 'm', streaming=streaming), 'secret-token')
     with pytest.raises(ChatSchemaError) as failure:
         complete_unit(client, 'Classify', {}, {'type': 'object', 'required': ['missing']}, kind='script')
@@ -1634,7 +1635,7 @@ def test_truncated_failure_capture_retains_complete_redacted_output(monkeypatch,
 
 
 def test_stream_envelope_handles_usage_only_null_delta_and_empty_data() -> None:
-    from story_audiobook.chat_client import RequestCapture, _stream_envelope
+    from story_audiobook.chat.chat_client import RequestCapture, _stream_envelope
 
     lines = [
         b'data:\n\n',

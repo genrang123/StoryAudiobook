@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from story_audiobook.importers import DraftChapter
-from story_audiobook.store import AnalysisSpan, Project
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.store import AnalysisSpan, Project
 from test_volume_runs import V8_TO_V7
 
 
@@ -200,7 +200,7 @@ def test_engine_assignments_survive_reopen_and_v7_migration(tmp_path: Path, lega
     vieneu = {role: ('vieneu:local:revision', 'preset', True)}
     omnivoice = {'narrator': ('omnivoice:local', 'narration', False)}
     with Project(root) as project:
-        assert project.db.execute('PRAGMA user_version').fetchone() == (11,)
+        assert project.db.execute('PRAGMA user_version').fetchone() == (12,)
         assert project.voice_assignments('vi', 'vieneu') == vieneu
         assert project.voice_assignments('vi', 'omnivoice') == omnivoice
         assert project.voice_assignments('en', 'legacy-model') == {role: ('legacy-model', 'saved', True)}

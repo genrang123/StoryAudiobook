@@ -2,10 +2,10 @@ import json
 
 import pytest
 
-from story_audiobook.importers import DraftChapter
-from story_audiobook.registry import add_alias, internal_id, register_character, registry
-from story_audiobook.store import AnalysisSpan, Project
-from story_audiobook.volume_state import capture, reset_volume
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.registry import add_alias, internal_id, register_character, registry
+from story_audiobook.projects.store import AnalysisSpan, Project
+from story_audiobook.projects.volume_state import capture, reset_volume
 
 
 def _book(tmp_path):
@@ -103,7 +103,7 @@ def test_failed_reset_rolls_back_rows_and_files(tmp_path, monkeypatch):
         with capture(project, chapter.volume_id):
             alice = register_character(project, 'Alice')
         _, audio = _result(project, chapter, alice, 'Kept.')
-        from story_audiobook import volume_state
+        from story_audiobook.projects import volume_state
         monkeypatch.setattr(volume_state, '_restore', lambda *_: (_ for _ in ()).throw(RuntimeError('rollback')))
         with pytest.raises(RuntimeError, match='rollback'):
             reset_volume(project, chapter.volume_id)
@@ -113,7 +113,7 @@ def test_failed_reset_rolls_back_rows_and_files(tmp_path, monkeypatch):
 
 
 def test_reset_creator_keeps_character_and_canonical_alias_used_by_another_epub(tmp_path):
-    from story_audiobook.registry import resolve_id
+    from story_audiobook.projects.registry import resolve_id
 
     with _book(tmp_path) as project:
         first, second = project.chapters()

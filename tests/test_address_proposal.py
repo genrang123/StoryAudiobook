@@ -1,11 +1,11 @@
 import pytest
 
-from story_audiobook.address_proposal import propose_address
-from story_audiobook.address_rules import list_address_rules
-from story_audiobook.backend import UncertainError
-from story_audiobook.chat_client import ChatConfig, ChatError
-from story_audiobook.importers import DraftChapter
-from story_audiobook.store import AnalysisSpan, Project
+from story_audiobook.pipeline.address_proposal import propose_address
+from story_audiobook.projects.address_rules import list_address_rules
+from story_audiobook.pipeline.backend import UncertainError
+from story_audiobook.chat.chat_client import ChatConfig, ChatError
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.store import AnalysisSpan, Project
 
 
 def test_seed_after_identity_handles_disconnect_and_persists_once(tmp_path):

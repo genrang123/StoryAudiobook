@@ -4,36 +4,44 @@
 
 ## Platform
 
-Native Windows desktop application.
+Localhost-only web application on Windows (`http://127.0.0.1:8765` by default). The legacy native desktop `.exe` (PySide6/Fluent/PyInstaller) shell has been retired.
 
 ## Stack
 
-Python 3.11+, PySide6 and PySide6-Fluent-Widgets. Local speech engines and FFmpeg generate audio; a configured chat API prepares the book and its Vietnamese translation.
+Python 3.11+ with `pypdf`, a loopback-only Python HTTP server serving local HTML/CSS/JS assets (`src/story_audiobook/web/assets/`, including the 9 shared Sakuga Web Components in `assets/components/`), SQLite project storage under Windows Known Folder `Documents\StoryAudiobook` (including OneDrive-backed Documents), non-secret web defaults in `<library_dir>/web-settings.json` (with `winreg` desktop fallback for the default library and isolated settings for custom `--library`), Windows Credential Manager for API keys keyed by normalized URL, isolated `runtime/` local speech engines (VieNeu, Kokoro, OmniVoice), and FFmpeg (`libmp3lame` on `PATH`). A configured OpenAI-compatible chat API prepares the book script and its Vietnamese translation.
+
+CLI entry points: `python -m story_audiobook` (canonical), `python -m story_audiobook.web` (compatibility alias), and the `story-audiobook` console script, supporting `--port`, `--library`, and `--max-upload-mb`.
 
 ## Users
 
-- Readers who want to convert EPUB into audio with few actions. This is the first priority.
-- Audiobook producers who review translations, character identities, address rules and voices before generating their final audio.
+- Readers and audiobook listeners who want to convert EPUB (or text-layer PDF) into multi-voice Vietnamese audiobooks in a clean, distraction-free 4-column Studio workspace.
+- Users who want to run the unified 5-phase pipeline automatically (`Generate Output`) or trigger individual phases, inspect translated character dialogue cards alongside synchronized waveform audio playback, and assign/lock voices per character.
 
 ## Product purpose
 
-Import a book, prepare its reading script and voices, generate chapter audio and export a listenable audiobook. Quick mode runs valid stages through to audio after an explicit start. Editing mode keeps human review between stages.
+Import an EPUB or text-layer PDF, configure AI/TTS/FFmpeg locally in the browser, run the unified **5-phase Studio pipeline** (`1. Phân tích`, `2. Dịch`, `3. Gán giọng`, `4. Tạo audio`, `5. Ghép audio`) either continuously (`Generate Output`) or step by step, read the read-only translated dialogue cards synchronized with waveform audio playback (`↺15 / ▶⏸ / ↻15`, `Playback Speed`, `Auto Scroll`, per-card clip playback), manage character voice assignments/locks (`Active Voices`), switch between existing project runs, delete projects safely from the library, and export the final merged MP3 (`Export Final Output`).
+
+The web Studio intentionally removes the old Quick/Pro mode switch and inline per-line script editing: translated script cards are strictly read-only and are only displayed once a chapter has a complete fresh translation (`translation_state === "complete"`). The dedicated Settings page preloads voice names from local metadata across engines (browse and explicit preview for VieNeu, Kokoro, and OmniVoice). For OmniVoice, users can create a local speaker folder with 1–8 Neutral clips (first primary) plus optional Happy/Sad/Angry clips that fall back to Neutral, batch-add multiple speakers from multi-selected audio files or a common parent folder with explicit review, editable names, and failed-row retry, inspect per-emotion sample counts, edit voices (rename without re-uploading, choose primary Neutral, replace clips, or remove optional emotions) with stable voice IDs and preserved assignments, and delete unused voices with confirmation and in-use protection. Explicit current web limits: creating/deleting new runs, splitting chapters, renaming projects or deleting individual volumes in-browser, and automated pipeline runs for non-`vi` target languages are not yet implemented.
 
 ## Capabilities and constraints
 
-EPUB/PDF import, multiple volumes, project versions, character and terminology editing, speaker/listener rules, local voice synthesis and API usage accounting already exist. Keep these capabilities and their data protections. Existing projects retain editing mode until the user selects Quick. Never resend uncertain requests automatically, bypass API consent, hide missing configuration, or mark old audio as current.
+EPUB/PDF import, multiple volumes, project versions, character registry, speaker/listener context, local voice synthesis, waveform peak & cue indexing, safe Windows project deletion (reader draining, `.project.lock` probing, atomic trash detach), readiness checks, and API usage accounting all run in the Python/SQLite core.
+
+Keep all existing data protections and backward compatibility with libraries created by earlier releases (`Documents\StoryAudiobook` via Windows Known Folder including OneDrive, `runtime/`, `omnivoice-voices/`, `winreg` fallback on the default library, and Windows Credential Manager secrets by normalized URL). Per-project AI settings remain in each project's SQLite database alongside an option to save defaults for new projects into `<library_dir>/web-settings.json`. Never resend uncertain requests automatically (require explicit one-use `retry_token` confirmation), never grant or bypass API consent implicitly, never hide missing configuration, and never mark stale audio as current.
 
 ## Brand commitments
 
-StoryAudiobook uses Vietnamese task labels and a warm audiobook studio/reader direction. The user approved separate Quick and Editing workflows and all five priority improvements from the screenshot critique.
+StoryAudiobook uses a crisp **4-column Light Studio** design language: a deep indigo left project rail (`#1E193B` with `#3D3759` active project tiles), bright white workspace columns and read-only translation cards (`#FFFFFF` with hairline `#ECEEF0` / `#E5E7EB` dividers), vivid electric violet primary actions (`#5D36FE` for `+ Create` and `Generate Output`), soft mint `Active` voice badges (`#E9F7F2` / `#406756`), lavender-violet waveform bars (`#7C6BE6` / `#908CDB`), and the shared `sakuga-*` Web Components with strict `style-src 'self'` CSP and `prefers-reduced-motion` support.
 
 ## Evidence on hand
 
-The ui-captures directory contains the original desktop captures and their coverage notes. These show one project and do not establish runtime speed or generated audio quality.
+The `ui-captures/` directory and [UI_REDESIGN_REPORT.md](UI_REDESIGN_REPORT.md) preserve historical captures from the retired desktop interface prior to the web-only refactor.
+
+Web automated verification covers loopback security/CSRF/Origin enforcement, EPUB/PDF upload limits, legacy Windows registry (`winreg`) and Known Folder compatibility, in-browser AI/TTS/FFmpeg settings persistence and explicit probes, 5-phase Studio pipeline execution & blockers, read-only paginated reader & waveform/cue timelines, voice casting & locking, safe Windows project deletion, all 9 shared Sakuga components, and real Chromium/Edge CDP E2E user journeys (desktop, tablet `960×600`, mobile `390×844`, and `prefers-reduced-motion`).
 
 ## Product principles
 
-- Import directly and ask for only the choices needed to start.
-- Preserve validated script and audio checks in both modes.
-- Keep reading, editing and listening in the same workspace.
-- Show generated files, current output and review approval as separate facts.
+- Keep import, 5-phase production, read-only script reading, voice casting, and waveform listening unified in one 4-column workspace.
+- Never display untranslated raw source text as translated reader cards.
+- Preserve strict AI consent, uncertain-request `retry_token` protection, and local-only TTS/FFmpeg execution.
+- Keep zero external network dependencies in the browser UI (`default-src 'self'`, `style-src 'self'`).

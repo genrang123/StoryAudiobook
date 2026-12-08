@@ -5,9 +5,9 @@ from contextlib import closing
 
 import pytest
 
-from story_audiobook.importers import DraftChapter
-from story_audiobook.legacy_runs import discover_legacy, import_legacy
-from story_audiobook.registry import (
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.legacy_runs import discover_legacy, import_legacy
+from story_audiobook.projects.registry import (
     SYSTEM_ROLES,
     SYSTEM_TO_ROLE,
     add_alias,
@@ -19,7 +19,7 @@ from story_audiobook.registry import (
     resolve_id,
     voice_role,
 )
-from story_audiobook.store import AnalysisSpan, Project, _SCHEMA
+from story_audiobook.projects.store import AnalysisSpan, Project, _SCHEMA
 
 
 def test_registry_identity_survives_names_volumes_reopen_and_is_novel_scoped(tmp_path):
@@ -156,7 +156,7 @@ def test_v8_migration_preserves_manual_text_voices_receipts_and_retires_only_cle
     audio.write_bytes(b'paid media')
 
     with Project(root) as project:
-        assert project.db.execute('PRAGMA user_version').fetchone() == (11,)
+        assert project.db.execute('PRAGMA user_version').fetchone() == (12,)
         assert project.db.execute('PRAGMA foreign_key_check').fetchall() == []
         assert [(i, name) for i, name, _ in project.characters()] == [
             (1, 'Alice'), (3, 'Student Council President Horikita'), (5, 'Bob')]
@@ -289,8 +289,12 @@ def test_script_work_states_bridge_old_status_without_hiding_manual_staleness(tm
             project.db.executemany('INSERT INTO chapter_runs VALUES (1,?,?,\'done\')',
                                    [('analyze', ''), ('scene', ''), ('translate', 'vi')])
             project.db.execute("INSERT INTO work VALUES (1,'script','vi',0,'paid','uncertain')")
-        for kind, version in [('analyze', ''), ('scene', ''), ('translate', 'vi')]:
+        for kind, version in [('analyze', ''), ('scene', '')]:
             assert project.status(1, kind, version) == 'uncertain'
+        assert project.status(1, 'translate', 'vi') == 'pending'
+        with project.db:
+            project.db.execute("INSERT INTO work VALUES (1,'script_translation','vi',0,'paid','uncertain')")
+        assert project.status(1, 'translate', 'vi') == 'uncertain'
         with project.db:
             project.db.execute("UPDATE work SET state='pending'")
         assert project.status(1, 'analyze', '') == 'pending'

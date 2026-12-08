@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from story_audiobook.address_rules import (
+from story_audiobook.projects.address_rules import (
     apply_address_rules,
     delete_address_rule,
     export_default_rules,
@@ -18,8 +18,8 @@ from story_audiobook.address_rules import (
     set_rule_approved,
     upsert_address_rule,
 )
-from story_audiobook.importers import DraftChapter
-from story_audiobook.store import AnalysisSpan, Project
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.store import AnalysisSpan, Project
 from test_volume_runs import V8_TO_V6
 
 
@@ -356,7 +356,7 @@ def test_legacy_migration_to_v5_preserves_progress(tmp_path: Path, legacy_versio
         )
 
     with Project(tmp_path / 'book') as reopened:
-        assert reopened.db.execute('PRAGMA user_version').fetchone()[0] == 11
+        assert reopened.db.execute('PRAGMA user_version').fetchone()[0] == 12
         spans = reopened.spans(1, 'vi')
         assert all(s.addressee_kind == 'unknown' and s.addressee_id is None and not s.addressee_manual for s in spans)
         assert spans[0].translation == 'Chào bạn'

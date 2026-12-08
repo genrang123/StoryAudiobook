@@ -3,9 +3,9 @@ from pathlib import Path
 
 import pytest
 
-from story_audiobook import project_runs, volume_runs
-from story_audiobook.importers import DraftChapter
-from story_audiobook.store import AnalysisSpan, Project, StoryFact
+from story_audiobook.projects import project_runs, volume_runs
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.store import AnalysisSpan, Project, StoryFact
 
 
 def _project(tmp_path: Path) -> Project:
@@ -224,7 +224,7 @@ def test_switching_to_v10_run_migrates_pov_without_losing_paid_results(tmp_path)
                 PRAGMA user_version=10;
                 COMMIT;''')
         project_runs.select_run(project, 1)
-        assert project.db.execute('PRAGMA user_version').fetchone() == (11,)
+        assert project.db.execute('PRAGMA user_version').fetchone() == (12,)
         assert project.spans(chapter, 'vi')[0].translation == 'paid result'
         assert project.db.execute('SELECT * FROM chapter_povs').fetchone() == (chapter, 'third_person', None)
         with project.db:
@@ -248,7 +248,7 @@ def test_switching_to_v9_run_migrates_and_creates_hot_indexes(tmp_path):
                 PRAGMA user_version=9;
                 COMMIT;''')
         project_runs.select_run(project, 1)
-        assert project.db.execute('PRAGMA user_version').fetchone() == (11,)
+        assert project.db.execute('PRAGMA user_version').fetchone() == (12,)
         indexes = {row[0] for row in project.db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         for expected in (
             'spans_by_character', 'spans_by_addressee', 'spans_by_speaker_id',

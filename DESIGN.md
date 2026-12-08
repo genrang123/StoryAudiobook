@@ -1,144 +1,100 @@
 ---
 name: StoryAudiobook
-description: Native Windows audiobook studio with Vietnamese reading and editing controls.
+description: Localhost-only Windows 4-column light audiobook studio built with shared Sakuga Web Components, read-only translated dialogue cards, synchronized waveform player, and 5-phase pipeline controls.
 colors:
-  bg: "#142322"
-  sidebar: "#192B29"
-  surface: "#203430"
-  border: "#425650"
-  text: "#F1E9D8"
-  muted: "#B7C5B9"
-  accent: "#D6AF6A"
-  accent-hover: "#E8C88B"
-  warning: "#E5BC76"
-  success: "#9BCDAA"
-  error: "#F1A398"
-  disabled-text: "#8A9C90"
-  disabled-bg: "#1B2B28"
-  disabled-border: "#344640"
-  hover-bg: "#2C433B"
-  selection-bg: "#3D5040"
+  rail: "#1E193B"
+  rail-active: "#3D3759"
+  rail-ink: "#FFFFFF"
+  rail-muted: "#D6D3E8"
+  bg: "#FFFFFF"
+  surface: "#F8F9FB"
+  divider: "#ECEEF0"
+  divider-right: "#E7E9EB"
+  border: "#E5E7EB"
+  border-strong: "#D1D5DB"
+  ink: "#111827"
+  ink-secondary: "#1F2937"
+  muted: "#6B7280"
+  primary: "#5D36FE"
+  primary-hover: "#4B28E0"
+  primary-active: "#3F1FC7"
+  primary-soft: "#F3F0FF"
+  active-bg: "#E9F7F2"
+  active-ink: "#406756"
+  wave-played: "#7C6BE6"
+  wave-rest: "#E2E4EC"
+  danger: "#DC2626"
+  danger-bg: "#FEF2F2"
+  danger-border: "#FECACA"
+  warning-bg: "#FFFBEB"
+  warning-border: "#FDE68A"
+  warning-ink: "#92400E"
 typography:
-  heading:
-    fontFamily: Segoe UI
-    fontSize: "20px"
-    fontWeight: 600
-  body:
-    fontFamily: Segoe UI
-    fontSize: "13px"
-  audio-title:
-    fontFamily: Segoe UI
-    fontSize: "14px"
-    fontWeight: 600
+  reader-title:
+    fontFamily: Nunito
+    fontSize: "16.5px"
+    fontWeight: 700
+    lineHeight: "1.25"
+  modal-title:
+    fontFamily: Nunito
+    fontSize: "16px"
+    fontWeight: 700
+  pane-heading:
+    fontFamily: Nunito
+    fontSize: "12.5px"
+    fontWeight: 700
+  card-body:
+    fontFamily: Nunito
+    fontSize: "13.5px"
+    lineHeight: "1.62"
+  metadata:
+    fontFamily: Nunito
+    fontSize: "11px"
+  mono-data:
+    fontFamily: '"IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace'
+    fontSize: "12px"
 rounded:
-  small: "4px"
-  control: "6px"
-  group: "8px"
-spacing:
-  compact: "4px"
-  heading: "6px"
-  standard: "8px"
-  content-gap: "10px"
-  panel: "12px"
-  content: "16px"
-components:
-  button-primary:
-    backgroundColor: "{colors.accent}"
-  button-standard:
-    backgroundColor: "{colors.surface}"
-    textColor: "{colors.text}"
-    rounded: "{rounded.control}"
-    padding: "4px 12px"
-  button-hover:
-    backgroundColor: "{colors.hover-bg}"
-    textColor: "{colors.text}"
-  control-disabled:
-    backgroundColor: "{colors.disabled-bg}"
-    textColor: "{colors.disabled-text}"
-  input:
-    backgroundColor: "{colors.surface}"
-    textColor: "{colors.text}"
-    rounded: "{rounded.control}"
-  search:
-    backgroundColor: "{colors.surface}"
-    textColor: "{colors.text}"
-    height: "34px"
-  navigation-selected:
-    backgroundColor: "{colors.selection-bg}"
-    textColor: "{colors.text}"
-    rounded: "{rounded.control}"
-    padding: "4px 10px"
-  table-row:
-    backgroundColor: "{colors.sidebar}"
-    textColor: "{colors.text}"
-    height: "34px"
-  group:
-    backgroundColor: "{colors.sidebar}"
-    textColor: "{colors.text}"
-    rounded: "{rounded.group}"
-    padding: "14px 12px 12px 12px"
-  transport:
-    backgroundColor: "{colors.sidebar}"
-    textColor: "{colors.text}"
-    padding: "10px 16px 12px 16px"
+  badge: "6px"
+  control: "8px"
+  tile: "10px"
+  card: "12px"
+  pill: "999px"
 ---
 
 # Design System: StoryAudiobook
 
 ## Overview
 
-**Creative North Star: "Warm audiobook studio and reader"**
+**Creative North Star: "4-Column Light Audiobook Studio with Shared Sakuga Components"**
 
-A deep teal and charcoal workspace supports long reading sessions with parchment text and brass actions. Native Windows controls keep book import, Vietnamese editing and listening familiar. Quick and Editing share the same visual language.
+A crisp light workspace (`#FFFFFF`) anchored by a deep indigo icon project rail (`#1E193B`), clean hairline column dividers (`#ECEEF0` / `#E7E9EB`), electric violet primary actions (`#5D36FE`), soft mint ready/success status pills (`#E9F7F2` / `#406756`), and lavender-violet waveform playback (`#7C6BE6`). All interactive controls use the shared local Sakuga Web Component set (`sakuga-button`, `sakuga-select`, `sakuga-toggle`, `sakuga-checkbox`, `sakuga-slider`, `sakuga-progress`, `sakuga-input`, `sakuga-toast`, `sakuga-tabs`) styled strictly through external stylesheets (`style-src 'self'`, zero inline `<style>`, zero external URLs).
 
-**Key Characteristics:**
+## Layout (4-Column Studio Grid)
 
-- Native Qt and Fluent controls with readable Vietnamese labels.
-- Tonal panels, visible selection and restrained brass emphasis.
-- Reading and listening in one workspace.
+- **Desktop (`>= 1020px`, calibrated for `1037×647` and `1440×900`):**
+  - `grid-template-columns: clamp(63px, 6.1vw, 76px) clamp(206px, 20vw, 268px) minmax(0, 1fr) clamp(221px, 21.3vw, 292px);`
+  - `height: 100dvh; overflow: hidden;` with independent vertical scroll inside the project rail, chapter list, read-only reader card stream, and Active Voices panel.
+  - **Column 1 (`#project-rail`, `#1E193B`):** Open-book brand mark, `+ Create` violet tile (`#5D36FE`), active/inactive project tiles (`#3D3759` selected), and bottom Settings gear button.
+  - **Column 2 (`#chapter-pane`, `#FFFFFF`):** `Volume / Episode` label + `+` append volume trigger, `<sakuga-select id="volume-select">`, and scrollable chapter list (`Chapter N`, title, `duration · words` metadata).
+  - **Column 3 (`#reader-pane`, `#FFFFFF`):** Compact header (`{Project} - Tập {V} Chapter {N}`, subtitle, compact 5-phase `<sakuga-progress mode="steps">`, discreet `⋯` menu), windowed read-only translated dialogue cards (`<= 150` DOM cards mounted at once), and fixed bottom waveform player dock (`#listening-dock` with `<canvas id="waveform-canvas">`, `#seek-range`, `↺15 / ▶⏸ / ↻15`, volume popover `<sakuga-slider>`, `Playback Speed`, and `Auto Scroll`).
+  - **Column 4 (`#output-pane`, `#FFFFFF`):** Full-width `Generate Output` (`#5D36FE`) and `Export Final Output` buttons, conditional active job/blocker card (hidden at rest), and scrollable `Giọng đọc` (`Giọng đọc · {Project}`) list with local CSP-safe SVG circular avatars and `Gán giọng` / `Đổi giọng` controls.
+- **Tablet / Compact Desktop (`768px..1019px`, tested at `960×600`):** 3 columns visible (`#project-rail` + `#chapter-pane` + `#reader-pane`); `#output-pane` opens as a slide-over right drawer toggled from `#output-toggle-btn` (`Escape` closes and restores focus without interrupting audio).
+- **Mobile (`<= 767px`, tested at `390×844`):** Compact `#1E193B` topbar with `Thư viện`, `Giọng & Xuất`, and `Cài đặt` buttons; full-width reader + waveform dock on safe-area; slide-over drawers for Library+Chapters and Output+Voices with `0px` horizontal overflow.
 
-## Colors
+## Colors & Tokens
 
-Brass marks the primary action, selected stages and playback progress. Deep teal backgrounds separate the shell, sidebar and controls; parchment carries main text, while muted sage carries supporting labels. Hover and selected fills cover the item rather than changing text alone.
+Design tokens are defined in `src/story_audiobook/web/assets/components/sakuga-tokens.css` and `src/story_audiobook/web/assets/styles.css`. High-contrast overrides (`@media (prefers-contrast: more)`) darken `--studio-active-ink` to `#1B7D46` and strengthen borders/muted ink.
 
-Warning, success and error colours accompany readable status text. Disabled controls use their own background, text and border tokens. The normative values above come from `src/story_audiobook/design.py`.
+## Typography & Browser Surfaces
 
-## Typography
+- Self-hosted `"Nunito"` (complete variable WOFF2 normal & italic `200..1000`, full Latin / Latin-Ext / Vietnamese NFC + NFD coverage via `/assets/fonts.css`) with `"Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif` fallback throughout Studio UI, reader text, dialogs, specialty workspaces, and all Shadow DOM Sakuga controls (including real italic 800/900 on Sakuga action buttons and progress badges).
+- Self-hosted `"IBM Plex Mono"` (complete regular 400 WOFF2, full Latin / Latin-Ext / Vietnamese NFC + NFD coverage) with `ui-monospace, "Cascadia Mono", Consolas, monospace` fallback for `--font-mono` technical fields, URLs, model IDs, code snippets, and job log timestamps.
+- `font-variant-numeric: tabular-nums` on clocks, durations, word counts, and token tables.
+- Custom thin scrollbars, subtle violet `::selection`, `caret-color: #5D36FE`, and crisp `2px solid #5D36FE` `:focus-visible` outlines.
 
-Segoe UI is the application font. The body uses the shared pixel size; section headings and audio titles use the explicit QSS roles above. Fluent labels retain their library hierarchy. Wrap descriptions and errors, preserve Vietnamese diacritics and use sentence case. Do not introduce display fonts or a web font stack.
+## Sakuga VFX & Shared Components
 
-## Layout
-
-The workspace uses a horizontal `QSplitter` with a sidebar of at least 225 Qt logical pixels and a flexible content column. Sidebar margins use the panel spacing token; content margins are 16 horizontally and 12 vertically, with the content-gap token between sections. A compact clickable stage strip sits below the header action; the reading/editor region takes remaining space. The audio transport sits beneath the workspace.
-
-Below window height 740, the section list becomes a native combo box. Project title, chapter heading and duplicate version/address shortcuts hide; sidebar spacing changes from standard to compact. At height 740 and above, the expanded sidebar returns. Chapter search, chapter list and settings remain accessible; menus retain the hidden actions. This is desktop adaptation to available height, with no web or mobile breakpoint model.
-
-The address inspector scrolls its fields independently. Save-listener, save-rule and translation actions sit in a fixed footer outside that scroll area. The dialog's cancel/finish row stays below its tabs. Keep action footers outside scrolling forms in future additions.
-
-Keep long Vietnamese actions in a separate native toolbar row when they crowd selectors. The cast view places "Tự gán giọng", "AI đề xuất giọng" and "Giọng được phép dùng" on their own row so labels remain complete at 960×600; the cast table retains a minimum height of 80 Qt logical pixels.
-
-## Elevation & Depth
-
-The shared QSS uses tonal layering and thin borders for separation. It adds no custom drop shadows. Retain the native menu and dialog rendering rather than inventing floating web cards.
-
-## Shapes
-
-Controls, tables and navigation use the control radius; menus, tooltips and small stage indicators use the small radius. Group boxes use the group radius. Most borders are one logical pixel; button focus increases the border to two and reduces padding to preserve its footprint.
-
-## Components
-
-- **Buttons.** Use `PrimaryPushButton` for the current primary task and the configured brass Fluent theme. Keep its library states. Standard Qt buttons use the recorded fill and padding; hover lightens the fill, press uses the sidebar fill, and focus uses the light brass border. Destructive actions use the existing danger treatment and explicit Vietnamese labels.
-- **Navigation and stages.** A selected section has a full selected fill, parchment text and a light brass outline. Native stage tabs use the same selected fill with a brass border. Keep keyboard navigation and the selected section synchronised with the compact combo box.
-- **Inputs and tables.** Editable fields use the surface fill; read-only text uses the sidebar fill. Focus has a light brass border. Reuse search fields with accessible names and clear buttons. Shared tables use the recorded row height, hide row headers and avoid grid lines and alternating stripes.
-- **Reader.** Keep source, editable translation and passage navigation in the reading workspace. Translation autosaves, supports Ctrl+S and native undo. Keep selected/omitted chapter scope, review approval and actual current audio visibly distinct.
-- **Transport.** Use the existing QtMultimedia player with one active source. Show the audio title, play/pause, seek, elapsed/total time and rate selection. The seek track uses the border colour, progress uses brass, and its handle uses parchment with a light brass hover/focus state. Play and seek start disabled; missing or failed media shows a wrapped Vietnamese error. Space toggles playback only while focus is inside the player.
-- **Dialogs.** Keep advanced settings collapsed until requested. Use native safe confirmations, readable Vietnamese errors and complete expandable details. Preserve focus, accessible names and native keyboard behaviour.
-
-## Do's and Don'ts
-
-- Do inherit the shared Qt palette, QSS helpers and installed Fluent controls for future additions.
-- Do keep Vietnamese labels, diacritics, wrapped explanations and visible focus readable at compact desktop sizes.
-- Do keep the primary action, chapter scope and real playback state clear.
-- Don't replace native widgets with HTML facsimiles or add web/mobile breakpoints.
-- Don't use colour alone to imply approval, audio availability or an error.
-- Don't place save or finish actions inside a scrolling inspector.
+- Shared engine and 9 components live in `src/story_audiobook/web/assets/components/`.
+- Plain flat appearance at rest with `0` idle canvases and `0` idle RAF loops; reactive spring physics and crisp cel-shaded canvas reactions on real user interactions and milestones (import/append success, first `playing` per track, Phase 5 / full 5-phase completion).
+- Full `prefers-reduced-motion: reduce` opt-out removes canvas effects while keeping all state updates and controls instant.
+- `<sakuga-select>` keeps a real native `<select>` as the single source of semantics, keyboard/pointer interaction, `FormData`, reset, and disabled propagation; progressive `@supports (appearance: base-select)` styles both closed trigger and top-layer `::picker(select)` / `::picker-icon` / `option::checkmark` surfaces (rounded Nunito, ink/violet border, compact hard lavender offset shadow, single chevron, pale selected row) while falling back cleanly to the styled closed control plus native OS menu on unsupported engines.

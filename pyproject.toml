@@ -6,16 +6,19 @@ build-backend = "setuptools.build_meta"
 name = "story-audiobook"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["PySide6>=6.8,<7", "PySide6-Fluent-Widgets>=1.11.3,<2", "pypdf>=6,<7"]
+dependencies = ["pypdf>=6,<7"]
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff", "mypy", "pyright", "pyinstaller"]
+dev = ["pytest", "ruff", "mypy", "pyright", "soundfile"]
 
-[project.gui-scripts]
+[project.scripts]
 story-audiobook = "story_audiobook.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"story_audiobook.web" = ["assets/*", "assets/components/*", "assets/fonts/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

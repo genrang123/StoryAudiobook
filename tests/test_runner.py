@@ -2,10 +2,10 @@ import sys
 from pathlib import Path
 import pytest
 
-from story_audiobook import local_tts
-from story_audiobook.backend import Runner
-from story_audiobook.importers import DraftChapter
-from story_audiobook.store import AnalysisSpan, Project
+from story_audiobook.speech import local_tts
+from story_audiobook.pipeline.backend import Runner
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.store import AnalysisSpan, Project
 
 
 
@@ -40,8 +40,8 @@ def test_audio_uses_selected_engine_assignments_and_keeps_model_catalog_validati
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(b''.join(clip.read_bytes() for clip in clips))
 
-    monkeypatch.setattr('story_audiobook.backend.TtsSession', Session)
-    monkeypatch.setattr('story_audiobook.backend.encode_chapter', encode)
+    monkeypatch.setattr('story_audiobook.pipeline.backend.TtsSession', Session)
+    monkeypatch.setattr('story_audiobook.pipeline.backend.encode_chapter', encode)
     narration, dialogue = 'The door opened. ', 'Alice spoke.'
     with Project(tmp_path / 'project', create=True) as project:
         project.edit_chapters([DraftChapter('Chapter', narration + dialogue)])

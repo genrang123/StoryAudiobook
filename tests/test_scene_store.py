@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from story_audiobook.importers import DraftChapter
-from story_audiobook.store import AnalysisSpan, Project
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.store import AnalysisSpan, Project
 from test_volume_runs import V8_TO_V6
 
 

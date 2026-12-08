@@ -5,16 +5,17 @@ from pathlib import Path
 
 import pytest
 
-from story_audiobook import backend, local_tts
-from story_audiobook.address_rules import seed_default_rules
-from story_audiobook.backend import Runner
-from story_audiobook.chat_client import ChatConfig
-from story_audiobook.importers import DraftChapter
-from story_audiobook.registry import register_character
-from story_audiobook.script_pipeline import voice_role_for_span
-from story_audiobook.store import AnalysisSpan, Project
-from story_audiobook.voice_selection import propose_voices, representative_dialogue
-from story_audiobook.workflow import voice_roles
+from story_audiobook.pipeline import backend
+from story_audiobook.speech import local_tts
+from story_audiobook.projects.address_rules import seed_default_rules
+from story_audiobook.pipeline.backend import Runner
+from story_audiobook.chat.chat_client import ChatConfig
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.registry import register_character
+from story_audiobook.pipeline.script_pipeline import voice_role_for_span
+from story_audiobook.projects.store import AnalysisSpan, Project
+from story_audiobook.pipeline.voice_selection import propose_voices, representative_dialogue
+from story_audiobook.pipeline.workflow import voice_roles
 
 
 class Endpoint:
@@ -122,11 +123,11 @@ def test_first_person_narration_thought_and_dialogue_use_one_synthesized_voice(t
         assert {'narration', 'inner_thought', 'dialogue'} <= {s.segment_type for s in spans}
         assert {voice_role_for_span(project, s) for s in spans} == {'character:1'}
         assert voice_roles(project) == {'character:1': 'Alice'}
-        assert representative_dialogue(project, 'vi', ['character:1'])['character:1']
         assert payloads[0]['address_preferences']
-        before = list(endpoint.kinds)
+        assert endpoint.kinds == ['script']
         runner.run('translate', 'vi', 1, chat=endpoint)
-        assert endpoint.kinds == before
+        assert endpoint.kinds == ['script', 'script_translation']
+        assert representative_dialogue(project, 'vi', ['character:1'])['character:1']
         project.set_voice('vi', 'narrator', local_tts.model_identity(tts), 'unused-old-narrator', True)
         project.set_voice('vi', 'character:1', local_tts.model_identity(tts), 'alice', True)
         runner.run('audio', 'vi', 1, tts=tts)
@@ -285,7 +286,7 @@ def test_unresolved_first_person_voice_lookup_keeps_pov_and_neutral_role_after_r
 
 
 def test_unresolved_narration_and_thought_synthesize_neutrally_without_changing_dialogue(tmp_path, monkeypatch):
-    from story_audiobook.script_pipeline import prepare_chapter
+    from story_audiobook.pipeline.script_pipeline import prepare_chapter
 
     text = 'I waited.\nI must go.\nAlice called.'
     spoken = []

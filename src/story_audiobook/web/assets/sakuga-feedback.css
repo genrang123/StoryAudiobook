@@ -1,0 +1,19 @@
+/* External stylesheet for the opt-in Sakuga VFX feedback overlay canvas.
+ * Keeps style-src CSP strict without runtime inline <style> injection. */
+
+canvas.story-audiobook-sakuga-fx,
+canvas.sakuga-fx {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 2147483000;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  canvas.story-audiobook-sakuga-fx,
+  canvas.sakuga-fx {
+    display: none;
+  }
+}

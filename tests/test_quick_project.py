@@ -6,13 +6,13 @@ import zipfile
 
 import pytest
 
-from story_audiobook import quick_project
-from story_audiobook.importers import DraftChapter, load_epub
-from story_audiobook.quick_project import open_epub
-from story_audiobook.store import Project
+from story_audiobook.projects import quick_project
+from story_audiobook.projects.importers import DraftChapter, load_epub
+from story_audiobook.projects.quick_project import open_epub
+from story_audiobook.projects.store import Project
 
 
-def _build_epub(
+def build_epub(
     path: Path, languages: list[str], chapters: list[tuple[str, str]], *, nonlinear: tuple[int, ...] = ()
 ) -> Path:
     manifest_items = ['<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>']
@@ -83,7 +83,7 @@ def _build_epub(
 
 def test_open_epub_content_addressed_resume_and_no_clobber(tmp_path: Path) -> None:
     library = tmp_path / "library"
-    original = _build_epub(
+    original = build_epub(
         tmp_path / "book.epub",
         ["en_US"],
         [("Chapter 1", "First body paragraph."), ("Chapter 2", "Second body paragraph.")],
@@ -115,7 +115,7 @@ def test_open_epub_content_addressed_resume_and_no_clobber(tmp_path: Path) -> No
 
     other_dir = tmp_path / "other"
     other_dir.mkdir()
-    same_name_other_book = _build_epub(
+    same_name_other_book = build_epub(
         other_dir / "book.epub",
         ["ja"],
         [("Prologue", "Different book content.")],
@@ -136,14 +136,14 @@ def test_open_epub_source_language_guards(tmp_path: Path) -> None:
     ]
     library = tmp_path / "library"
     for filename, langs, expected in cases:
-        epub = _build_epub(tmp_path / filename, langs, [("Ch 1", "Hello world.")])
+        epub = build_epub(tmp_path / filename, langs, [("Ch 1", "Hello world.")])
         with open_epub(epub, library) as project:
             assert project.setting("target_language") == "vi"
             assert project.setting("source_language") == expected
 
 
 def test_open_epub_keeps_nonlinear_chapters_and_omits_ruby_annotations(tmp_path: Path) -> None:
-    epub = _build_epub(
+    epub = build_epub(
         tmp_path / "ordered.epub",
         ["ja"],
         [
@@ -181,7 +181,7 @@ def test_open_epub_rejects_invalid_and_partial_states(
         open_epub(corrupt, library)
     assert not library.exists() or not any(library.iterdir())
 
-    valid = _build_epub(tmp_path / "valid.epub", ["en"], [("Ch 1", "Real story text.")])
+    valid = build_epub(tmp_path / "valid.epub", ["en"], [("Ch 1", "Real story text.")])
     digest = hashlib.sha256(valid.read_bytes()).hexdigest()
     target_dir = library / digest[:24]
 
@@ -240,8 +240,8 @@ def test_open_epub_rejects_invalid_and_partial_states(
 def test_open_epub_does_not_publish_mismatched_staged_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    epub = _build_epub(tmp_path / "book.epub", ["en"], [("Chapter 1", "Original chapter.")])
-    replacement = _build_epub(tmp_path / "other.epub", ["en"], [("Chapter 1", "Changed chapter.")])
+    epub = build_epub(tmp_path / "book.epub", ["en"], [("Chapter 1", "Original chapter.")])
+    replacement = build_epub(tmp_path / "other.epub", ["en"], [("Chapter 1", "Changed chapter.")])
     library = tmp_path / "library"
 
     def copy_replacement(_src: object, dst: object, length: int = 0) -> None:
@@ -254,7 +254,7 @@ def test_open_epub_does_not_publish_mismatched_staged_copy(
 
 
 def test_restart_keeps_edits_and_reopen_resumes_latest(tmp_path: Path) -> None:
-    epub = _build_epub(tmp_path / "book.epub", ["en"], [("Ch 1", "Original words.")])
+    epub = build_epub(tmp_path / "book.epub", ["en"], [("Ch 1", "Original words.")])
     library = tmp_path / "library"
     with open_epub(epub, library) as old:
         old.edit_chapters([DraftChapter("Edited title", "Edited words.", True)])

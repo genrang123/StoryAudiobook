@@ -3,11 +3,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from story_audiobook import series_context
-from story_audiobook.backend import Runner
-from story_audiobook.chat_client import ChatConfig
-from story_audiobook.importers import DraftChapter
-from story_audiobook.store import Project
+from story_audiobook.projects import series_context
+from story_audiobook.pipeline.backend import Runner
+from story_audiobook.chat.chat_client import ChatConfig
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.store import Project
 
 
 class Endpoint:
@@ -25,6 +25,8 @@ class Endpoint:
             return {'translations': [{'id': row['id'], 'text_vi': 'Bản dịch của chương.'}
                                      for row in payload['segments']]}
         assert kind == 'script'
+        if 'allowed_fields' in payload:
+            return {'patches': []}
         title = payload['chapter']
         facts = {'Gate': ('diễn biến', 'The gate fell.'), 'Oath': ('quan hệ', 'The rivals became allies.'),
                  'Crown': ('diễn biến', 'The crown was hidden.'), 'Dawn': ('diễn biến', 'The heir returned.')}
@@ -59,7 +61,9 @@ def test_requests_cross_only_completed_volume_boundaries(tmp_path: Path):
         project.allow_endpoint(chat.config.base_url)
         Runner(project).analyze_chapters(project.chapters()[::-1], chat)
         payloads = [p for kind, p in chat.calls if kind == 'script']
-        assert [kind for kind, _ in chat.calls] == ['script', 'script_translation'] * 4
+        assert [kind for kind, _ in chat.calls] == ['script'] * 4
+        Runner(project).translate_chapters(project.chapters(), chat, 'vi')
+        assert [kind for kind, _ in chat.calls] == ['script'] * 4 + ['script_translation'] * 4
         assert [p['chapter'] for p in payloads] == ['Gate', 'Oath', 'Crown', 'Dawn']
         assert all('earlier_volume_background' not in p for p in payloads[:2])
         recap = payloads[2]['earlier_volume_background']
@@ -109,7 +113,7 @@ def test_reopen_builds_missing_recap_from_completed_script_without_new_request(t
         assert chat.calls == []
         append(project, tmp_path, ('Crown', 'Three.'))
         runner.run('analyze', '', 2, chat=chat)
-        assert [kind for kind, _ in chat.calls] == ['script', 'script_translation']
+        assert [kind for kind, _ in chat.calls] == ['script']
         assert saved in chat.calls[0][1]['earlier_volume_background']
         assert project.setting('volume_summary:1') == saved
         with project.db:
@@ -143,7 +147,7 @@ def test_many_facts_and_volumes_stay_bounded_in_actual_requests(tmp_path: Path):
             assert f'{chapter.id}:099' in summary
         runner.run('analyze', '', 6, chat=chat)
         runner.run('translate', 'vi', 6, chat=chat)
-        assert [kind for kind, _ in chat.calls] == ['script', 'script_translation'] * 6
+        assert [kind for kind, _ in chat.calls] == ['script'] * 6 + ['script_translation']
         payload = [payload for kind, payload in chat.calls if kind == 'script'][-1]
         background = payload['earlier_volume_background']
         assert len(background) <= 4800
@@ -155,8 +159,8 @@ def test_earlier_recap_cannot_supply_a_script_citation(tmp_path: Path):
     class BadCitation(Endpoint):
         def complete(self, instruction, payload, schema, *, kind):
             result = super().complete(instruction, payload, schema, kind=kind)
-            if kind == 'script' and payload['chapter'] == 'Crown':
-                attempts = [p for k, p in self.calls if k == 'script' and p['chapter'] == 'Crown']
+            if kind == 'script' and payload.get('chapter') == 'Crown':
+                attempts = [p for k, p in self.calls if k == 'script' and p.get('chapter') == 'Crown']
                 if len(attempts) == 1:
                     result['facts'][0]['quote'] = 'The gate fell.'
             return result
@@ -170,7 +174,7 @@ def test_earlier_recap_cannot_supply_a_script_citation(tmp_path: Path):
 
         with pytest.raises(ValueError, match='Trích dẫn'):
             Runner(project).analyze_chapters(project.chapters(), chat)
-        scripts = [payload for kind, payload in chat.calls if kind == 'script']
+        scripts = [payload for kind, payload in chat.calls if kind == 'script' and 'chapter' in payload]
         assert [payload['chapter'] for payload in scripts] == ['Gate', 'Crown']
         assert project.status(2, 'analyze', '') == 'failed'
         assert not project.spans(2, 'vi')

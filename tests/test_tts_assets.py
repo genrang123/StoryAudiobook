@@ -9,10 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from story_audiobook import local_tts, tts_worker
-from story_audiobook.backend import Runner
-from story_audiobook.importers import DraftChapter
-from story_audiobook.store import AnalysisSpan, Project
+from story_audiobook.speech import local_tts, tts_worker
+from story_audiobook.pipeline.backend import Runner
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.store import AnalysisSpan, Project
 
 KOKORO_VOICES = [
     {"id": "af_maple", "label": "Maple", "language": "en-US"},
@@ -212,8 +212,10 @@ def test_omnivoice_catalog_growth_does_not_invalidate_saved_model_assignments(tm
 
 def test_worker_path_resolves_sibling_and_rejects_missing(tmp_path: Path) -> None:
     assert local_tts.worker_path().name == "tts_worker.py"
-    (tmp_path / "tts_worker.py").write_text("# worker\n", encoding="utf-8")
-    assert local_tts.worker_path(tmp_path) == (tmp_path / "tts_worker.py").resolve()
+    worker_file = tmp_path / "tts_worker.py"
+    worker_file.write_text("# worker\n", encoding="utf-8")
+    assert local_tts.worker_path(tmp_path) == worker_file.resolve()
+    assert local_tts.worker_path(worker_file) == worker_file.resolve()
     with pytest.raises(ValueError, match="not found"):
         local_tts.worker_path(tmp_path / "missing.py")
 

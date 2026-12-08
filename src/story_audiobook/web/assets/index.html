@@ -1,0 +1,1104 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{CSRF_TOKEN}}">
+  <title data-i18n>StoryAudiobook — Studio cục bộ</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="/assets/fonts/nunito-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/assets/fonts.css">
+  <link rel="stylesheet" href="/assets/components/sakuga-tokens.css">
+  <link rel="stylesheet" href="/assets/styles.css">
+  <link rel="stylesheet" href="/assets/omni-batch.css">
+  <link rel="stylesheet" href="/assets/sakuga-feedback.css">
+  <script src="/assets/i18n.js"></script>
+</head>
+<body>
+  <a id="skip-link" class="skip-link" href="#reader-pane" data-i18n>Chuyển tới khung đọc bản dịch</a>
+
+  <input id="import-file-input" type="file" accept=".epub,.pdf" hidden>
+  <input id="append-file-input" type="file" accept=".epub,.pdf" hidden>
+
+  <sakuga-toast id="toast-banner" class="studio-toast"></sakuga-toast>
+
+  <header id="mobile-topbar" class="mobile-topbar" aria-label="Điều hướng di động" data-i18n-attrs="aria-label">
+    <div class="mobile-brand">
+      <svg class="mobile-brand-icon" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
+        <path d="M2.5 5.2C2.5 4.2 3.3 3.5 4.3 3.5c2.6 0 5.1.7 6.9 2.1v13.8c-1.8-1.2-4.3-1.8-6.9-1.8-.9 0-1.8-.7-1.8-1.7V5.2Z"/>
+        <path d="M21.5 5.2c0-1-.8-1.7-1.8-1.7-2.6 0-5.1.7-6.9 2.1v13.8c1.8-1.2 4.3-1.8 6.9-1.8.9 0 1.8-.7 1.8-1.7V5.2Z"/>
+      </svg>
+      <span class="mobile-brand-title">StoryAudiobook</span>
+    </div>
+    <div class="mobile-topbar-actions">
+      <sakuga-action variant="dark" size="sm">
+        <button id="rail-toggle-btn" class="mobile-nav-btn" type="button" aria-expanded="false" aria-controls="library-drawer">
+          <span data-i18n>Thư viện</span>
+        </button>
+      </sakuga-action>
+      <sakuga-action variant="dark" size="sm">
+        <button id="mobile-output-btn" class="mobile-nav-btn" type="button" aria-expanded="false" aria-controls="output-pane">
+          <span data-i18n>Giọng &amp; Xuất</span>
+        </button>
+      </sakuga-action>
+      <sakuga-action variant="dark" size="sm">
+        <button id="mobile-setup-btn" class="mobile-nav-btn" type="button" aria-label="Mở Cài đặt" data-i18n-attrs="aria-label">
+          <span id="mobile-readiness-dot" class="status-dot" aria-hidden="true"></span>
+          <span data-i18n>Cài đặt</span>
+        </button>
+      </sakuga-action>
+    </div>
+  </header>
+
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+
+  <div id="studio" class="studio-shell">
+    <div id="library-drawer" class="library-drawer">
+      <!-- Column 1: Dark Indigo Project Rail -->
+      <aside id="project-rail" class="project-rail" aria-label="Thư viện dự án" data-i18n-attrs="aria-label">
+        <div class="rail-brand">
+          <svg class="rail-brand-icon" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
+            <path d="M2.5 5.2C2.5 4.2 3.3 3.5 4.3 3.5c2.6 0 5.1.7 6.9 2.1v13.8c-1.8-1.2-4.3-1.8-6.9-1.8-.9 0-1.8-.7-1.8-1.7V5.2Z"/>
+            <path d="M21.5 5.2c0-1-.8-1.7-1.8-1.7-2.6 0-5.1.7-6.9 2.1v13.8c1.8-1.2 4.3-1.8 6.9-1.8.9 0 1.8-.7 1.8-1.7V5.2Z"/>
+            <path d="M1.5 7.4v9.6c0 1 .7 1.8 1.7 1.9 2.8.1 5.4.8 7.5 2.1h2.6c2.1-1.3 4.7-2 7.5-2.1 1-.1 1.7-.9 1.7-1.9V7.4h-1.2v9.2c0 .6-.4 1.1-1 1.1-2.7.1-5.3.7-7.4 1.9h-1.8c-2.1-1.2-4.7-1.8-7.4-1.9-.6 0-1-.5-1-1.1V7.4H1.5Z" opacity="0.65"/>
+          </svg>
+          <span class="rail-brand-label">Story<br>Audiobook</span>
+        </div>
+
+        <div class="rail-create-group">
+          <sakuga-studio-button variant="primary" sfx="none" class="rail-create-sk">
+            <button id="create-project-btn" class="rail-create-btn" type="button" aria-label="Tạo dự án mới" title="Nhập EPUB hoặc PDF để tạo dự án mới" data-i18n-attrs="aria-label,title">
+              <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <path d="M10 4v12M4 10h12"/>
+              </svg>
+            </button>
+          </sakuga-studio-button>
+          <span class="rail-create-caption" aria-hidden="true" data-i18n>Tạo</span>
+        </div>
+
+        <div class="rail-projects-scroll">
+          <div id="project-list" class="rail-project-list" role="listbox" aria-label="Danh sách dự án cục bộ" data-i18n-attrs="aria-label"></div>
+        </div>
+
+        <div class="rail-footer">
+          <sakuga-action variant="dark" class="rail-settings-action">
+            <button id="open-setup-btn" class="rail-settings-btn" type="button" aria-label="Cài đặt" title="Cài đặt AI, giọng đọc, FFmpeg và thống kê token" data-i18n-attrs="aria-label,title">
+              <span id="readiness-dot" class="status-dot rail-status-dot" aria-hidden="true"></span>
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3"/>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+              </svg>
+            </button>
+          </sakuga-action>
+        </div>
+      </aside>
+
+      <!-- Column 2: Volume & Chapters Pane -->
+      <aside id="chapter-pane" class="chapter-pane" aria-label="Tập và danh sách chương" data-i18n-attrs="aria-label">
+        <div class="chapter-pane-header">
+          <div class="chapter-pane-title-row">
+            <label class="pane-heading" for="volume-select" data-i18n>Tập</label>
+            <sakuga-action variant="icon" size="xs">
+              <button id="append-volume-btn" class="icon-mini-btn" type="button" title="Thêm tập EPUB/PDF vào dự án" aria-label="Thêm tập EPUB/PDF" data-i18n-attrs="title,aria-label" disabled>
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+                  <path d="M8 3.2v9.6M3.2 8h9.6"/>
+                </svg>
+              </button>
+            </sakuga-action>
+          </div>
+          <sakuga-select id="volume-select" class="volume-select" label="Chọn tập" data-i18n-attrs="label" disabled></sakuga-select>
+          <div id="run-picker-wrap" class="run-picker-wrap" hidden>
+            <label class="pane-subheading" for="run-select" data-i18n>Phiên bản chạy</label>
+            <sakuga-select id="run-select" class="run-select" label="Chọn bản chạy" data-i18n-attrs="label"></sakuga-select>
+          </div>
+        </div>
+
+        <div id="chapter-list-wrap" class="chapter-list-wrap">
+          <div id="chapter-list-empty" class="pane-empty-note" data-i18n hidden>Chọn hoặc tạo dự án để xem danh sách chương.</div>
+          <div id="chapter-list" class="chapter-list" role="navigation" aria-label="Danh sách chương" data-i18n-attrs="aria-label"></div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Column 3: Read-Only Translated Script Reader + Docked Waveform Player -->
+    <main id="reader-pane" class="reader-pane" tabindex="-1">
+      <header id="reader-header" class="reader-header">
+        <div class="reader-header-top">
+          <div class="reader-header-copy">
+            <h1 id="project-title" class="reader-title" tabindex="-1">Story Audiobook</h1>
+            <div class="reader-subtitle-row">
+              <div id="reader-subtitle" class="reader-subtitle" data-i18n>Nhập tệp EPUB hoặc PDF cục bộ để bắt đầu.</div>
+              <div id="reader-chapter-inclusion" class="reader-chapter-inclusion" hidden>
+                <span id="reader-chapter-excluded-pill" class="chapter-excluded-badge" data-i18n hidden>Đã bỏ qua</span>
+                <sakuga-action variant="ghost" size="xs" class="reader-chapter-inclusion-action">
+                  <button id="reader-chapter-inclusion-btn" class="chapter-inclusion-btn" type="button" data-i18n>Bỏ qua chương</button>
+                </sakuga-action>
+              </div>
+            </div>
+          </div>
+
+          <div class="reader-header-tools">
+            <sakuga-action variant="secondary" size="sm" class="tablet-drawer-action">
+              <button id="output-toggle-btn" class="tablet-drawer-btn" type="button" aria-expanded="false" aria-controls="output-pane">
+                <span data-i18n>Giọng &amp; Xuất</span>
+              </button>
+            </sakuga-action>
+          </div>
+        </div>
+
+        <div id="phase-strip-row" class="phase-strip-row" data-i18n-tabs="phase-strip" hidden>
+          <sakuga-tabs id="phase-strip" class="header-phase-tabs" label="Tiến trình 5 bước">
+            <option value="analyze">Phân tích</option>
+            <option value="translate">Dịch</option>
+            <option value="assign_voices">Gán giọng</option>
+            <option value="synthesize_audio">Tạo audio</option>
+            <option value="merge_export">Ghép</option>
+          </sakuga-tabs>
+          <div id="phase-status-bar" class="phase-status-bar">
+            <div id="phase-panels" class="phase-panels">
+              <section id="phase-panel-analyze" class="phase-panel" role="tabpanel" data-phase="analyze" aria-label="1. Phân tích" data-i18n-attrs="aria-label" hidden></section>
+              <section id="phase-panel-translate" class="phase-panel" role="tabpanel" data-phase="translate" aria-label="2. Dịch kịch bản" data-i18n-attrs="aria-label" hidden></section>
+              <section id="phase-panel-assign_voices" class="phase-panel" role="tabpanel" data-phase="assign_voices" aria-label="3. Gán giọng đọc" data-i18n-attrs="aria-label" hidden></section>
+              <section id="phase-panel-synthesize_audio" class="phase-panel" role="tabpanel" data-phase="synthesize_audio" aria-label="4. Tạo audio chương" data-i18n-attrs="aria-label" hidden></section>
+              <section id="phase-panel-merge_export" class="phase-panel" role="tabpanel" data-phase="merge_export" aria-label="5. Ghép &amp; xuất MP3" data-i18n-attrs="aria-label" hidden></section>
+            </div>
+            <div id="phase-progress-wrap" class="phase-progress-wrap" hidden>
+              <sakuga-progress id="phase-progress" class="phase-progress" data-sakuga-compact label="Tiến độ bước 1: Phân tích" done-label="Hoàn tất ✓" data-i18n-attrs="label,done-label"></sakuga-progress>
+            </div>
+            <div id="phase-assign-voices-tts-install" class="tts-install-slot phase-panel-install-slot" role="region" aria-label="Cài mô hình giọng đọc cho bước Gán giọng" data-i18n-attrs="aria-label" hidden></div>
+          </div>
+        </div>
+      </header>
+
+      <section id="reader-scroll" class="reader-scroll" aria-label="Nội dung bản dịch chỉ xem" data-i18n-attrs="aria-label">
+        <section id="phase-translation-view" class="phase-workspace-host phase-translation-view" aria-label="Bản dịch theo chương" data-i18n-attrs="aria-label" hidden></section>
+        <section id="phase-voices-view" class="phase-workspace-host phase-voices-view" aria-label="Danh sách giọng đọc theo vai" data-i18n-attrs="aria-label" hidden></section>
+        <div id="reader-blocker-bar" class="reader-blocker-bar" hidden></div>
+        <div id="reader-empty" class="reader-empty" hidden></div>
+        <div id="reader-spacer-top" class="reader-spacer" aria-hidden="true"></div>
+        <div id="reader-cards" class="reader-cards"></div>
+        <div id="reader-spacer-bottom" class="reader-spacer" aria-hidden="true"></div>
+      </section>
+
+      <section id="listening-dock" class="listening-dock is-idle" aria-label="Trình phát sóng âm sách nói" data-i18n-attrs="aria-label" hidden>
+        <audio id="audio-player" preload="metadata" hidden></audio>
+        <span id="player-title" class="sr-only" data-i18n>Chưa chọn chương phát</span>
+
+        <div id="waveform-wrap" class="waveform-wrap">
+          <canvas id="waveform-canvas" class="waveform-canvas" aria-hidden="true"></canvas>
+          <input
+            id="seek-range"
+            class="waveform-seek-range"
+            type="range"
+            min="0"
+            max="1000"
+            step="1"
+            value="0"
+            aria-label="Tua thời gian phát"
+            data-i18n-attrs="aria-label"
+            disabled
+          >
+        </div>
+
+        <div class="dock-controls-bar">
+          <div class="dock-box dock-transport">
+            <div class="dock-transport-btns">
+              <sakuga-studio-button variant="icon" sfx="none" class="dock-icon-sk">
+                <button id="seek-back-btn" class="dock-transport-btn" type="button" aria-label="Tua lùi 15 giây" title="Tua lùi 15 giây" data-i18n-attrs="aria-label,title" disabled>
+                  <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+                    <path d="M3 3v5h5"/>
+                    <text x="12" y="15.2" text-anchor="middle" font-size="7.2" font-weight="700" fill="currentColor" stroke="none">15</text>
+                  </svg>
+                </button>
+              </sakuga-studio-button>
+
+              <sakuga-studio-button variant="icon" sfx="none" class="dock-icon-sk">
+                <button id="play-pause-btn" class="dock-transport-btn dock-play-btn" type="button" aria-label="Phát" title="Phát / Tạm dừng" data-i18n-attrs="aria-label,title" disabled>
+                  <svg id="play-icon-svg" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+                    <polygon points="7,4.5 19.5,12 7,19.5"/>
+                  </svg>
+                  <svg id="pause-icon-svg" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" hidden>
+                    <line x1="8.5" y1="5.5" x2="8.5" y2="18.5"/>
+                    <line x1="15.5" y1="5.5" x2="15.5" y2="18.5"/>
+                  </svg>
+                </button>
+              </sakuga-studio-button>
+
+              <sakuga-studio-button variant="icon" sfx="none" class="dock-icon-sk">
+                <button id="seek-fwd-btn" class="dock-transport-btn" type="button" aria-label="Tua tới 15 giây" title="Tua tới 15 giây" data-i18n-attrs="aria-label,title" disabled>
+                  <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 12a9 9 0 1 1-3-6.7L21 8"/>
+                    <path d="M21 3v5h-5"/>
+                    <text x="12" y="15.2" text-anchor="middle" font-size="7.2" font-weight="700" fill="currentColor" stroke="none">15</text>
+                  </svg>
+                </button>
+              </sakuga-studio-button>
+            </div>
+
+            <span id="player-time" class="dock-time">00:00 / 00:00</span>
+
+            <div class="dock-transport-tail">
+              <div class="volume-control-wrap">
+                <sakuga-action variant="icon" size="xs">
+                  <button
+                    id="volume-toggle-btn"
+                    class="dock-util-btn"
+                    type="button"
+                    aria-label="Âm lượng"
+                    aria-expanded="false"
+                    aria-controls="volume-popover"
+                    title="Âm lượng"
+                    data-i18n-attrs="aria-label,title"
+                  >
+                    <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                      <polygon points="3.5,7.5 7,7.5 11,4 11,16 7,12.5 3.5,12.5"/>
+                      <path d="M14 7.5a3.6 3.6 0 0 1 0 5"/>
+                      <path d="M16.2 5.4a6.4 6.4 0 0 1 0 9.2"/>
+                    </svg>
+                  </button>
+                </sakuga-action>
+                <div id="volume-popover" class="volume-popover" role="region" aria-label="Điều chỉnh âm lượng" data-i18n-attrs="aria-label" hidden>
+                  <span id="player-volume-label" class="volume-popover-label" data-i18n>Âm lượng</span>
+                  <sakuga-slider
+                    id="player-volume-slider"
+                    class="dock-volume-slider"
+                    min="0"
+                    max="100"
+                    step="1"
+                    value="30"
+                    unit="%"
+                    label="Âm lượng"
+                    name="volume"
+                    data-i18n-attrs="label"
+                  ></sakuga-slider>
+                </div>
+              </div>
+
+              <sakuga-action variant="icon" size="xs">
+                <a id="player-download-link" class="dock-util-btn" hidden download aria-label="Tải MP3 chương hiện tại" title="Tải MP3 chương" data-i18n-attrs="aria-label,title">
+                  <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10 3v9.5"/>
+                    <path d="m6.5 9.5 3.5 3.5 3.5-3.5"/>
+                    <path d="M4 15.5h12"/>
+                  </svg>
+                </a>
+              </sakuga-action>
+            </div>
+          </div>
+
+          <div class="dock-box dock-select-box">
+            <span class="dock-box-label" data-i18n>Tốc độ phát</span>
+            <sakuga-select id="playback-speed-select" class="dock-inline-select" label="Tốc độ phát" data-i18n-attrs="label" value="1">
+              <option value="0.75" data-i18n>0,75× (150 từ/phút)</option>
+              <option value="1" selected data-i18n>1× (200 từ/phút)</option>
+              <option value="1.25" data-i18n>1,25× (250 từ/phút)</option>
+              <option value="1.5" data-i18n>1,5× (300 từ/phút)</option>
+              <option value="2" data-i18n>2× (400 từ/phút)</option>
+            </sakuga-select>
+          </div>
+
+          <div class="dock-box dock-select-box">
+            <span class="dock-box-label" data-i18n>Tự cuộn</span>
+            <sakuga-select id="auto-scroll-select" class="dock-inline-select" label="Tự cuộn" data-i18n-attrs="label" value="on">
+              <option value="on" selected data-i18n>Bật</option>
+              <option value="off" data-i18n>Tắt</option>
+            </sakuga-select>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Column 4: Output Actions & Voices -->
+    <aside id="output-pane" class="output-pane" aria-label="Xuất sách nói và giọng đọc" data-i18n-attrs="aria-label">
+      <div class="output-actions">
+        <div id="primary-action-sk" class="output-primary-action-wrap full-width-sk">
+          <div class="output-primary-controls">
+            <sakuga-button id="primary-action-btn" class="output-sakuga-btn" data-i18n-targets="#primary-action-label" disabled><span id="primary-action-label">Bắt đầu</span></sakuga-button>
+            <div class="output-secondary-controls">
+              <sakuga-toggle
+                id="phase-auto-toggle"
+                class="output-auto-toggle"
+                label="Tự động"
+                title="Bật để chạy liên tục qua 5 bước, tắt để chạy từng bước một"
+                data-i18n-attrs="label,title"
+                checked
+              ></sakuga-toggle>
+              <sakuga-action variant="icon" class="output-folder-action">
+                <button
+                  id="open-audio-folder-btn"
+                  class="output-folder-btn"
+                  type="button"
+                  aria-label="Mở thư mục MP3 cục bộ (chưa chọn dự án)"
+                  title="Chọn dự án có tệp MP3 để mở thư mục cục bộ."
+                  data-i18n-attrs="aria-label,title"
+                  disabled
+                >
+                  <svg class="btn-icon-svg" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.4l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9Z"/>
+                  </svg>
+                </button>
+              </sakuga-action>
+            </div>
+          </div>
+        </div>
+
+        <sakuga-action variant="ghost" size="sm" class="output-merged-action">
+          <button id="play-merged-btn" class="output-merged-link" type="button" data-i18n hidden>Nghe tệp MP3 gộp</button>
+        </sakuga-action>
+      </div>
+
+      <div id="job-status-box" class="job-status-box" hidden>
+        <div class="job-status-head">
+          <span id="job-status-text" class="job-status-text"></span>
+        </div>
+        <div id="job-status-actions" class="job-status-actions" hidden></div>
+        <details id="job-logs-details" class="job-logs-details" hidden>
+          <summary data-i18n>Nhật ký chạy nền</summary>
+          <ul id="job-logs-list" class="job-logs-list"></ul>
+        </details>
+      </div>
+
+      <div class="voices-section">
+        <div class="voices-header-row">
+          <h2 id="voices-heading" class="voices-heading" data-i18n>Giọng đọc</h2>
+          <sakuga-action id="sidebar-omni-add-voice-wrap" variant="secondary" size="xs" class="voices-header-action" hidden>
+            <button id="sidebar-omni-add-voice-btn" type="button" data-i18n>Thêm giọng</button>
+          </sakuga-action>
+        </div>
+        <div id="sidebar-tts-install" class="tts-install-slot is-compact" role="region" aria-label="Cài mô hình giọng đọc" data-i18n-attrs="aria-label" hidden></div>
+        <div id="voices-empty" class="pane-empty-note" data-i18n hidden>Chưa có danh sách nhân vật. Chạy bước 1 (Phân tích) để nhận diện nhân vật.</div>
+        <ul id="voice-list" class="voice-list"></ul>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Project Context Menu (right-click, Shift+F10 / ContextMenu, touch long-press) -->
+  <div id="project-context-menu" class="project-context-menu" role="menu" aria-label="Tùy chọn dự án" data-i18n-attrs="aria-label" hidden>
+    <div id="project-context-menu-title" class="project-context-menu-title" aria-hidden="true"></div>
+    <button id="project-context-rename-btn" class="project-context-menu-item" type="button" role="menuitem" data-i18n>Đổi tên</button>
+    <button id="project-context-delete-btn" class="project-context-menu-item is-danger" type="button" role="menuitem" data-i18n>Xóa dự án</button>
+    <p id="project-context-menu-busy-note" class="project-context-menu-note" data-i18n hidden>Dự án đang chạy tác vụ nền.</p>
+  </div>
+
+  <!-- Dialog: Rename Project -->
+  <dialog id="project-rename-dialog" class="modal-dialog modal-compact" aria-labelledby="project-rename-title">
+    <form id="project-rename-form" class="modal-form" novalidate>
+      <header class="modal-header">
+        <h2 id="project-rename-title" class="modal-title" data-i18n>Đổi tên dự án</h2>
+      </header>
+      <div class="modal-body">
+        <div class="form-field">
+          <sakuga-input id="project-rename-input" type="text" label="Tên dự án" placeholder="Nhập tên dự án" data-i18n-attrs="label,placeholder" autocomplete="off" required></sakuga-input>
+        </div>
+        <div id="project-rename-error" class="inline-feedback tone-error" role="alert" hidden></div>
+      </div>
+      <footer class="modal-footer">
+        <sakuga-action variant="secondary" size="sm">
+          <button id="project-rename-cancel-btn" type="button" data-i18n>Hủy</button>
+        </sakuga-action>
+        <sakuga-action variant="primary" size="sm">
+          <button id="project-rename-save-btn" type="submit" data-i18n>Lưu tên</button>
+        </sakuga-action>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Dialog: Confirm Delete Project -->
+  <dialog id="project-delete-dialog" class="modal-dialog modal-compact" aria-labelledby="project-delete-title" aria-describedby="project-delete-desc">
+    <form id="project-delete-form" class="modal-form" novalidate>
+      <header class="modal-header">
+        <h2 id="project-delete-title" class="modal-title" data-i18n>Xóa dự án</h2>
+      </header>
+      <div class="modal-body">
+        <p id="project-delete-desc" class="modal-copy" data-i18n>Bạn có chắc muốn xóa vĩnh viễn dự án này khỏi thư viện cục bộ không? Toàn bộ các tập, bản dịch và tệp MP3 của dự án sẽ bị gỡ bỏ và không thể khôi phục.</p>
+        <div class="delete-target-box">
+          <span class="delete-target-label" data-i18n>Dự án sẽ bị xóa</span>
+          <p id="project-delete-project-name" class="delete-target-name"></p>
+        </div>
+        <div id="project-delete-error" class="inline-feedback tone-error" role="alert" hidden></div>
+      </div>
+      <footer class="modal-footer">
+        <sakuga-action variant="secondary" size="sm">
+          <button id="project-delete-cancel-btn" type="button" data-i18n>Hủy</button>
+        </sakuga-action>
+        <sakuga-action variant="secondary" size="sm" class="danger-action">
+          <button id="project-delete-confirm-btn" class="danger-confirm-btn" type="submit" data-i18n>Xóa dự án</button>
+        </sakuga-action>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Dialog 1: Create Project / Import EPUB or PDF -->
+  <dialog id="create-dialog" class="modal-dialog" aria-labelledby="create-dialog-title">
+    <form method="dialog" class="modal-form">
+      <header class="modal-header">
+        <h2 id="create-dialog-title" class="modal-title" data-i18n>Tạo dự án mới</h2>
+      </header>
+      <div class="modal-body">
+        <p class="modal-copy" data-i18n>Chọn hoặc kéo thả tệp EPUB hoặc PDF có lớp văn bản vào thư viện cục bộ. Bước nhập chỉ đọc tệp trên máy và chưa gửi dữ liệu tới AI.</p>
+        <div id="create-dropzone" class="upload-dropzone" tabindex="0" role="button" aria-label="Chọn hoặc thả tệp EPUB hoặc PDF" data-i18n-attrs="aria-label">
+          <svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <path d="M14 2v6h6"/>
+            <path d="M12 18v-6"/>
+            <path d="m9 15 3-3 3 3"/>
+          </svg>
+          <span class="upload-dropzone-title" data-i18n>Thả tệp EPUB hoặc PDF vào đây</span>
+          <span id="create-upload-hint" class="upload-dropzone-sub" data-i18n>Hỗ trợ .epub và .pdf có lớp văn bản (tối đa 100 MB).</span>
+        </div>
+      </div>
+      <footer class="modal-footer">
+        <sakuga-studio-button variant="secondary" sfx="none">
+          <button id="create-dialog-cancel-btn" type="button" data-i18n>Đóng</button>
+        </sakuga-studio-button>
+        <sakuga-studio-button variant="primary" sfx="none">
+          <button id="create-choose-file-btn" type="button" data-i18n>Chọn tệp…</button>
+        </sakuga-studio-button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Dialog 2: Voice Assignment -->
+  <dialog id="voice-dialog" class="modal-dialog" aria-labelledby="voice-dialog-title" aria-describedby="voice-dialog-desc">
+    <form id="voice-dialog-form" class="modal-form">
+      <header class="modal-header">
+        <h2 id="voice-dialog-title" class="modal-title" data-i18n>Gán giọng đọc</h2>
+        <p id="voice-dialog-desc" class="modal-subtitle" data-i18n>Chọn giọng đọc cục bộ rồi bấm Lưu giọng để áp dụng, hoặc Hủy để đóng.</p>
+      </header>
+      <div class="modal-body">
+        <div id="voice-dialog-role-info" class="voice-dialog-role-info"></div>
+        <div id="voice-dialog-tts-install" class="tts-install-slot" role="region" aria-label="Cài mô hình giọng đọc" data-i18n-attrs="aria-label" hidden></div>
+
+        <div id="voice-dialog-omni-row" class="omni-voice-inline-bar" hidden>
+          <span class="omni-voice-inline-copy" data-i18n>Thêm giọng OmniVoice cục bộ với 1–8 tệp Trung tính; Vui, Buồn, Giận là tùy chọn.</span>
+          <sakuga-studio-button variant="secondary" size="sm" sfx="none">
+            <button id="voice-dialog-omni-add-voice-btn" type="button" data-i18n>Thêm giọng</button>
+          </sakuga-studio-button>
+        </div>
+
+        <div id="voice-dialog-choice-field" class="form-field">
+          <div class="field-label-row">
+            <label class="field-label" for="voice-dialog-select" data-i18n>Giọng đọc từ danh mục cục bộ</label>
+            <sakuga-studio-button variant="secondary" size="sm" sfx="none">
+              <button id="voice-refresh-catalog-btn" type="button" data-i18n>Nạp lại danh mục</button>
+            </sakuga-studio-button>
+          </div>
+          <sakuga-select id="voice-dialog-select" label="Chọn giọng đọc" data-i18n-attrs="label"></sakuga-select>
+          <span id="voice-dialog-impact" class="field-hint"></span>
+        </div>
+
+        <div id="voice-dialog-lock-field" class="form-field">
+          <sakuga-toggle id="voice-dialog-lock" label="Giữ giọng này khi chạy lại bước Gán giọng" data-i18n-attrs="label"></sakuga-toggle>
+        </div>
+
+        <div id="voice-dialog-error" class="inline-feedback tone-error" role="alert" hidden></div>
+      </div>
+      <footer class="modal-footer voice-dialog-footer" data-i18n-targets="#voice-dialog-cancel-btn,#voice-dialog-save-btn">
+        <sakuga-button id="voice-dialog-cancel-btn" variant="secondary">Hủy</sakuga-button>
+        <sakuga-button id="voice-dialog-save-btn" type="submit">Lưu giọng</sakuga-button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Dialog 3: AI Consent Confirmation -->
+  <dialog id="consent-dialog" class="modal-dialog" aria-labelledby="consent-title">
+    <form method="dialog" class="modal-form">
+      <header class="modal-header">
+        <h2 id="consent-title" class="modal-title" data-i18n>Xác nhận gửi nội dung tới máy chủ AI</h2>
+      </header>
+      <div class="modal-body">
+        <p id="consent-data-notice" class="modal-copy"></p>
+        <dl class="detail-list">
+          <dt data-i18n>Dự án</dt>
+          <dd id="consent-project-name"></dd>
+          <dt id="consent-run-label" data-i18n hidden>Phiên bản</dt>
+          <dd id="consent-run" class="mono-data" hidden></dd>
+          <dt id="consent-scope-label" data-i18n hidden>Phạm vi</dt>
+          <dd id="consent-scope" hidden></dd>
+          <dt id="consent-phase-label" data-i18n hidden>Bước xử lý</dt>
+          <dd id="consent-phase" hidden></dd>
+          <dt data-i18n>Máy chủ nhận</dt>
+          <dd id="consent-endpoint" class="mono-data"></dd>
+          <dt data-i18n>Mô hình</dt>
+          <dd id="consent-model" class="mono-data"></dd>
+          <dt data-i18n>Chi phí</dt>
+          <dd id="consent-cost-notice"></dd>
+        </dl>
+      </div>
+      <footer class="modal-footer">
+        <sakuga-studio-button variant="secondary" sfx="none">
+          <button id="consent-cancel-btn" type="button" data-i18n>Hủy</button>
+        </sakuga-studio-button>
+        <sakuga-studio-button variant="primary" sfx="none">
+          <button id="consent-confirm-btn" type="button" data-i18n>Cho phép gửi &amp; bắt đầu</button>
+        </sakuga-studio-button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Dialog 6: Uncertain Retry Confirmation (with one-use retry_token) -->
+  <dialog id="uncertain-dialog" class="modal-dialog" aria-labelledby="uncertain-title">
+    <form method="dialog" class="modal-form">
+      <header class="modal-header">
+        <h2 id="uncertain-title" class="modal-title" data-i18n>Xác nhận gửi lại yêu cầu chưa rõ kết quả</h2>
+      </header>
+      <div class="modal-body">
+        <p class="modal-copy" data-i18n>Yêu cầu AI trước đó bị gián đoạn sau khi gửi đi nên máy chủ có thể đã xử lý và tính phí. Ứng dụng không tự động gửi lại để tránh phát sinh chi phí ngoài ý muốn.</p>
+        <p id="uncertain-target" class="modal-copy muted-copy" hidden></p>
+        <ul id="uncertain-items-list" class="uncertain-items-list" hidden></ul>
+        <p id="uncertain-reason" class="modal-copy muted-copy"></p>
+      </div>
+      <footer class="modal-footer">
+        <sakuga-studio-button variant="secondary" sfx="none">
+          <button id="uncertain-cancel-btn" type="button" data-i18n>Để sau</button>
+        </sakuga-studio-button>
+        <sakuga-studio-button variant="primary" sfx="none">
+          <button id="uncertain-confirm-btn" type="button" data-i18n>Xác nhận gửi lại</button>
+        </sakuga-studio-button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Dedicated Settings Page (#settings, #settings/ai, #settings/tts, #settings/overview) -->
+  <main id="settings-page" class="settings-page" aria-labelledby="setup-title" tabindex="-1" hidden>
+    <header class="settings-page-topbar" aria-label="Điều hướng Cài đặt" data-i18n-attrs="aria-label">
+      <div class="settings-page-topbar-inner">
+        <div class="settings-page-nav-group">
+          <button id="setup-close-btn" class="settings-back-btn" type="button">
+            <svg class="settings-back-icon" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12.5 4.5 7 10l5.5 5.5"/>
+            </svg>
+            <span data-i18n>Quay lại Studio</span>
+          </button>
+          <div class="settings-page-title-group">
+            <h1 id="setup-title" class="settings-page-title" tabindex="-1" data-i18n>Cài đặt &amp; Thống kê token</h1>
+            <span id="settings-legacy-badge" class="meta-chip" data-i18n hidden>Đã nhập từ bản cũ</span>
+          </div>
+        </div>
+        <div class="ui-locale-control settings-page-locale">
+          <label class="ui-locale-label" for="ui-language-select" data-i18n>Ngôn ngữ giao diện</label>
+          <select
+            id="ui-language-select"
+            class="ui-locale-select"
+            form=""
+            title="Chỉ đổi ngôn ngữ giao diện Studio, không đổi ngôn ngữ sách nói"
+            data-i18n-attrs="title"
+          >
+            <option value="vi" lang="vi">Tiếng Việt</option>
+            <option value="en" lang="en">English</option>
+          </select>
+        </div>
+      </div>
+    </header>
+
+    <form id="settings-form" class="settings-page-form" novalidate>
+      <div id="settings-content" class="settings-page-scroll" tabindex="-1">
+        <div class="settings-page-content">
+          <div class="settings-page-card">
+            <sakuga-studio-tabs id="settings-tabs" value="ai">
+          <button slot="tab" id="settings-tab-ai" type="button" role="tab" data-tab="ai" aria-controls="settings-panel-ai" aria-selected="true" data-i18n>Kết nối AI</button>
+          <button slot="tab" id="settings-tab-tts" type="button" role="tab" data-tab="tts" aria-controls="settings-panel-tts" aria-selected="false" data-i18n>Giọng đọc &amp; FFmpeg</button>
+          <button slot="tab" id="settings-tab-overview" type="button" role="tab" data-tab="overview" aria-controls="settings-panel-overview" aria-selected="false" data-i18n>Trạng thái &amp; Token</button>
+
+          <section id="settings-panel-ai" class="settings-panel" role="tabpanel" data-panel="ai" aria-labelledby="settings-tab-ai">
+            <div id="settings-ai-status-row" class="inline-status-bar">
+              <span id="settings-ai-pill" class="state-pill" data-i18n>Chưa kiểm tra</span>
+              <span id="settings-ai-detail" class="inline-status-text"></span>
+            </div>
+
+            <div id="settings-scope-box" class="scope-box" hidden>
+              <div class="scope-header">
+                <span class="field-label" data-i18n>Phạm vi cấu hình AI</span>
+                <span id="settings-scope-hint" class="field-hint"></span>
+              </div>
+              <div class="scope-segmented" role="radiogroup" aria-label="Phạm vi lưu cấu hình AI" data-i18n-attrs="aria-label">
+                <sakuga-choice-row class="scope-choice-row">
+                  <label class="scope-option">
+                    <input id="settings-scope-project" type="radio" name="settings-ai-scope" value="project">
+                    <span id="settings-scope-project-label" data-i18n>Dự án hiện tại</span>
+                  </label>
+                </sakuga-choice-row>
+                <sakuga-choice-row class="scope-choice-row">
+                  <label class="scope-option">
+                    <input id="settings-scope-global" type="radio" name="settings-ai-scope" value="global">
+                    <span data-i18n>Mặc định toàn máy</span>
+                  </label>
+                </sakuga-choice-row>
+              </div>
+              <p id="settings-project-busy-note" class="inline-feedback tone-warning" hidden></p>
+              <div id="settings-also-global-wrap" hidden>
+                <sakuga-checkbox id="settings-also-global" label="Lưu làm mặc định cho dự án mới" data-i18n-attrs="label"></sakuga-checkbox>
+              </div>
+            </div>
+
+            <div class="form-grid">
+              <div class="form-field">
+                <sakuga-input id="settings-base-url" type="url" label="Địa chỉ máy chủ AI" placeholder="https://api.example.com/v1 hoặc http://127.0.0.1:8080/v1" data-i18n-attrs="label,placeholder" autocomplete="off"></sakuga-input>
+                <span class="field-hint" data-i18n>Dùng https:// cho máy chủ từ xa hoặc http:// cho máy cục bộ.</span>
+              </div>
+
+              <div class="form-field">
+                <sakuga-input id="settings-model" type="text" label="Tên mô hình" placeholder="Ví dụ: gpt-4o-mini" data-i18n-attrs="label,placeholder" autocomplete="off"></sakuga-input>
+              </div>
+
+              <div class="form-field">
+                <div class="field-label-row">
+                  <span class="field-label" data-i18n>Khóa API</span>
+                  <span id="settings-api-key-state" class="field-badge"></span>
+                </div>
+                <sakuga-input id="settings-api-key" type="password" placeholder="Nhập khóa mới; để trống để giữ khóa đã lưu" data-i18n-attrs="placeholder" autocomplete="new-password"></sakuga-input>
+                <sakuga-checkbox id="settings-clear-api-key" label="Xóa khóa API đã lưu cho máy chủ này" data-i18n-attrs="label"></sakuga-checkbox>
+                <span class="field-hint" data-i18n>Lưu trong Windows Credential Manager theo địa chỉ máy chủ.</span>
+              </div>
+
+              <div class="probe-row">
+                <div class="probe-controls">
+                  <sakuga-studio-button variant="secondary" sfx="none">
+                    <button id="settings-probe-ai-btn" type="button" data-i18n>Thử kết nối AI</button>
+                  </sakuga-studio-button>
+                  <span class="field-hint" data-i18n>Chỉ gửi một kiểm tra ngắn khi bấm nút.</span>
+                </div>
+                <div id="settings-probe-ai-result" class="inline-feedback" role="status" aria-live="polite" hidden></div>
+              </div>
+            </div>
+
+            <details id="settings-ai-advanced" class="advanced-group">
+              <summary class="advanced-summary" data-i18n>Nâng cao: định dạng phản hồi, xử lý song song và đơn giá</summary>
+              <div class="advanced-body form-grid-2">
+                <div class="form-field">
+                  <label class="field-label" for="settings-mode" data-i18n>Định dạng phản hồi</label>
+                  <sakuga-select id="settings-mode" label="Định dạng phản hồi" data-i18n-attrs="label" value="prompt">
+                    <option value="prompt" data-i18n>prompt (tương thích rộng)</option>
+                    <option value="json_schema" data-i18n>json_schema (lược đồ chặt)</option>
+                  </sakuga-select>
+                </div>
+
+                <div class="form-field">
+                  <label class="field-label" for="settings-reasoning" data-i18n>Mức suy luận</label>
+                  <sakuga-select id="settings-reasoning" label="Mức suy luận" data-i18n-attrs="label" value="medium">
+                    <option value="low" data-i18n>low (nhanh, ít token)</option>
+                    <option value="medium" data-i18n>medium (cân bằng)</option>
+                    <option value="high" data-i18n>high (sâu hơn)</option>
+                  </sakuga-select>
+                </div>
+
+                <div class="form-field">
+                  <sakuga-input id="settings-concurrency" type="number" label="Số chương dịch đồng thời" data-i18n-attrs="label" min="1" max="8" step="1" value="3"></sakuga-input>
+                </div>
+
+                <div class="form-field form-field-align-end">
+                  <sakuga-checkbox id="settings-streaming" label="Nhận phản hồi từng phần (SSE)" data-i18n-attrs="label"></sakuga-checkbox>
+                </div>
+
+                <div class="form-field">
+                  <sakuga-input id="settings-input-rate" type="number" label="Đơn giá vào / 1K token" data-i18n-attrs="label" min="0" max="1000" step="0.0001" value="0"></sakuga-input>
+                </div>
+
+                <div class="form-field">
+                  <sakuga-input id="settings-output-rate" type="number" label="Đơn giá ra / 1K token" data-i18n-attrs="label" min="0" max="1000" step="0.0001" value="0"></sakuga-input>
+                </div>
+              </div>
+            </details>
+          </section>
+
+          <section id="settings-panel-tts" class="settings-panel" role="tabpanel" data-panel="tts" aria-labelledby="settings-tab-tts" hidden>
+            <div id="settings-tts-status-row" class="inline-status-bar">
+              <span id="settings-tts-pill" class="state-pill" data-i18n>Chưa kiểm tra</span>
+              <span id="settings-tts-detail" class="inline-status-text"></span>
+            </div>
+
+            <div class="form-grid">
+              <div class="form-field">
+                <span class="field-label" data-i18n>Thư mục bộ giọng (tự nhận diện)</span>
+                <div class="input-action-row">
+                  <sakuga-input id="settings-bundle-folder" type="text" placeholder="Ví dụ: D:\StoryAudiobook\runtime" data-i18n-attrs="placeholder" autocomplete="off"></sakuga-input>
+                  <sakuga-studio-button variant="secondary" sfx="none">
+                    <button id="settings-detect-bundle-btn" type="button" data-i18n>Tự nhận diện</button>
+                  </sakuga-studio-button>
+                </div>
+                <div id="settings-detect-bundle-result" class="inline-feedback" role="status" aria-live="polite" hidden></div>
+              </div>
+
+              <div class="form-field">
+                <span class="field-label" data-i18n>Bộ đọc offline</span>
+                <div class="input-action-row">
+                  <sakuga-select id="settings-tts-engine" label="Bộ đọc offline" data-i18n-attrs="label" value="vieneu">
+                    <option value="vieneu" data-i18n>VieNeu (tiếng Việt v3 Turbo)</option>
+                    <option value="omnivoice">OmniVoice</option>
+                    <option value="kokoro">Kokoro ONNX</option>
+                  </sakuga-select>
+                  <sakuga-studio-button variant="secondary" sfx="none">
+                    <button id="settings-probe-tts-btn" type="button" data-i18n>Kiểm tra bộ đọc</button>
+                  </sakuga-studio-button>
+                </div>
+                <span id="settings-tts-guidance" class="field-hint"></span>
+                <div id="settings-probe-tts-result" class="inline-feedback" role="status" aria-live="polite" hidden></div>
+              </div>
+              <div id="settings-tts-install" class="tts-install-slot" role="region" aria-label="Cài mô hình giọng đọc" data-i18n-attrs="aria-label" hidden></div>
+            </div>
+
+            <div id="settings-voice-library-block" class="ffmpeg-block settings-voice-library-block" role="region" aria-labelledby="settings-voice-library-heading">
+              <div class="ffmpeg-head settings-voice-library-head">
+                <div class="omni-voices-block-copy">
+                  <h3 id="settings-voice-library-heading" class="sub-heading" data-i18n>Thư viện giọng đọc</h3>
+                  <p id="settings-voice-library-summary" class="modal-note" data-i18n>Chọn giọng đọc trong danh sách rồi bấm Nghe thử.</p>
+                </div>
+                <div class="ffmpeg-actions settings-voice-library-actions">
+                  <span id="settings-voice-library-count" class="field-badge" hidden></span>
+                  <div id="settings-omni-voices-block" class="omni-voices-inline-actions" hidden>
+                    <sakuga-studio-button variant="secondary" size="sm" sfx="none">
+                      <button id="settings-omni-add-voice-btn" type="button" data-i18n>Thêm giọng</button>
+                    </sakuga-studio-button>
+                    <sakuga-studio-button variant="secondary" size="sm" sfx="none">
+                      <button id="settings-omni-batch-voice-btn" type="button" data-i18n>Thêm nhiều giọng</button>
+                    </sakuga-studio-button>
+                  </div>
+                  <sakuga-studio-button variant="secondary" size="sm" sfx="none">
+                    <button id="settings-voice-preview-btn" type="button" disabled data-i18n>Nghe thử</button>
+                  </sakuga-studio-button>
+                </div>
+              </div>
+              <div id="settings-omni-voices-feedback" class="inline-feedback" role="status" aria-live="polite" hidden></div>
+              <div id="settings-voice-library-state" class="settings-voice-library-state" role="status" aria-live="polite" hidden></div>
+              <div id="settings-voice-library-list" class="settings-voice-list" role="listbox" aria-labelledby="settings-voice-library-heading" hidden></div>
+              <div id="settings-omni-voice-detail" class="settings-omni-voice-detail" role="region" aria-labelledby="settings-omni-detail-heading" hidden>
+                <div class="settings-omni-detail-head">
+                  <div class="settings-omni-detail-title-group">
+                    <h4 id="settings-omni-detail-heading" class="settings-omni-detail-title"></h4>
+                    <span id="settings-omni-detail-lang" class="settings-voice-item-lang" hidden></span>
+                  </div>
+                  <div class="settings-omni-detail-actions">
+                    <sakuga-studio-button variant="secondary" size="sm" sfx="none">
+                      <button id="settings-omni-edit-voice-btn" type="button" disabled data-i18n>Sửa giọng</button>
+                    </sakuga-studio-button>
+                    <sakuga-studio-button variant="secondary" size="sm" sfx="none" class="danger-action">
+                      <button id="settings-omni-delete-voice-btn" class="danger-confirm-btn" type="button" disabled data-i18n>Xóa giọng</button>
+                    </sakuga-studio-button>
+                  </div>
+                </div>
+                <div id="settings-omni-detail-state" class="settings-omni-detail-state" role="status" aria-live="polite" hidden></div>
+                <div id="settings-omni-detail-samples" class="settings-omni-detail-samples" hidden></div>
+                <p id="settings-omni-detail-note" class="field-hint settings-omni-detail-note" hidden></p>
+              </div>
+              <div id="settings-voice-preview-player" class="settings-voice-preview-player" hidden>
+                <div class="settings-voice-preview-head">
+                  <span id="settings-voice-preview-now" class="settings-voice-preview-now"></span>
+                  <button id="settings-voice-preview-stop-btn" class="settings-voice-stop-btn" type="button" data-i18n>Dừng</button>
+                </div>
+                <div id="settings-voice-preview-audio-slot" class="settings-voice-preview-audio-slot"></div>
+              </div>
+              <div id="settings-voice-preview-feedback" class="inline-feedback" role="status" aria-live="polite" hidden></div>
+            </div>
+
+            <div class="ffmpeg-block">
+              <div class="ffmpeg-head">
+                <div>
+                  <h3 class="sub-heading" data-i18n>FFmpeg (xuất MP3 từ PATH)</h3>
+                  <p id="settings-ffmpeg-detail" class="modal-note"></p>
+                </div>
+                <div class="ffmpeg-actions">
+                  <span id="settings-ffmpeg-pill" class="state-pill" data-i18n>Chưa kiểm tra</span>
+                  <sakuga-studio-button variant="secondary" size="sm" sfx="none">
+                    <button id="settings-probe-ffmpeg-btn" type="button" data-i18n>Kiểm tra FFmpeg</button>
+                  </sakuga-studio-button>
+                </div>
+              </div>
+              <div id="settings-probe-ffmpeg-result" class="inline-feedback" role="status" aria-live="polite" hidden></div>
+              <div id="settings-ffmpeg-install" class="install-guide" hidden>
+                <p class="install-guide-title" data-i18n>Cài FFmpeg trên Windows:</p>
+                <p class="install-guide-copy">
+                  <span data-i18n>Chạy</span> <code id="settings-ffmpeg-cmd" class="mono-code">winget install Gyan.FFmpeg</code> <span data-i18n>rồi khởi động lại máy chủ web.</span>
+                </p>
+              </div>
+            </div>
+
+            <details id="settings-tts-advanced" class="advanced-group">
+              <summary class="advanced-summary" data-i18n>Nâng cao: Python, thư mục mô hình và thiết bị</summary>
+              <div class="advanced-body form-grid">
+                <sakuga-input id="settings-tts-python" type="text" label="Tệp Python của bộ đọc" placeholder="Ví dụ: D:\StoryAudiobook\runtime\venv\Scripts\python.exe" data-i18n-attrs="label,placeholder" autocomplete="off"></sakuga-input>
+                <sakuga-input id="settings-tts-model" type="text" label="Thư mục mô hình" placeholder="Đường dẫn thư mục trọng số mô hình" data-i18n-attrs="label,placeholder" autocomplete="off"></sakuga-input>
+                <div id="settings-tts-hf-cache-row">
+                  <sakuga-input id="settings-tts-hf-cache" type="text" label="Thư mục đệm VieNeu (HF cache)" placeholder="Ví dụ: D:\StoryAudiobook\runtime\models" data-i18n-attrs="label,placeholder" autocomplete="off"></sakuga-input>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="form-field">
+                    <label class="field-label" for="settings-tts-device" data-i18n>Thiết bị xử lý</label>
+                    <sakuga-select id="settings-tts-device" label="Thiết bị xử lý" data-i18n-attrs="label" value="cpu">
+                      <option value="cpu" data-i18n>CPU (ổn định)</option>
+                      <option value="cuda" data-i18n>CUDA (GPU NVIDIA)</option>
+                    </sakuga-select>
+                  </div>
+
+                  <div class="form-field form-field-align-end">
+                    <sakuga-studio-button variant="secondary" sfx="none">
+                      <button id="settings-tts-autodetect-btn" type="button" data-i18n>Điền theo runtime mặc định</button>
+                    </sakuga-studio-button>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </section>
+
+          <section id="settings-panel-overview" class="settings-panel" role="tabpanel" data-panel="overview" aria-labelledby="settings-tab-overview" hidden>
+            <p id="setup-summary" class="modal-copy"></p>
+            <ul id="setup-components" class="readiness-list"></ul>
+            <p id="setup-note" class="modal-note"></p>
+
+            <div class="usage-section">
+              <h3 class="sub-heading" data-i18n>Token AI đã ghi nhận</h3>
+              <div id="usage-totals" class="usage-totals"></div>
+              <div id="usage-rows-wrap" class="table-wrap usage-table-wrap" hidden>
+                <table class="usage-table">
+                  <thead>
+                    <tr>
+                      <th scope="col" data-i18n>Loại tác vụ</th>
+                      <th scope="col" data-i18n>Số lượt</th>
+                      <th scope="col" data-i18n>Token vào</th>
+                      <th scope="col" data-i18n>Token ra</th>
+                      <th scope="col" data-i18n>Tổng</th>
+                    </tr>
+                  </thead>
+                  <tbody id="usage-rows-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+            </sakuga-studio-tabs>
+          </div>
+        </div>
+      </div>
+
+      <footer class="settings-page-footer">
+        <div class="settings-page-footer-inner">
+          <div id="settings-save-status" class="footer-status" role="status" aria-live="polite"></div>
+          <div class="footer-actions">
+            <sakuga-studio-button variant="secondary" sfx="none">
+              <button id="setup-refresh-btn" type="button" data-i18n>Làm mới</button>
+            </sakuga-studio-button>
+            <sakuga-studio-button variant="primary" sfx="none">
+              <button id="settings-save-btn" type="submit" data-i18n>Lưu cài đặt</button>
+            </sakuga-studio-button>
+          </div>
+        </div>
+      </footer>
+    </form>
+  </main>
+
+  <!-- Dialog 8: Add / Edit Grouped OmniVoice Local Voice -->
+  <dialog id="omni-add-voice-dialog" class="modal-dialog modal-omni-voice" data-mode="create" aria-labelledby="omni-add-voice-title" aria-describedby="omni-add-voice-desc">
+    <form id="omni-add-voice-form" class="modal-form" novalidate>
+      <header class="modal-header">
+        <h2 id="omni-add-voice-title" class="modal-title" data-i18n>Thêm giọng OmniVoice</h2>
+        <p id="omni-add-voice-desc" class="modal-subtitle" data-i18n>Đặt tên và chọn 1–8 tệp Trung tính (tệp đầu làm giọng chính). Vui, Buồn, Giận là tùy chọn và sẽ dùng Trung tính nếu để trống.</p>
+      </header>
+      <div class="modal-body">
+        <div class="form-field">
+          <label class="field-label" for="omni-voice-name" data-i18n>Tên giọng đọc</label>
+          <input
+            id="omni-voice-name"
+            class="studio-text-input"
+            type="text"
+            name="name"
+            placeholder="Ví dụ: Minh Anh"
+            data-i18n-attrs="placeholder"
+            autocomplete="off"
+            maxlength="80"
+            required
+          >
+        </div>
+
+        <div class="omni-emotion-list" role="group" aria-labelledby="omni-add-voice-help">
+          <p id="omni-add-voice-help" class="field-hint omni-add-voice-help" data-i18n>Hỗ trợ WAV (và MP3, M4A, FLAC, OGG khi có FFmpeg), mỗi tệp 1–20 giây.</p>
+
+          <div class="omni-file-field" data-emotion="neutral">
+            <div class="omni-file-head">
+              <div class="omni-file-label-group">
+                <label class="field-label omni-file-label" for="omni-voice-file-neutral" data-i18n>Trung tính</label>
+                <span id="omni-voice-badge-neutral" class="omni-field-badge is-required" data-i18n>Bắt buộc</span>
+              </div>
+              <div class="omni-file-head-right">
+                <span id="omni-voice-file-status-neutral" class="omni-file-status" data-i18n>Chưa chọn tệp âm thanh</span>
+                <button id="omni-voice-clear-neutral" class="omni-file-clear-btn" type="button" hidden data-i18n>Bỏ chọn</button>
+              </div>
+            </div>
+            <p id="omni-voice-existing-neutral" class="omni-existing-info" hidden></p>
+            <div id="omni-voice-primary-neutral-wrap" class="omni-primary-neutral-wrap" hidden>
+              <label class="omni-primary-neutral-label" for="omni-voice-primary-neutral" data-i18n>Mẫu Trung tính chính khi đọc</label>
+              <select id="omni-voice-primary-neutral" class="omni-primary-neutral-select" name="primary_neutral"></select>
+              <span id="omni-voice-primary-neutral-hint" class="field-hint" hidden></span>
+            </div>
+            <input
+              id="omni-voice-file-neutral"
+              class="omni-file-input"
+              type="file"
+              name="neutral"
+              accept=".wav,.mp3,.m4a,.flac,.ogg,audio/wav,audio/mpeg,audio/mp4,audio/flac,audio/ogg"
+              aria-describedby="omni-voice-file-status-neutral omni-add-voice-help"
+              multiple
+              required
+            >
+          </div>
+
+          <div class="omni-file-field" data-emotion="happy">
+            <div class="omni-file-head">
+              <div class="omni-file-label-group">
+                <label class="field-label omni-file-label" for="omni-voice-file-happy" data-i18n>Vui</label>
+                <span id="omni-voice-badge-happy" class="omni-field-badge" data-i18n>Tùy chọn</span>
+              </div>
+              <div class="omni-file-head-right">
+                <span id="omni-voice-file-status-happy" class="omni-file-status" data-i18n>Chưa chọn tệp âm thanh</span>
+                <button id="omni-voice-clear-happy" class="omni-file-clear-btn" type="button" hidden data-i18n>Bỏ chọn</button>
+              </div>
+            </div>
+            <div id="omni-voice-existing-row-happy" class="omni-existing-row" hidden>
+              <span id="omni-voice-existing-happy" class="omni-existing-info"></span>
+              <label id="omni-voice-remove-wrap-happy" class="omni-remove-toggle" hidden>
+                <input id="omni-voice-remove-happy" type="checkbox" name="remove_happy">
+                <span data-i18n>Gỡ mẫu hiện có</span>
+              </label>
+            </div>
+            <input
+              id="omni-voice-file-happy"
+              class="omni-file-input"
+              type="file"
+              name="happy"
+              accept=".wav,.mp3,.m4a,.flac,.ogg,audio/wav,audio/mpeg,audio/mp4,audio/flac,audio/ogg"
+              aria-describedby="omni-voice-file-status-happy omni-add-voice-help"
+            >
+          </div>
+
+          <div class="omni-file-field" data-emotion="sad">
+            <div class="omni-file-head">
+              <div class="omni-file-label-group">
+                <label class="field-label omni-file-label" for="omni-voice-file-sad" data-i18n>Buồn</label>
+                <span id="omni-voice-badge-sad" class="omni-field-badge" data-i18n>Tùy chọn</span>
+              </div>
+              <div class="omni-file-head-right">
+                <span id="omni-voice-file-status-sad" class="omni-file-status" data-i18n>Chưa chọn tệp âm thanh</span>
+                <button id="omni-voice-clear-sad" class="omni-file-clear-btn" type="button" hidden data-i18n>Bỏ chọn</button>
+              </div>
+            </div>
+            <div id="omni-voice-existing-row-sad" class="omni-existing-row" hidden>
+              <span id="omni-voice-existing-sad" class="omni-existing-info"></span>
+              <label id="omni-voice-remove-wrap-sad" class="omni-remove-toggle" hidden>
+                <input id="omni-voice-remove-sad" type="checkbox" name="remove_sad">
+                <span data-i18n>Gỡ mẫu hiện có</span>
+              </label>
+            </div>
+            <input
+              id="omni-voice-file-sad"
+              class="omni-file-input"
+              type="file"
+              name="sad"
+              accept=".wav,.mp3,.m4a,.flac,.ogg,audio/wav,audio/mpeg,audio/mp4,audio/flac,audio/ogg"
+              aria-describedby="omni-voice-file-status-sad omni-add-voice-help"
+            >
+          </div>
+
+          <div class="omni-file-field" data-emotion="angry">
+            <div class="omni-file-head">
+              <div class="omni-file-label-group">
+                <label class="field-label omni-file-label" for="omni-voice-file-angry" data-i18n>Giận</label>
+                <span id="omni-voice-badge-angry" class="omni-field-badge" data-i18n>Tùy chọn</span>
+              </div>
+              <div class="omni-file-head-right">
+                <span id="omni-voice-file-status-angry" class="omni-file-status" data-i18n>Chưa chọn tệp âm thanh</span>
+                <button id="omni-voice-clear-angry" class="omni-file-clear-btn" type="button" hidden data-i18n>Bỏ chọn</button>
+              </div>
+            </div>
+            <div id="omni-voice-existing-row-angry" class="omni-existing-row" hidden>
+              <span id="omni-voice-existing-angry" class="omni-existing-info"></span>
+              <label id="omni-voice-remove-wrap-angry" class="omni-remove-toggle" hidden>
+                <input id="omni-voice-remove-angry" type="checkbox" name="remove_angry">
+                <span data-i18n>Gỡ mẫu hiện có</span>
+              </label>
+            </div>
+            <input
+              id="omni-voice-file-angry"
+              class="omni-file-input"
+              type="file"
+              name="angry"
+              accept=".wav,.mp3,.m4a,.flac,.ogg,audio/wav,audio/mpeg,audio/mp4,audio/flac,audio/ogg"
+              aria-describedby="omni-voice-file-status-angry omni-add-voice-help"
+            >
+          </div>
+        </div>
+
+        <div id="omni-add-voice-progress" class="omni-add-voice-progress" role="status" aria-live="polite" hidden>
+          <progress class="tts-install-progress is-indeterminate" aria-label="Đang lưu giọng OmniVoice trong thư viện cục bộ" data-i18n-attrs="aria-label"></progress>
+          <span id="omni-add-voice-progress-text" class="omni-add-voice-progress-text"></span>
+        </div>
+
+        <div id="omni-add-voice-feedback" class="inline-feedback tone-error" role="alert" hidden></div>
+      </div>
+      <footer class="modal-footer modal-footer-omni-create">
+        <sakuga-studio-button id="omni-add-switch-batch-wrap" class="omni-switch-batch-wrap" variant="secondary" size="sm" sfx="none">
+          <button id="omni-add-switch-batch-btn" type="button" data-i18n>Thêm nhiều giọng</button>
+        </sakuga-studio-button>
+        <div class="omni-modal-footer-actions">
+          <sakuga-studio-button variant="secondary" sfx="none">
+            <button id="omni-add-voice-cancel-btn" type="button" data-i18n>Hủy</button>
+          </sakuga-studio-button>
+          <sakuga-studio-button variant="primary" sfx="none">
+            <button id="omni-add-voice-submit-btn" type="submit" data-i18n>Thêm giọng</button>
+          </sakuga-studio-button>
+        </div>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Dialog 9: Confirm Delete OmniVoice Voice -->
+  <dialog id="omni-delete-voice-dialog" class="modal-dialog modal-compact" aria-labelledby="omni-delete-voice-title" aria-describedby="omni-delete-voice-desc">
+    <form id="omni-delete-voice-form" class="modal-form" novalidate>
+      <header class="modal-header">
+        <h2 id="omni-delete-voice-title" class="modal-title" data-i18n>Xóa giọng OmniVoice</h2>
+      </header>
+      <div class="modal-body">
+        <p id="omni-delete-voice-desc" class="modal-copy" data-i18n>Xóa giọng mẫu này khỏi thư viện OmniVoice? Giọng đang được dùng trong dự án sẽ không bị xóa.</p>
+        <div class="delete-target-box">
+          <span class="delete-target-label" data-i18n>Giọng sẽ bị xóa</span>
+          <p id="omni-delete-voice-name" class="delete-target-name"></p>
+          <p id="omni-delete-voice-meta" class="delete-target-meta" hidden></p>
+        </div>
+        <div id="omni-delete-voice-feedback" class="inline-feedback tone-error" role="alert" hidden></div>
+      </div>
+      <footer class="modal-footer">
+        <sakuga-studio-button variant="secondary" sfx="none">
+          <button id="omni-delete-voice-cancel-btn" type="button" data-i18n>Hủy</button>
+        </sakuga-studio-button>
+        <sakuga-studio-button variant="secondary" sfx="none" class="danger-action">
+          <button id="omni-delete-voice-confirm-btn" class="danger-confirm-btn" type="submit" data-i18n>Xóa giọng</button>
+        </sakuga-studio-button>
+      </footer>
+    </form>
+  </dialog>
+
+  <script src="/assets/i18n-shell.js" defer></script>
+  <script src="/assets/i18n-workspace.js" defer></script>
+  <script src="/assets/i18n-settings.js" defer></script>
+  <script src="/assets/i18n-reader.js" defer></script>
+  <script src="/assets/components/sakuga-core.js" defer></script>
+  <script src="/assets/button.js" defer></script>
+  <script src="/assets/toast.js" defer></script>
+  <script src="/assets/tabs.js" defer></script>
+  <script src="/assets/progress.js" defer></script>
+  <script src="/assets/components/sakuga-button.js" defer></script>
+  <script src="/assets/components/sakuga-action.js" defer></script>
+  <script src="/assets/components/sakuga-select.js" defer></script>
+  <script src="/assets/components/sakuga-choice-row.js" defer></script>
+  <script src="/assets/components/sakuga-toggle.js" defer></script>
+  <script src="/assets/components/sakuga-checkbox.js" defer></script>
+  <script src="/assets/components/sakuga-slider.js" defer></script>
+  <script src="/assets/components/sakuga-input.js" defer></script>
+  <script src="/assets/components/sakuga-tabs.js" defer></script>
+  <script src="/assets/sakuga-feedback.js" defer></script>
+  <script src="/assets/phase-translation.js" defer></script>
+  <script src="/assets/reader.js" defer></script>
+  <script src="/assets/phase-voices.js" defer></script>
+  <script src="/assets/player.js" defer></script>
+  <script src="/assets/omni-batch.js" defer></script>
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

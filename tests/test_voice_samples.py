@@ -10,18 +10,18 @@ from pathlib import Path
 
 import pytest
 
-from story_audiobook.backend import Runner, UncertainError
-from story_audiobook.chat_client import ChatClient, ChatConfig, ChatError, ChatSchemaError, MAX_SCHEMA_ATTEMPTS
-from story_audiobook.importers import DraftChapter
-from story_audiobook.local_tts import Voice
-from story_audiobook.store import AnalysisSpan, Project
-from story_audiobook.voice_selection import (
+from story_audiobook.pipeline.backend import Runner, UncertainError
+from story_audiobook.chat.chat_client import ChatClient, ChatConfig, ChatError, ChatSchemaError, MAX_SCHEMA_ATTEMPTS
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.speech.local_tts import Voice
+from story_audiobook.projects.store import AnalysisSpan, Project
+from story_audiobook.pipeline.voice_selection import (
     has_uncertain_voice,
     propose_voices,
     representative_dialogue,
     voice_work_state,
 )
-from story_audiobook.workflow import voice_roles
+from story_audiobook.pipeline.workflow import voice_roles
 
 _CATALOG = [
     Voice('vi_an', 'An (Nữ miền Bắc)', 'vi-VN', description='gender=female; age=young; native_accent=northern; gentle'),
@@ -533,7 +533,7 @@ def test_deterministic_schema_failure_marks_failed_not_uncertain(tmp_path: Path,
 def test_runner_propose_voices_reuses_voice_selection_with_retry_uncertain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from story_audiobook.local_tts import TtsConfig
+    from story_audiobook.speech.local_tts import TtsConfig
 
     class _DummySession:
         def __init__(self, _config: TtsConfig) -> None:
@@ -548,7 +548,7 @@ def test_runner_propose_voices_reuses_voice_selection_with_retry_uncertain(
         def voices(self, _language: str) -> list[Voice]:
             return _CATALOG
 
-    monkeypatch.setattr('story_audiobook.backend.TtsSession', _DummySession)
+    monkeypatch.setattr('story_audiobook.pipeline.backend.TtsSession', _DummySession)
     model_dir = tmp_path / 'tts'
     model_dir.mkdir()
     (model_dir / 'tokens.txt').write_text('a 1\n', encoding='utf-8')

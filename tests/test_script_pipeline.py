@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
-from story_audiobook.backend import UncertainError
-from story_audiobook.chat_client import ChatConfig, ChatError, MAX_SCHEMA_ATTEMPTS
-from story_audiobook.importers import DraftChapter
-from story_audiobook.registry import internal_id, register_character, registry, resolve_id
-from story_audiobook.script_pipeline import prepare_chapter, validate_chapter, voice_role_for_span
-from story_audiobook.store import AnalysisSpan, Project
+from story_audiobook.pipeline.backend import UncertainError
+from story_audiobook.chat.chat_client import ChatConfig, ChatError, MAX_SCHEMA_ATTEMPTS
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.registry import internal_id, register_character, registry, resolve_id
+from story_audiobook.pipeline.script_pipeline import prepare_chapter, validate_chapter, voice_role_for_span
+from story_audiobook.projects.store import AnalysisSpan, Project
 
 
 class Endpoint:
@@ -142,7 +143,7 @@ def test_confirmed_descriptor_alias_survives_reopen_and_next_chapter(tmp_path, a
 
         endpoint = Endpoint(respond)
         assert prepare_chapter(project, project.chapters()[0], endpoint)
-        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation', 'reconcile']
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'reconcile', 'script_translation']
         assert resolve_id(project, 'red-haired boy') == sudou
     with Project(root) as project:
         def next_chapter(kind, payload):
@@ -183,20 +184,19 @@ def test_known_alias_does_not_allow_temp_merge_without_matching_identity_evidenc
             prepare_chapter(project, project.chapters()[0], endpoint)
         assert failure.value.code == ('evidence' if fault == 'missing_descriptor' else
                                       'identity' if fault == 'rename' else 'alias')
-        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation', 'reconcile']
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'reconcile']
         assert resolve_id(project, 'red-haired boy') is None
         assert len(registry(project)) == 2
         assert project.status(1, 'reconcile', 'vi') == 'failed'
 
 
 @pytest.mark.parametrize('fault', [None, 'shared_name', 'stale_scan', 'invalid_quote', 'wrong_target', 'missing_descriptor'])
-def test_temp_short_name_uses_verified_chapter_two_prescan_without_guessing(tmp_path, fault):
-    from pathlib import Path
-    from story_audiobook.importers import load_epub
-    from story_audiobook.volume_prescan import prescan_volume
-    from test_volume_prescan import Endpoint as ScanEndpoint, _row, _povs
+def test_temp_short_name_uses_verified_chapter_two_prescan_without_guessing(tmp_path: Path, fault: str | None) -> None:
+    from story_audiobook.projects.importers import load_epub
+    from story_audiobook.projects.volume_prescan import prescan_volume
+    from test_volume_prescan import Endpoint as ScanEndpoint, _povs, _row, build_chapter_two_epub
 
-    source = Path(__file__).resolve().parents[1] / 'example' / 'v1.epub'
+    source = build_chapter_two_epub(tmp_path)
     chapter_two = next(row for row in load_epub(source)[0] if row.title.startswith('Chapter 2:'))
     quote = 'My name’s Hirata Yousuke.'
     assert quote in chapter_two.text
@@ -243,7 +243,9 @@ def test_temp_short_name_uses_verified_chapter_two_prescan_without_guessing(tmp_
             blocked = Endpoint(lambda *_: pytest.fail('Must reuse paid output'))
             assert prepare_chapter(project, project.chapters()[1], blocked)
             assert not blocked.calls
-        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation', 'reconcile']
+        assert [kind for kind, _, _ in endpoint.calls] == (
+            ['script', 'reconcile'] if fault else ['script', 'reconcile', 'script_translation']
+        )
 
 
 def test_temp_promotion_and_gendered_fallback_never_create_descriptor_rows(tmp_path):
@@ -272,7 +274,7 @@ def test_temp_promotion_and_gendered_fallback_never_create_descriptor_rows(tmp_p
 
         endpoint = Endpoint(respond)
         assert prepare_chapter(project, project.chapters()[0], endpoint)
-        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation', 'reconcile']
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'reconcile', 'script_translation']
         roster = registry(project)
         assert len(roster) == 1 and roster[0]['canonical_name'] == 'Alice'
         assert roster[0]['traits'] == 'Alice'
@@ -539,8 +541,11 @@ def test_evidence_repair_at_prepare_seam_only_edits_failed_evidence(tmp_path, co
 
         chat = Endpoint(respond)
         assert prepare_chapter(project, project.chapters()[0], chat)
-        assert [kind for kind, _, _ in chat.calls] == ['script', 'script', 'script_translation'] + (
-            ['reconcile'] if collection == 'temp_entities' else [])
+        assert [kind for kind, _, _ in chat.calls] == (
+            ['script', 'script', 'reconcile', 'script_translation']
+            if collection == 'temp_entities'
+            else ['script', 'script', 'script_translation']
+        )
         saved = json.loads(project.db.execute('SELECT result FROM script_chunks WHERE unit=0').fetchone()[0])
         assert saved['segments'][0]['text_vi'] == 'Cô ấy chờ đợi.'
         assert saved['segments'][0]['addressee_id'] is None
@@ -707,7 +712,7 @@ def test_paraphrased_temp_descriptions_recover_in_one_bounded_repair(tmp_path):
 
         chat = Endpoint(respond)
         assert prepare_chapter(project, project.chapters()[0], chat)
-        assert [kind for kind, _, _ in chat.calls] == ['script', 'script', 'script_translation', 'reconcile']
+        assert [kind for kind, _, _ in chat.calls] == ['script', 'script', 'reconcile', 'script_translation']
         saved = json.loads(project.db.execute('SELECT result FROM script_chunks WHERE unit=0').fetchone()[0])
         assert [row['description'] for row in saved['temp_entities']] == ['younger lady', 'astonished student']
 
@@ -790,7 +795,10 @@ def test_uncertain_receipts_require_exact_approval_and_resume_completed_work(tmp
         assert not chat.calls
         assert prepare_chapter(project, project.chapters()[0], chat, retry_uncertain={key})
         assert [kind for kind, _, _ in chat.calls] == (
-            ['script', 'script_translation', 'reconcile'] if uncertain_kind == 'script' else ['reconcile'])
+            ['script', 'reconcile', 'script_translation']
+            if uncertain_kind == 'script'
+            else ['reconcile', 'script_translation']
+        )
 
 
 def test_pause_resume_sends_whole_chapter_once(tmp_path):
@@ -1049,7 +1057,7 @@ def test_compact_script_persists_complete_translation_and_reconciles_real_ids(tm
         assert stored['segments'][1]['speaker_id'] == alice
         assert stored['segments'][1]['addressee_id'] == bob
         assert stored['segments'][0]['emotion'] == 'neutral'
-        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation', 'reconcile']
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'reconcile', 'script_translation']
 
 
 @pytest.mark.parametrize('fault,code', [
@@ -1074,7 +1082,8 @@ def test_compact_invalid_semantics_never_persist_translation(tmp_path, fault, co
             assert kind == 'script'
             if 'allowed_fields' in payload:
                 return {'patches': []}
-            rows = [{'first': sid, 'last': sid, 'type': 'dialogue', 'speaker_id': 'n', 'text_vi': 'Bản dịch.'}
+            alice_code = next(row['id'] for row in payload['registry'] if row['canonical_name'] == 'Alice')
+            rows = [{'first': sid, 'last': sid, 'type': 'dialogue', 'speaker_id': alice_code, 'text_vi': 'Bản dịch.'}
                     for sid in (1, 2)]
             result = {'segments': rows, 'temp_entities': []}
             if fault == 'missing':
@@ -1122,6 +1131,10 @@ def test_legacy_full_receipt_resumes_without_codebook_or_resending_paid_chunk(tm
         with project.db:
             bob = register_character(project, 'Bob', gender='male')
         def legacy_reply(kind, payload):
+            if kind == 'reconcile':
+                code = next(row['id'] for row in payload['registry'] if row['canonical_name'] == 'Bob')
+                return {'mappings': [_mapping('TEMP_BOY', 'merge', code, gender='male',
+                    evidence=['The red-haired boy was Bob.'])]}
             assert kind == 'script'
             return _script(payload, [_segment(speaker='TEMP_BOY', kind='dialogue', listener=bob)], [
                 _entity('TEMP_BOY', 'red-haired boy', 'The red-haired boy was Bob.', gender='male')])
@@ -1133,10 +1146,17 @@ def test_legacy_full_receipt_resumes_without_codebook_or_resending_paid_chunk(tm
         assert not prepare_chapter(project, project.chapters()[0], Endpoint(
             legacy_reply, translate=paid_translation), pause=lambda: paused)
         receipt = project.db.execute('SELECT fingerprint,result FROM script_chunks WHERE unit=0').fetchone()
-        assert json.loads(receipt[1])['segments'][0]['addressee_id'] == bob
+        saved = json.loads(receipt[1])
+        saved['segments'][0]['speaker_id'] = 'TEMP_BOY'
+        assert saved['segments'][0]['addressee_id'] == bob
         with project.db:
-            project.db.execute('DELETE FROM script_chunks WHERE unit < -1')
-            project.db.execute("DELETE FROM work WHERE kind='script_translation' OR (kind='script' AND unit < 0)")
+            project.db.execute(
+                "UPDATE script_chunks SET result=? WHERE unit=0",
+                (json.dumps(saved, ensure_ascii=False),),
+            )
+            project.db.execute('DELETE FROM script_chunks WHERE unit < 0')
+            project.db.execute("DELETE FROM work WHERE kind!='script'")
+            project.db.execute("UPDATE chapter_runs SET state='pending'")
         with project.db:
             register_character(project, 'Alice')
     with Project(root) as project:
@@ -1168,7 +1188,7 @@ def test_translation_failure_resumes_confirmed_metadata_without_resending_segmen
         with pytest.raises(UncertainError if uncertain else ChatError):
             prepare_chapter(project, project.chapters()[0], endpoint)
         assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation']
-        assert not project.spans(1, 'vi')
+        assert all(span.translation is None for span in project.spans(1, 'vi'))
         metadata = project.db.execute('SELECT result FROM script_chunks WHERE unit=-2').fetchone()[0]
         assert all('text_vi' not in row for row in json.loads(metadata)['segments'])
         keys = {tuple(row) for row in project.db.execute(
@@ -1211,13 +1231,13 @@ def test_translation_response_cannot_change_confirmed_metadata_or_segment_ids(tm
             prepare_chapter(project, project.chapters()[0], endpoint)
         assert [kind for kind, _, _ in endpoint.calls].count('script') == 1
         assert all(kind == 'script_translation' for kind, _, _ in endpoint.calls[1:])
-        assert not project.spans(1, 'vi')
+        assert all(span.translation is None for span in project.spans(1, 'vi'))
         assert project.status(1, 'translate', 'vi') != 'done'
 
 
 @pytest.mark.parametrize('resume', [False, True])
 def test_sentence_translations_merge_into_confirmed_segments_without_paid_replay(tmp_path, monkeypatch, resume):
-    from story_audiobook import script_pipeline
+    from story_audiobook.pipeline import script_pipeline
 
     root = tmp_path / 'book'
     translations = ['Một.\n\n', 'Hai.', 'Ba.', ' Bốn.']
@@ -1238,7 +1258,7 @@ def test_sentence_translations_merge_into_confirmed_segments_without_paid_replay
             with pytest.raises(ValueError, match='Old segment-only'):
                 prepare_chapter(project, project.chapters()[0], endpoint)
             monkeypatch.setattr(script_pipeline, '_translated_result', parse)
-            assert not project.spans(1, 'vi')
+            assert all(span.translation is None for span in project.spans(1, 'vi'))
         else:
             assert prepare_chapter(project, project.chapters()[0], endpoint)
         assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation']
@@ -1281,7 +1301,7 @@ def test_invalid_sentence_translation_coverage_is_not_guessed_or_persisted(tmp_p
         with pytest.raises(ValueError):
             prepare_chapter(project, project.chapters()[0], endpoint)
         assert [kind for kind, _, _ in endpoint.calls] == ['script', 'script_translation']
-        assert not project.spans(1, 'vi')
+        assert all(span.translation is None for span in project.spans(1, 'vi'))
         assert project.status(1, 'translate', 'vi') != 'done'
 
 
@@ -1500,7 +1520,7 @@ def test_invalid_concrete_pov_does_not_become_a_legitimate_unresolved_narrator(t
 
 
 def test_prescanned_third_person_inner_thought_and_saved_metadata_recovery(tmp_path):
-    from story_audiobook.script_pipeline import _reconciliation
+    from story_audiobook.pipeline.script_pipeline import _reconciliation
 
     with Project(tmp_path / 'book', create=True) as project:
         text = 'Alice thought carefully. Bob spoke softly.'

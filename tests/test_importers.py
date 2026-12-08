@@ -8,7 +8,7 @@ import zipfile
 import pytest
 from pypdf import PdfReader, PdfWriter
 
-from story_audiobook.importers import DraftChapter, load_story, split_txt
+from story_audiobook.projects.importers import DraftChapter, load_story, split_txt
 
 
 def _write_epub(path: Path, entries: list[tuple[str, bytes]]) -> None:
@@ -383,7 +383,7 @@ def test_pdf_rejects_encrypted_malformed_and_textless_files(tmp_path: Path) -> N
 def test_epub_enforces_total_budget_across_nav_documents_and_dedups_nav(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from story_audiobook import importers
+    from story_audiobook.projects import importers
 
     container_xml = (
         b'<?xml version="1.0" encoding="utf-8"?>'

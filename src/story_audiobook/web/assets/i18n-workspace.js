@@ -1,0 +1,234 @@
+"use strict";
+
+/*
+ * StoryAudiobook Studio i18n Catalog — Workspace, Chapters, Phases & Project CRUD (assets/i18n-workspace.js)
+ *
+ * Canonical Vietnamese gettext-style source templates mapped to English translations.
+ * Registered into window.StudioI18n via StudioI18n.register().
+ */
+(() => {
+  const globalObj = typeof window !== "undefined" ? window : globalThis;
+  const i18n = globalObj && globalObj.StudioI18n;
+  if (!i18n || typeof i18n.register !== "function") return;
+
+  i18n.register({
+    // Phase short labels, panel titles, status badges, units & progress labels
+    "Phân tích": "Analyze",
+    "Dịch": "Translate",
+    "Gán giọng": { one: "Assign voice", other: "Assign voices" },
+    "Tạo audio": "Audio",
+    "Ghép": "Merge",
+
+    "1. Phân tích": "1. Analyze",
+    "2. Dịch": "2. Translate",
+    "3. Gán giọng": "3. Assign voices",
+    "4. Tạo audio": "4. Synthesize audio",
+    "5. Ghép audio": "5. Merge audio",
+
+    "Đã xong": "Done",
+    "Đang chạy": "Running",
+    "Đang dở": "In progress",
+    "Chờ xác nhận": "Needs review",
+    "Bị chặn": "Blocked",
+    "Chờ chạy": "Pending",
+    "Đang chờ nền": "Waiting",
+    "Chờ bước trước": "Waiting on prior step",
+
+    "chương": "chapters",
+    "vai": "roles",
+    "tệp gộp": "merged files",
+    "mục": "items",
+
+    "{done}/{total} chương": {
+      one: "{done}/{total} chapter",
+      other: "{done}/{total} chapters",
+    },
+    "{done}/{total} vai": {
+      one: "{done}/{total} role",
+      other: "{done}/{total} roles",
+    },
+    "{done}/{total} tệp gộp": {
+      one: "{done}/{total} merged file",
+      other: "{done}/{total} merged files",
+    },
+    "{done}/{total} mục": {
+      one: "{done}/{total} item",
+      other: "{done}/{total} items",
+    },
+
+    "Tiến trình 5 bước": "5-step progress",
+    "Tiến độ bước 1: Phân tích": "Step 1 progress: Analyze",
+    "Tiến độ bước 2: Dịch kịch bản": "Step 2 progress: Translate script",
+    "Tiến độ bước 3: Gán giọng đọc": "Step 3 progress: Assign voices",
+    "Tiến độ bước 4: Tạo audio chương": "Step 4 progress: Synthesize chapter audio",
+    "Tiến độ bước 5: Ghép và xuất MP3": "Step 5 progress: Merge & export MP3",
+    "Tiến độ bước {label}": "Step progress: {label}",
+    "Hoàn tất ✓": "Done ✓",
+
+    "{label} — {badge}": "{label} — {badge}",
+    "{label} — {badge} ({done}/{total})": "{label} — {badge} ({done}/{total})",
+
+    // Default AI consent & cost notices (shared constants)
+    "Văn bản các chương đã chọn sẽ được gửi tới máy chủ AI ở các bước có dùng AI (1. Phân tích, 2. Dịch, và tuỳ chọn 3. Gán giọng bằng AI). Các bước 4. Tạo audio và 5. Ghép audio chạy hoàn toàn cục bộ trên máy.":
+      "Text from the selected chapters will be sent to the AI server for AI-powered steps (1. Analyze, 2. Translate, and optionally 3. AI voice assignment). Steps 4. Synthesize audio and 5. Merge audio run entirely locally on your machine.",
+    "Các yêu cầu gửi tới máy chủ AI có thể phát sinh chi phí theo biểu giá nhà cung cấp của bạn.":
+      "Requests sent to the AI server may incur charges according to your provider's pricing.",
+
+    // Word counts, scope & run labels
+    "{count}k từ": "{count}k words",
+    "{count} từ": {
+      one: "{count} word",
+      other: "{count} words",
+    },
+    "Tất cả ({count} tập)": {
+      one: "All ({count} volume)",
+      other: "All ({count} volumes)",
+    },
+    "Toàn bộ truyện": "Entire book",
+    "Tập {id}: {title}": "Volume {id}: {title}",
+    "Tập {id}": "Volume {id}",
+    "chính": "main",
+    "đang mở": "active",
+    "Bản #{number} ({tags})": "Run #{number} ({tags})",
+    "Bản #{number}": "Run #{number}",
+
+    // HTTP & upload hints
+    "Yêu cầu thất bại (HTTP {status}).": "Request failed (HTTP {status}).",
+    "Hỗ trợ .epub và .pdf có lớp văn bản (tối đa {mb} MB).":
+      "Supports .epub and text-based .pdf (up to {mb} MB).",
+    "Không thể tải lại dự án.": "Could not reload project.",
+
+    // Project rail, context menu, rename & delete dialogs
+    "Tùy chọn dự án": "Project options",
+    "Đổi tên": "Rename",
+    "Xóa dự án": "Delete project",
+    "Dự án đang chạy tác vụ nền.": "This project has a background task running.",
+    "{title} — Đang mở (bấm để tải lại)": "{title} — Open (click to reload)",
+    "Dự án đang chạy tác vụ nền. Hãy tạm dừng hoặc đợi hoàn tất trước khi đổi tên.":
+      "This project has a background task running. Pause it or wait for it to finish before renaming.",
+    "Dự án đang chạy tác vụ nền. Hãy đợi hoàn tất hoặc tạm dừng trước khi đổi tên.":
+      "This project has a background task running. Wait for it to finish or pause it before renaming.",
+    "Tên dự án không được để trống.": "Project name cannot be empty.",
+    'Đã đổi tên dự án thành "{title}".': 'Renamed project to "{title}".',
+    "Không thể đổi tên dự án.": "Could not rename project.",
+    "Dự án đang chạy tác vụ nền. Hãy tạm dừng hoặc đợi hoàn tất trước khi xóa.":
+      "This project has a background task running. Pause it or wait for it to finish before deleting.",
+    "Dự án đang chạy tác vụ nền. Hãy đợi hoàn tất hoặc tạm dừng trước khi xóa.":
+      "This project has a background task running. Wait for it to finish or pause it before deleting.",
+    'Đã xóa dự án "{title}".': 'Deleted project "{title}".',
+    "Không thể xóa dự án.": "Could not delete project.",
+
+    // Chapter list, metadata, inclusion controls & reader header
+    "Chương {index}": "Chapter {index}",
+    "Chương {index}: {title}": "Chapter {index}: {title}",
+    "{project} - Tập {volume} Chương {chapter}": "{project} - Volume {volume} Chapter {chapter}",
+    "MP3 sẵn sàng": "MP3 ready",
+    "Trong MP3 gộp": "In merged MP3",
+    "Đã dịch": "Translated",
+    "Đã bỏ qua": "Skipped",
+    "Bỏ qua chương": "Skip chapter",
+    "Đưa vào lại": "Include again",
+    "Đưa vào lại Chương {index}: {title}": "Include Chapter {index} again: {title}",
+    "Bỏ qua Chương {index}: {title}": "Skip Chapter {index}: {title}",
+    "Dự án đang chạy tác vụ nền — hãy tạm dừng hoặc đợi hoàn tất trước khi thay đổi chương.":
+      "This project has a background task running — pause it or wait for it to finish before changing chapters.",
+    "Dự án đang chạy tác vụ nền. Hãy tạm dừng hoặc đợi hoàn tất trước khi thay đổi chương.":
+      "This project has a background task running. Pause it or wait for it to finish before changing chapters.",
+    'Đã đưa "{title}" vào lại danh sách xử lý.': 'Restored "{title}" to the processing list.',
+    'Đã bỏ qua "{title}" khỏi phạm vi xử lý.': 'Skipped "{title}" from the processing scope.',
+    "Đã đưa chương #{id} vào lại danh sách xử lý.": "Restored chapter #{id} to the processing list.",
+    "Đã bỏ qua chương #{id} khỏi phạm vi xử lý.": "Skipped chapter #{id} from the processing scope.",
+    "Không thể cập nhật trạng thái chương.": "Could not update chapter status.",
+    "Cần kiểm tra": "Needs review",
+    "Chọn hoặc tạo dự án để xem danh sách chương.": "Select or create a project to view its chapters.",
+    "Chưa có chương nào trong phạm vi này.": "No chapters in this scope yet.",
+    "Nhập tệp EPUB hoặc PDF cục bộ để bắt đầu.": "Import a local EPUB or PDF file to get started.",
+    "Bấm để hiện tùy chọn bỏ qua hoặc đưa chương vào lại":
+      "Click to show skip or restore options for this chapter",
+
+    // Phase panel actions, reruns & pausing/blocker status
+    "Đang chờ hoàn tất điểm an toàn để tạm dừng…": "Waiting for a safe checkpoint to pause…",
+    "Chưa có dữ liệu trạng thái cho bước này.": "No status data for this step yet.",
+    "Đang xử lý bước này…": "Processing this step…",
+    "Chạy bước này": "Run this step",
+    "Đang tạm dừng…": "Pausing…",
+    "Tạm dừng": "Pause",
+    "Sửa người nói": "Fix speakers",
+    "Mở Cài đặt": "Open Settings",
+    "Xác nhận gửi lại": "Confirm resend",
+    "Chạy lại {heading}": "Rerun {heading}",
+    "{label} (cần tạo lại MP3 từng chương trước)": "{label} (regenerate chapter MP3s first)",
+    "{label} (giữ nguyên giọng đã gán ở các tập trước, chỉ gán vai mới)":
+      "{label} (keeps voices from earlier volumes, assigns only new roles)",
+
+    // Output pane primary action, costs, folder button, merged audio & job status box
+    "Bắt đầu": "Start",
+    "Tiếp tục": "Continue",
+    "Đã hoàn tất": "Completed",
+    "Chọn hoặc tạo dự án để tự động chạy 5 bước.": "Select or create a project to auto-run all 5 steps.",
+    "Chọn hoặc tạo dự án để chạy từng bước một.": "Select or create a project to run one step at a time.",
+    "Đang chạy bước {label} ở Tập {volume}…": "Running {label} in Volume {volume}…",
+    "Đang chạy bước {label}…": "Running {label}…",
+    "Đang xử lý nền ở Tập {volume}…": "Running in background for Volume {volume}…",
+    "Đang xử lý nền…": "Running in background…",
+    "Dự án chưa hỗ trợ chạy quy trình 5 bước trên Studio web.":
+      "This project does not support the 5-step pipeline in Web Studio.",
+    "Đã hoàn tất cả 5 bước trong phạm vi hiện tại.": "All 5 steps are completed for the current scope.",
+    "bước {index}. {label}": "step {index}. {label}",
+    "Bước {index} đã xong · {detail}": "Step {index} done · {detail}",
+    "Cần sửa người nói trước khi tiếp tục {step}.": "Fix speakers before continuing {step}.",
+    "Thiếu cấu hình để chạy {step}.": "Missing configuration to run {step}.",
+    "Có yêu cầu AI chưa rõ kết quả ở {step}.": "An AI request has an uncertain outcome in {step}.",
+    "Chưa đủ điều kiện để chạy {step}.": "Prerequisites not met to run {step}.",
+    "Đã bật chế độ tự động · Chạy tiếp từ {step} tới bước 5 (có thể dùng AI)":
+      "Auto on · Continue from {step} through step 5 (may use AI)",
+    "Đã bật chế độ tự động · Chạy tiếp từ {step} tới bước 5 (cục bộ, 0 phí AI)":
+      "Auto on · Continue from {step} through step 5 (local, 0 AI cost)",
+    "Đã bật chế độ tự động · Tự động chạy 5 bước từ {step} tới Ghép MP3 (có thể dùng AI)":
+      "Auto on · Auto-run 5 steps from {step} to Merge MP3 (may use AI)",
+    "Đã bật chế độ tự động · Tự động chạy 5 bước từ {step} tới Ghép MP3 (cục bộ, 0 phí AI)":
+      "Auto on · Auto-run 5 steps from {step} to Merge MP3 (local, 0 AI cost)",
+    "Đã tắt chế độ tự động · Chạy riêng {step} (có thể dùng AI)": "Auto off · Run {step} only (may use AI)",
+    "Đã tắt chế độ tự động · Chạy riêng {step} (cục bộ, 0 phí AI)": "Auto off · Run {step} only (local, 0 AI cost)",
+
+    "Chọn dự án có tệp MP3 để mở thư mục cục bộ.": "Select a project with MP3 files to open its local folder.",
+    "Mở thư mục MP3 cục bộ (chưa chọn dự án)": "Open local MP3 folder (no project selected)",
+    "Mở thư mục MP3 cục bộ của dự án hiện tại ({count} tệp MP3)": {
+      one: "Open local MP3 folder for the current project ({count} MP3 file)",
+      other: "Open local MP3 folder for the current project ({count} MP3 files)",
+    },
+    "Mở thư mục MP3 cục bộ của dự án hiện tại": "Open local MP3 folder for the current project",
+    "Dự án chưa có tệp MP3 nào. Hoàn tất bước 4 (Tạo audio) để tạo MP3.":
+      "This project has no MP3 files yet. Complete step 4 (Synthesize audio) to generate MP3s.",
+    "Mở thư mục MP3 cục bộ (chưa có tệp MP3)": "Open local MP3 folder (no MP3 files yet)",
+
+    "Giọng đọc": "Voices",
+    "Giọng đọc · {name}": "Voices · {name}",
+    "Chọn hoặc tạo dự án để xem danh sách giọng đọc.": "Select or create a project to view voices.",
+    "Nghe MP3 gộp ({scope})": "Play merged MP3 ({scope})",
+    "MP3 gộp · {scope}": "Merged MP3 · {scope}",
+    "Chưa có tệp MP3 gộp hiện hành cho phạm vi này.": "No current merged MP3 file for this scope.",
+
+    "Đang chạy nền…": "Running in background…",
+    "Có yêu cầu AI chưa rõ kết quả cần xác nhận trước khi gửi lại.":
+      "An AI request has an uncertain outcome and needs confirmation before retrying.",
+    "Có {count} đoạn thoại gắn SYS_NARRATOR tại {chapter}.": {
+      one: "{count} dialogue line is assigned to SYS_NARRATOR in {chapter}.",
+      other: "{count} dialogue lines are assigned to SYS_NARRATOR in {chapter}.",
+    },
+    "Thiếu cấu hình để tiếp tục.": "Missing configuration to continue.",
+
+    // Voices sidebar
+    "Chưa gán giọng": "No voice assigned",
+    "Chưa rõ": "Unknown",
+    "Khác mô hình ({label})": "Different model ({label})",
+    "Ngoài danh mục ({label})": "Not in catalog ({label})",
+    "Nam": "Male",
+    "Nữ": "Female",
+    "Chưa có nhân vật. Chạy bước 1 (Phân tích) để nhận diện nhân vật.":
+      "No characters yet. Run step 1 (Analyze) to detect characters.",
+    "Đổi giọng": "Change voice",
+    "Đổi giọng cho {name}": "Change voice for {name}",
+    "Gán giọng cho {name}": "Assign voice for {name}",
+  });
+})();

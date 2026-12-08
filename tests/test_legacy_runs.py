@@ -5,13 +5,13 @@ import shutil
 
 import pytest
 
-from story_audiobook import legacy_runs, volume_runs
-from story_audiobook.backend import UncertainError
-from story_audiobook.chat_client import ChatConfig
-from story_audiobook.importers import DraftChapter
-from story_audiobook.legacy_runs import adopted_paths, discover_legacy, import_legacy, import_warnings
-from story_audiobook.store import AnalysisSpan, Project
-from story_audiobook.script_pipeline import prepare_chapter, validate_chapter
+from story_audiobook.projects import legacy_runs, volume_runs
+from story_audiobook.pipeline.backend import UncertainError
+from story_audiobook.chat.chat_client import ChatConfig
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.legacy_runs import adopted_paths, discover_legacy, import_legacy, import_warnings
+from story_audiobook.projects.store import AnalysisSpan, Project
+from story_audiobook.pipeline.script_pipeline import prepare_chapter, validate_chapter
 
 
 def old_run(tmp: Path, number: int, *, content: bytes = b'fixture EPUB') -> Path:
@@ -115,7 +115,7 @@ def test_named_copy_keeps_independent_runs_and_user_selected_main(tmp_path):
 
 
 def test_uncertain_checkpoint_blocks_after_id_remap(tmp_path):
-    from story_audiobook.voice_selection import has_uncertain_voice
+    from story_audiobook.pipeline.voice_selection import has_uncertain_voice
 
     first, second = old_run(tmp_path, 1), old_run(tmp_path, 9)
     with Project(second) as p:

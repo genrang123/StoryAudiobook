@@ -3,9 +3,9 @@ import json
 
 import pytest
 
-from story_audiobook.chat_client import ChatSchemaError, _schema_mismatch
-from story_audiobook.script_pipeline import _SCRIPT_SCHEMA, _RECONCILE_SCHEMA
-from story_audiobook.script_wire import ScriptValidationError, ScriptWire, script_schema
+from story_audiobook.chat.chat_client import ChatSchemaError, _schema_mismatch
+from story_audiobook.pipeline.script_pipeline import _SCRIPT_SCHEMA, _RECONCILE_SCHEMA
+from story_audiobook.pipeline.script_wire import ScriptValidationError, ScriptWire, script_schema
 
 
 ALICE = 'char_' + '1' * 32

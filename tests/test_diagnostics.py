@@ -4,11 +4,11 @@ from time import monotonic
 
 import pytest
 
-from story_audiobook.backend import Runner, UncertainError
-from story_audiobook.chat_client import ChatConfig, ChatError, ChatSchemaError, RequestCapture
-from story_audiobook.diagnostics import record_failure
-from story_audiobook.importers import DraftChapter
-from story_audiobook.store import Project
+from story_audiobook.pipeline.backend import Runner, UncertainError
+from story_audiobook.chat.chat_client import ChatConfig, ChatError, ChatSchemaError, RequestCapture
+from story_audiobook.chat.diagnostics import record_failure
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.store import Project
 
 
 def test_transport_metadata_filters_untrusted_strings_and_invalid_numbers(tmp_path):
@@ -178,7 +178,7 @@ def test_reconcile_request_preserves_uncertain_receipt_and_hides_unknown_chat_me
         record_failure(project.root, failure.value, stage='prepare')
         with pytest.raises(UncertainError):
             runner.run('analyze', '', 1, chat=endpoint)
-        assert [kind for kind, _ in endpoint.calls] == ['script', 'script_translation', 'reconcile']
+        assert [kind for kind, _ in endpoint.calls] == ['script', 'reconcile']
         row, = [row for row in _records(project.root) if row['stage'] == 'reconcile']
         assert (row['stage'], row['chapter'], row['unit'], row['offset']) == ('reconcile', 1, 0, 0)
         assert row['uncertain'] is True and row['reason'] == 'Chat request failed'
@@ -192,6 +192,7 @@ def test_reconcile_request_preserves_uncertain_receipt_and_hides_unknown_chat_me
         runner.run('analyze', '', 1, chat=resumed, retry_uncertain=True)
         assert [kind for kind, _ in resumed.calls] == ['reconcile']
         assert project.status(1, 'reconcile', 'vi') == 'done'
+        runner.run('translate', 'vi', 1, chat=resumed)
         assert project.status(1, 'translate', 'vi') == 'done'
 
 
@@ -366,8 +367,9 @@ def test_invalid_translation_logs_separate_stage_without_leaking_paid_text(tmp_p
     endpoint = Endpoint(lambda payload, kind: _script(payload), translate=translate)
     with Project(tmp_path / 'book', create=True) as project:
         _import(project, secret)
+        Runner(project).run('analyze', '', 1, chat=endpoint)
         with pytest.raises((ChatError, ValueError)) as failure:
-            Runner(project).run('analyze', '', 1, chat=endpoint)
+            Runner(project).run('translate', 'vi', 1, chat=endpoint)
         record_failure(project.root, failure.value, stage='prepare')
         rows = [row for row in _records(project.root) if row['stage'] == 'script_translation']
         assert len(rows) == 1

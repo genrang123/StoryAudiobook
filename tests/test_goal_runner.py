@@ -6,13 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from story_audiobook import local_tts
-from story_audiobook.backend import Runner, UncertainError
-from story_audiobook.chat_client import ChatConfig, ChatError, ChatSchemaError
-from story_audiobook.importers import DraftChapter
-from story_audiobook.address_rules import set_listener
-from story_audiobook.registry import internal_id, register_character
-from story_audiobook.store import Project
+from story_audiobook.speech import local_tts
+from story_audiobook.pipeline.backend import Runner, UncertainError
+from story_audiobook.chat.chat_client import ChatConfig, ChatError, ChatSchemaError
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.address_rules import set_listener
+from story_audiobook.projects.registry import internal_id, register_character
+from story_audiobook.projects.store import Project
 
 
 class _Endpoint:
@@ -133,9 +133,12 @@ def test_script_accepts_last_bounded_retry_and_finishes_all_text_passes(tmp_path
         runner = Runner(project)
         runner.analyze_chapters([chapter], endpoint)
         assert attempts == 4
-        assert [kind for _, _, _, kind in endpoint.calls] == ['script'] * 4 + ['script_translation']
+        assert [kind for _, _, _, kind in endpoint.calls] == ['script'] * 4
         assert project.status(chapter.id, 'analyze', '') == 'done'
         assert project.status(chapter.id, 'scene', '') == 'done'
+        assert project.status(chapter.id, 'translate', 'vi') != 'done'
+        runner.run('translate', 'vi', chapter.id, chat=endpoint)
+        assert [kind for _, _, _, kind in endpoint.calls] == ['script'] * 4 + ['script_translation']
         assert project.status(chapter.id, 'translate', 'vi') == 'done'
         assert project.spans(chapter.id, 'vi')[0].translation == 'Xin chào thế giới.'
         runner.run('translate', 'vi', chapter.id, chat=endpoint)
@@ -170,7 +173,8 @@ def test_invalid_metadata_never_sends_translation(tmp_path: Path, goal: bool, fa
         endpoint = _Endpoint(respond, max_calls=4)
         with pytest.raises((ChatError, ValueError)):
             Runner(project).run('analyze', '', 1, chat=endpoint)
-        assert len(endpoint.calls) == (4 if fault == 'schema' else 1)
+        assert len(endpoint.calls) == (4 if fault in {'schema', 'citation'} else 1)
+        assert all(kind == 'script' for _, _, _, kind in endpoint.calls)
         assert project.status(1, 'analyze', '') == 'failed'
         assert project.status(1, 'translate', 'vi') != 'done'
         assert project.spans(1, 'vi') == []
@@ -193,7 +197,7 @@ def test_output_token_limit_stops_without_resending_payload(tmp_path, goal, stag
         with pytest.raises(ValueError, match='giới hạn đầu ra'):
             Runner(project).run('analyze', '', 1, chat=endpoint)
         assert [kind for _, _, _, kind in endpoint.calls] == (
-            ['script'] if stage == 'script' else ['script', 'script_translation', 'reconcile'])
+            ['script'] if stage == 'script' else ['script', 'reconcile'])
         assert project.status(1, stage, 'vi') == 'failed'
         assert project.status(1, 'translate', 'vi') != 'done'
 
@@ -225,12 +229,13 @@ def test_reconcile_failure_is_bounded_and_resume_does_not_repay_script(tmp_path:
         runner = Runner(project)
         with pytest.raises(ChatError):
             runner.run('analyze', '', 1, chat=endpoint)
-        assert [kind for _, _, _, kind in endpoint.calls] == ['script', 'script_translation', 'reconcile']
+        assert [kind for _, _, _, kind in endpoint.calls] == ['script', 'reconcile']
         assert project.status(1, 'translate', 'vi') != 'done'
-        assert project.spans(1, 'vi')[0].translation == 'Xin chào thế giới.'
-        resumed = _Endpoint(_valid_reply, max_calls=1)
+        resumed = _Endpoint(_valid_reply, max_calls=2)
         runner.run('analyze', '', 1, chat=resumed)
         assert [kind for _, _, _, kind in resumed.calls] == ['reconcile']
+        runner.run('translate', 'vi', 1, chat=resumed)
+        assert [kind for _, _, _, kind in resumed.calls] == ['reconcile', 'script_translation']
         assert project.status(1, 'translate', 'vi') == 'done'
 
 
@@ -270,13 +275,14 @@ def test_script_restart_preserves_manual_speaker_listener_translation_and_saved_
             project.db.execute("UPDATE work SET state='pending',fingerprint='' WHERE chapter=1")
             project.db.execute('DELETE FROM script_chunks WHERE chapter=1')
         runner.run('analyze', '', 1, chat=endpoint)
+        runner.run('translate', 'vi', 1, chat=endpoint)
         saved = project.spans(1, 'vi')[1]
         assert saved.id == protected.id and saved.manual is True
         assert saved.character_id == bob_id and saved.speaker_id == bob
         assert (saved.addressee_kind, saved.addressee_id, saved.addressee_manual) == ('character', carol_id, True)
         assert saved.translation == 'Đợi ngay tại đây!' and saved.stale is False
         assert project.voice_assignments('vi', 'kokoro') == voices
-        assert [kind for _, _, _, kind in endpoint.calls] == ['script', 'script_translation'] * 2
+        assert [kind for _, _, _, kind in endpoint.calls] == ['script', 'script', 'script_translation']
 
 
 def test_script_refusal_uncertain_receipt_and_pause(tmp_path: Path) -> None:
@@ -367,7 +373,7 @@ def test_goal_propose_voices_retries_used_roles_and_supports_cancellation(
 
         Runner(project).run('analyze', '', 1, chat=_Endpoint(prepare))
         tts = _tts_config(tmp_path)
-        monkeypatch.setattr('story_audiobook.backend.TtsSession', _DummyTtsSession)
+        monkeypatch.setattr('story_audiobook.pipeline.backend.TtsSession', _DummyTtsSession)
         attempts = 0
 
         def respond(instruction: str, payload: dict, schema: dict, kind: str) -> dict:
@@ -438,8 +444,8 @@ def test_audio_repairs_invalid_id_locally_with_fixed_role_and_warning(
             raise AssertionError('Rendering must not repair scripts over the network')
 
         monkeypatch.setattr(_DummyTtsSession, 'synthesize', synthesize, raising=False)
-        monkeypatch.setattr('story_audiobook.backend.TtsSession', _DummyTtsSession)
-        monkeypatch.setattr('story_audiobook.backend.encode_chapter', encode)
+        monkeypatch.setattr('story_audiobook.pipeline.backend.TtsSession', _DummyTtsSession)
+        monkeypatch.setattr('story_audiobook.pipeline.backend.encode_chapter', encode)
         endpoint = _Endpoint(no_chat)
         Runner(project).run('audio', 'original', 1, chat=endpoint, tts=tts, language='en')
         assert endpoint.calls == [] and synthesized == ['v2']
@@ -469,7 +475,7 @@ def test_malformed_or_incomplete_script_blocks_before_tts(
         def no_chat(instruction: str, payload: dict, schema: dict, kind: str) -> dict:
             raise AssertionError('Rendering must not repair scripts over the network')
 
-        monkeypatch.setattr('story_audiobook.backend.TtsSession', no_tts)
+        monkeypatch.setattr('story_audiobook.pipeline.backend.TtsSession', no_tts)
         endpoint = _Endpoint(no_chat)
         with pytest.raises(ValueError):
             Runner(project).run('audio', 'vi', 1, chat=endpoint, tts=_tts_config(tmp_path), language='vi')
@@ -487,6 +493,7 @@ def test_goal_bulk_run_skips_sample_approval_without_persisting(tmp_path: Path) 
         assert not project.approved('analyze', '')
         assert not project.approved('translate', 'vi')
         assert project.spans(1, 'vi')[0].translation == 'Xin chào thế giới.'
+        # Sample approval gate was removed in 5-phase Studio; re-running is a zero-call no-op.
         project.set_setting('goal_mode', '0')
-        with pytest.raises(ValueError, match='Duyệt chương mẫu'):
-            runner.run('translate', 'vi', None, chat=endpoint)
+        runner.run('translate', 'vi', None, chat=endpoint)
+        assert len(endpoint.calls) == 2

@@ -6,11 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from story_audiobook.chat_client import ChatConfig, MAX_SCHEMA_ATTEMPTS
-from story_audiobook.local_tts import Voice
-from story_audiobook.store import Project
-from story_audiobook.voice_policy import save_voice_policy, voice_policy
-from story_audiobook.voice_selection import propose_voices, voice_work_state
+from story_audiobook.chat.chat_client import ChatConfig, MAX_SCHEMA_ATTEMPTS
+from story_audiobook.speech.local_tts import Voice
+from story_audiobook.projects.store import Project
+from story_audiobook.pipeline.voice_policy import save_voice_policy, voice_policy
+from story_audiobook.pipeline.voice_selection import propose_voices, voice_work_state
 
 
 _CATALOG = [Voice('a', 'A', 'vi'), Voice('b', 'B', 'vi'), Voice('c', 'C', 'vi')]

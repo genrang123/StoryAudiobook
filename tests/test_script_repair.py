@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from story_audiobook.script_repair import apply_patches, syntax_result
+from story_audiobook.pipeline.script_repair import apply_patches, syntax_result
 
 
 def test_patch_cannot_replace_translation_or_parent():
@@ -31,7 +31,7 @@ def test_syntax_repair_preserves_all_strings_and_translation():
 
 
 def test_typed_identity_and_extra_field_allowlist():
-    from story_audiobook.script_repair import repair_fields
+    from story_audiobook.pipeline.script_repair import repair_fields
     schema = {'type': 'object', 'properties': {
         'speaker_id': {'type': 'string'}, 'addressee_id': {'type': ['string', 'null']}},
         'additionalProperties': False}
@@ -46,7 +46,7 @@ def test_typed_identity_and_extra_field_allowlist():
 
 
 def test_repair_evidence_is_bounded_for_huge_segment_range():
-    from story_audiobook.script_repair import repair_payload
+    from story_audiobook.pipeline.script_repair import repair_payload
     sentences = [{'id': index, 'text': str(index) * 2000} for index in range(1, 21)]
     candidate = {'segments': [{'first': 1, 'last': 10**100, 'speaker_id': 'BAD', 'text_vi': 'Keep'}]}
     payload = repair_payload(candidate, {'/segments/0/speaker_id': 'BAD'},
@@ -58,7 +58,7 @@ def test_repair_evidence_is_bounded_for_huge_segment_range():
 
 @pytest.mark.parametrize('temps', [None, 12, {}, [{'temp_id': []}]])
 def test_malformed_temp_declarations_and_null_identity_fail_safely(temps):
-    from story_audiobook.script_repair import repair_fields
+    from story_audiobook.pipeline.script_repair import repair_fields
     schema = {'type': 'object', 'properties': {'speaker_id': {'type': 'string'},
               'temp_entities': {'type': 'array', 'items': {'type': 'object'}}}}
     fields = repair_fields({'speaker_id': None, 'temp_entities': temps}, schema, {})
@@ -66,7 +66,7 @@ def test_malformed_temp_declarations_and_null_identity_fail_safely(temps):
 
 
 def test_pointer_escaping_and_stale_value_guard():
-    from story_audiobook.script_repair import repair_fields
+    from story_audiobook.pipeline.script_repair import repair_fields
     schema = {'type': 'object', 'properties': {'speaker_id': {'type': 'string'}}}
     candidate = {'speaker_id': 'BAD', 'x/y~z': 3}
     fields = repair_fields(candidate, schema, {})
@@ -77,7 +77,7 @@ def test_pointer_escaping_and_stale_value_guard():
 
 
 def test_valid_real_identity_is_not_editable():
-    from story_audiobook.script_repair import repair_fields
+    from story_audiobook.pipeline.script_repair import repair_fields
     schema = {'type': 'object', 'properties': {'speaker_id': {'type': 'string'},
               'addressee_id': {'type': ['string', 'null']}}}
     fields = repair_fields({'speaker_id': 'char_1', 'addressee_id': 'n'}, schema,
@@ -101,8 +101,8 @@ def test_valid_real_identity_is_not_editable():
     {'addressee_kind': 'character', 'addressee_id': 'TEMP_MISSING'},
 ])
 def test_semantic_listener_pairs_allow_both_targeted_fields_and_preserve_translation(pair):
-    from story_audiobook.script_pipeline import _SCRIPT_SCHEMA
-    from story_audiobook.script_repair import repair_fields, repair_payload
+    from story_audiobook.pipeline.script_pipeline import _SCRIPT_SCHEMA
+    from story_audiobook.pipeline.script_repair import repair_fields, repair_payload
 
     candidate = {'segments': [
         {'first': index, 'last': index, 'type': 'dialogue', 'speaker_id': 'char_1',
@@ -138,8 +138,8 @@ def test_semantic_listener_pairs_allow_both_targeted_fields_and_preserve_transla
     {'addressee_kind': 'character', 'addressee_id': 'char_2'},
 ])
 def test_consistent_or_omitted_listener_pair_is_not_editable(pair):
-    from story_audiobook.script_pipeline import _SCRIPT_SCHEMA
-    from story_audiobook.script_repair import repair_fields
+    from story_audiobook.pipeline.script_pipeline import _SCRIPT_SCHEMA
+    from story_audiobook.pipeline.script_repair import repair_fields
 
     schema = {'type': 'object', 'properties': {
         key: _SCRIPT_SCHEMA['properties']['segments']['items']['properties'][key]
@@ -151,9 +151,9 @@ def test_consistent_or_omitted_listener_pair_is_not_editable(pair):
     ('group', 'g', 'c1'), ('group', 'SYS_CROWD', 'c1'), ('self', 'c1', 'c1'),
 ])
 def test_normalizable_listener_is_not_requested_alongside_evidence(kind, listener, speaker):
-    from story_audiobook.script_pipeline import _SCRIPT_SCHEMA
-    from story_audiobook.script_repair import repair_fields
-    from story_audiobook.script_wire import ScriptValidationError
+    from story_audiobook.pipeline.script_pipeline import _SCRIPT_SCHEMA
+    from story_audiobook.pipeline.script_repair import repair_fields
+    from story_audiobook.pipeline.script_wire import ScriptValidationError
 
     candidate = {'segments': [{'first': 1, 'last': 1, 'type': 'dialogue', 'speaker_id': speaker,
                               'pov_type': 'third_person', 'pov_character_id': None,
@@ -171,9 +171,9 @@ def test_normalizable_listener_is_not_requested_alongside_evidence(kind, listene
 
 
 def test_missing_exact_descriptor_and_quote_cannot_be_repaired_by_rewriting_identity():
-    from story_audiobook.script_pipeline import _SCRIPT_SCHEMA
-    from story_audiobook.script_repair import repair_fields
-    from story_audiobook.script_wire import ScriptValidationError
+    from story_audiobook.pipeline.script_pipeline import _SCRIPT_SCHEMA
+    from story_audiobook.pipeline.script_repair import repair_fields
+    from story_audiobook.pipeline.script_wire import ScriptValidationError
 
     candidate = {'temp_entities': [{'temp_id': 'TEMP_GIRL', 'description': 'red-haired girl',
                                     'sample_context': 'An invented girl waited.'}]}
@@ -183,9 +183,9 @@ def test_missing_exact_descriptor_and_quote_cannot_be_repaired_by_rewriting_iden
 
 
 def test_paraphrased_temp_descriptions_are_repaired_together_from_unchanged_quotes():
-    from story_audiobook.script_pipeline import _SCRIPT_SCHEMA
-    from story_audiobook.script_repair import repair_fields, repair_payload
-    from story_audiobook.script_wire import ScriptValidationError
+    from story_audiobook.pipeline.script_pipeline import _SCRIPT_SCHEMA
+    from story_audiobook.pipeline.script_repair import repair_fields, repair_payload
+    from story_audiobook.pipeline.script_wire import ScriptValidationError
 
     candidate = {'temp_entities': [
         {'temp_id': 'TEMP_WORKER', 'description': 'Young worker on a bus',
@@ -216,8 +216,8 @@ def test_paraphrased_temp_descriptions_are_repaired_together_from_unchanged_quot
 
 
 def test_source_boundaries_and_confirmed_identity_labels_are_never_patchable():
-    from story_audiobook.script_pipeline import _SCRIPT_SCHEMA
-    from story_audiobook.script_repair import repair_fields
+    from story_audiobook.pipeline.script_pipeline import _SCRIPT_SCHEMA
+    from story_audiobook.pipeline.script_repair import repair_fields
 
     candidate = {'segments': [{'first': 'bad', 'last': None, 'text_vi': 12}],
                  'temp_entities': [{'temp_id': 12, 'description': None, 'canonical_name': []}],
@@ -232,21 +232,21 @@ def test_source_boundaries_and_confirmed_identity_labels_are_never_patchable():
 
 @pytest.mark.parametrize('pov_type', ['first_person', 'third_person'])
 def test_null_pov_is_not_a_malformed_repair_field(pov_type):
-    from story_audiobook.script_pipeline import _SCRIPT_SCHEMA
-    from story_audiobook.script_repair import repair_fields
+    from story_audiobook.pipeline.script_pipeline import _SCRIPT_SCHEMA
+    from story_audiobook.pipeline.script_repair import repair_fields
 
     candidate = {'pov_type': pov_type, 'pov_character_id': None,
                  'segments': [{'first': 1, 'last': 1, 'type': 'narration', 'speaker_id': 'n',
                                'pov_type': pov_type, 'pov_character_id': None, 'text_vi': 'Giữ nguyên.'}],
                  'temp_entities': []}
-    from story_audiobook.script_wire import script_schema
+    from story_audiobook.pipeline.script_wire import script_schema
     assert repair_fields(candidate, script_schema(_SCRIPT_SCHEMA), {'system_roles': {'n': 'Narrator'}}) == {}
 
 
 def test_bounded_repair_retains_supplied_identity_and_glossary_context():
-    from story_audiobook.script_pipeline import _SCRIPT_SCHEMA
-    from story_audiobook.script_repair import repair_fields, repair_payload
-    from story_audiobook.script_wire import script_schema
+    from story_audiobook.pipeline.script_pipeline import _SCRIPT_SCHEMA
+    from story_audiobook.pipeline.script_repair import repair_fields, repair_payload
+    from story_audiobook.pipeline.script_wire import script_schema
 
     candidate = {'pov_type': 'first_person', 'pov_character_id': None,
                  'segments': [{'first': 1, 'last': 1, 'type': 'narration', 'speaker_id': 'BAD',

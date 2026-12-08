@@ -1,0 +1,1151 @@
+"""Standalone offline TTS worker process communicating via JSON lines on stdin/stdout."""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+import wave
+from typing import Any, TypeGuard
+from uuid import uuid4
+
+_KOKORO_PREFIXES: dict[str, tuple[str, str]] = {
+    "a": ("en-US", "American English"),
+    "b": ("en-GB", "British English"),
+    "e": ("es", "Spanish"),
+    "f": ("fr", "French"),
+    "h": ("hi", "Hindi"),
+    "i": ("it", "Italian"),
+    "j": ("ja", "Japanese"),
+    "p": ("pt-BR", "Brazilian Portuguese"),
+    "z": ("zh", "Mandarin Chinese"),
+}
+
+
+def _is_dict(value: object) -> TypeGuard[dict[Any, Any]]:
+    return isinstance(value, dict)
+
+
+def _is_list(value: object) -> TypeGuard[list[Any]]:
+    return isinstance(value, list)
+
+
+def _is_voice_entry(value: object) -> TypeGuard[list[Any] | tuple[Any, ...]]:
+    return isinstance(value, (tuple, list))
+
+
+def _load_omni_presets() -> Any:
+    """Load sibling omni_presets module whether imported as a package or run as a script."""
+    if __package__:
+        return importlib.import_module(".omni_presets", __package__)
+    sibling = Path(__file__).resolve().with_name("omni_presets.py")
+    existing = sys.modules.get("omni_presets")
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", None)
+        if existing_file is None or Path(existing_file).resolve() == sibling:
+            return existing
+    if sibling.is_file():
+        spec = importlib.util.spec_from_file_location("omni_presets", sibling)
+        if spec is not None and spec.loader is not None:
+            module = importlib.util.module_from_spec(spec)
+            sys.modules["omni_presets"] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop("omni_presets", None)
+                raise
+            return module
+    return importlib.import_module("omni_presets")
+
+
+def _read_varint(stream: Any) -> int | None:
+    shift = 0
+    value = 0
+    while True:
+        byte = stream.read(1)
+        if not byte:
+            if shift == 0:
+                return None
+            raise ValueError("Truncated protobuf varint in ONNX model")
+        b = byte[0]
+        value |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return value
+        shift += 7
+        if shift > 63:
+            raise ValueError("Malformed protobuf varint in ONNX model")
+
+
+def _parse_string_entry(payload: bytes) -> tuple[str, str]:
+    key = ""
+    val = ""
+    pos = 0
+    end = len(payload)
+    while pos < end:
+        tag = 0
+        shift = 0
+        while True:
+            b = payload[pos]
+            pos += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        field = tag >> 3
+        wire = tag & 0x07
+        if wire != 2:
+            raise ValueError("Unexpected wire type in ONNX metadata entry")
+        length = 0
+        shift = 0
+        while True:
+            b = payload[pos]
+            pos += 1
+            length |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        chunk = payload[pos : pos + length]
+        pos += length
+        text = chunk.decode("utf-8", errors="replace")
+        if field == 1:
+            key = text
+        elif field == 2:
+            val = text
+    return key, val
+
+
+def read_onnx_metadata(model_path: Path) -> dict[str, str]:
+    """Read ModelProto.metadata_props (field 14) without loading the full graph."""
+    props: dict[str, str] = {}
+    with model_path.open("rb") as fh:
+        while True:
+            tag = _read_varint(fh)
+            if tag is None:
+                break
+            field = tag >> 3
+            wire = tag & 0x07
+            if wire == 0:
+                _read_varint(fh)
+            elif wire == 1:
+                fh.seek(8, os.SEEK_CUR)
+            elif wire == 2:
+                length = _read_varint(fh)
+                if length is None:
+                    raise ValueError("Truncated ONNX length-delimited field")
+                if field == 14:
+                    key, val = _parse_string_entry(fh.read(length))
+                    if key:
+                        props[key] = val
+                else:
+                    fh.seek(length, os.SEEK_CUR)
+            elif wire == 5:
+                fh.seek(4, os.SEEK_CUR)
+            else:
+                raise ValueError(f"Unsupported protobuf wire type {wire} in {model_path}")
+    return props
+
+
+def _kokoro_voice_entry(voice_id: str) -> dict[str, str]:
+    clean = voice_id.strip()
+    if len(clean) < 3 or "_" not in clean:
+        raise ValueError(f"Invalid Kokoro voice identifier: {voice_id!r}")
+    lang_char = clean[0].lower()
+    gender_char = clean[1].lower()
+    if lang_char not in _KOKORO_PREFIXES:
+        raise ValueError(f"Unsupported Kokoro language prefix in voice {voice_id!r}")
+    if gender_char not in ("f", "m"):
+        raise ValueError(f"Unsupported Kokoro gender prefix in voice {voice_id!r}")
+    language, lang_label = _KOKORO_PREFIXES[lang_char]
+    gender = "Female" if gender_char == "f" else "Male"
+    raw_name = clean.split("_", 1)[1].replace("_", " ").strip()
+    display_name = raw_name.title() if raw_name.isalpha() else raw_name
+    return {
+        "id": clean,
+        "label": f"{display_name} ({lang_label}, {gender})",
+        "language": language,
+    }
+
+
+def _parse_kokoro_voices_json(voices_json: Path) -> list[str]:
+    manifest: Any = json.loads(voices_json.read_text(encoding="utf-8"))
+    if _is_list(manifest) and all(isinstance(x, str) for x in manifest):
+        return [x.strip() for x in manifest if x.strip()]
+    if _is_dict(manifest) and all(
+        isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+        for k, v in manifest.items()
+    ):
+        ordered = sorted(manifest.items(), key=lambda kv: kv[1])
+        if [sid for _, sid in ordered] != list(range(len(ordered))):
+            raise ValueError("voices.json speaker IDs must form a contiguous 0..N-1 range")
+        return [name.strip() for name, _ in ordered]
+    raise ValueError("Unsupported voices.json schema in Kokoro bundle")
+
+
+def _discover_kokoro_lexicons(model_dir: Path) -> list[str]:
+    lexicons: list[str] = []
+    if (model_dir / "lexicon-us-en.txt").is_file() and (model_dir / "lexicon-zh.txt").is_file():
+        return [str(model_dir / "lexicon-us-en.txt"), str(model_dir / "lexicon-zh.txt")]
+    for name in ("lexicon-us-en.txt", "lexicon-gb-en.txt", "lexicon-zh.txt", "lexicon.txt"):
+        candidate = model_dir / name
+        if candidate.is_file():
+            lexicons.append(str(candidate))
+    if not lexicons:
+        lexicons = [str(p) for p in sorted(model_dir.glob("lexicon*.txt")) if p.is_file()]
+    return lexicons
+
+
+def _discover_kokoro_onnx_voices(model_dir: Path, model_file: Path) -> tuple[list[dict[str, str]], dict[str, int]]:
+    props = read_onnx_metadata(model_file)
+    raw_names = props.get("speaker_names", "").strip()
+    names: list[str] = []
+    if raw_names:
+        names = [part.strip() for part in raw_names.split(",") if part.strip()]
+    elif (model_dir / "voices.json").is_file():
+        names = _parse_kokoro_voices_json(model_dir / "voices.json")
+    if not names:
+        raise ValueError(
+            "Kokoro ONNX bundle is missing authoritative speaker metadata "
+            "(expected 'speaker_names' in ONNX metadata_props or voices.json)"
+        )
+    declared = props.get("n_speakers", "").strip()
+    if declared.isdigit() and int(declared) != len(names):
+        raise ValueError(
+            f"Kokoro metadata declares {declared} speakers but names {len(names)}; bundle is inconsistent"
+        )
+    voices: list[dict[str, str]] = []
+    sids: dict[str, int] = {}
+    for sid, name in enumerate(names):
+        entry = _kokoro_voice_entry(name)
+        if entry["id"] in sids:
+            raise ValueError(f"Duplicate Kokoro speaker ID: {entry['id']!r}")
+        sids[entry["id"]] = sid
+        voices.append(entry)
+    return voices, sids
+
+
+def discover_kokoro_voices(model_dir: Path) -> list[dict[str, str]]:
+    """Discover Kokoro voice metadata from ONNX metadata/voices.json or native voices/*.pt without loading models."""
+    resolved = Path(model_dir).expanduser().resolve()
+    if not resolved.is_dir():
+        raise ValueError(f"Kokoro model directory does not exist: {resolved}")
+
+    onnx_file = resolved / "model.onnx"
+    if not onnx_file.is_file():
+        onnx_file = resolved / "model.int8.onnx"
+    if onnx_file.is_file():
+        voices, _ = _discover_kokoro_onnx_voices(resolved, onnx_file)
+        supported = _lexicon_languages(_discover_kokoro_lexicons(resolved))
+        if supported:
+            kept = [v for v in voices if any(_language_matches(v["language"], lang) for lang in supported)]
+            if not kept:
+                raise ValueError(
+                    f"Kokoro bundle voices share no language with its lexicons ({sorted(supported)})"
+                )
+            voices = kept
+        return voices
+
+    voices_dir = resolved / "voices"
+    if voices_dir.is_dir():
+        pt_files = sorted(p for p in voices_dir.glob("*.pt") if p.is_file())
+        if pt_files:
+            pt_voices: list[dict[str, str]] = []
+            seen: set[str] = set()
+            for pt_file in pt_files:
+                entry = _kokoro_voice_entry(pt_file.stem)
+                if entry["id"] in seen:
+                    raise ValueError(f"Duplicate Kokoro speaker ID: {entry['id']!r}")
+                seen.add(entry["id"])
+                pt_voices.append(entry)
+            return pt_voices
+
+    voices_json = resolved / "voices.json"
+    if voices_json.is_file():
+        names = _parse_kokoro_voices_json(voices_json)
+        if not names:
+            raise ValueError("Kokoro voices.json contains no speakers")
+        json_voices: list[dict[str, str]] = []
+        seen_json: set[str] = set()
+        for name in names:
+            entry = _kokoro_voice_entry(name)
+            if entry["id"] in seen_json:
+                raise ValueError(f"Duplicate Kokoro speaker ID: {entry['id']!r}")
+            seen_json.add(entry["id"])
+            json_voices.append(entry)
+        supported = _lexicon_languages(_discover_kokoro_lexicons(resolved))
+        if supported:
+            kept = [v for v in json_voices if any(_language_matches(v["language"], lang) for lang in supported)]
+            if not kept:
+                raise ValueError(
+                    f"Kokoro bundle voices share no language with its lexicons ({sorted(supported)})"
+                )
+            json_voices = kept
+        return json_voices
+
+    raise ValueError(
+        "Invalid Kokoro local model directory: expected ONNX speaker metadata/voices.json or voices/*.pt"
+    )
+
+
+def _existing_dir(value: Any, name: str) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty directory path")
+    path = Path(value).expanduser().resolve()
+    if not path.is_dir():
+        raise ValueError(f"{name} must be an existing local directory: {path}")
+    return path
+
+
+def _language_matches(voice_lang: str, requested_lang: str) -> bool:
+    v_parts = voice_lang.strip().replace("_", "-").lower().split("-")
+    r_parts = requested_lang.strip().replace("_", "-").lower().split("-")
+    if not v_parts[0] or not r_parts[0] or v_parts[0] != r_parts[0]:
+        return False
+    if len(v_parts) == 1 or len(r_parts) == 1:
+        return True
+    return v_parts[1:] == r_parts[1:]
+
+
+def _lexicon_languages(lexicons: list[str]) -> set[str]:
+    """Derive supported language tags from sherpa-style lexicon filenames (lexicon-us-en.txt)."""
+    languages: set[str] = set()
+    for raw in lexicons:
+        stem = Path(raw).stem
+        if not stem.startswith("lexicon"):
+            continue
+        tokens = [t for t in stem.split("-")[1:] if t]
+        codes = [t.lower() for t in tokens if len(t) in (2, 3) and t.isalpha()]
+        if len(codes) >= 2:
+            languages.add(codes[-1])
+        elif codes:
+            languages.add(codes[0])
+        elif stem == "lexicon":
+            languages.add("en")
+    return languages
+
+
+def _write_mono_wav(output: Path, samples: Any, sample_rate: int) -> None:
+    import numpy as np
+
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.ndim == 2 and 1 in arr.shape:
+        arr = arr.reshape(-1)
+    if arr.ndim != 1 or arr.size == 0 or not np.isfinite(arr).all():
+        error = ValueError("TTS engine returned invalid mono audio samples")
+        setattr(error, '_tts_diagnostics', {
+            'problem': 'shape' if arr.ndim != 1 else 'empty' if arr.size == 0 else 'nonfinite',
+            'shape': list(arr.shape), 'samples': int(arr.size), 'sample_rate': int(sample_rate),
+            'nan_samples': int(np.count_nonzero(np.isnan(arr))),
+            'inf_samples': int(np.count_nonzero(np.isinf(arr))),
+        })
+        raise error
+    if sample_rate <= 0:
+        raise ValueError("TTS engine returned invalid sample_rate")
+    pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tts-", suffix=".wav.tmp", dir=str(output.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with wave.open(str(tmp_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sample_rate))
+            wf.writeframes(pcm.tobytes())
+        os.replace(tmp_path, output)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+_WAV_FINGERPRINT_WINDOW = 4096
+_META_FINGERPRINT_MAX_BYTES = 262_144
+_OMNI_PROMPT_CACHE_LIMIT = 64
+
+
+def _omni_wav_fingerprint(path: Path) -> str:
+    st = path.stat()
+    size = st.st_size
+    hasher = hashlib.sha256()
+    hasher.update(f"{size}\0{st.st_mtime_ns}\0{st.st_ino}\0".encode("utf-8"))
+    with path.open("rb") as fh:
+        if size <= _WAV_FINGERPRINT_WINDOW * 2:
+            while chunk := fh.read(_WAV_FINGERPRINT_WINDOW):
+                hasher.update(chunk)
+        else:
+            hasher.update(fh.read(_WAV_FINGERPRINT_WINDOW))
+            mid = max(0, (size // 2) - (_WAV_FINGERPRINT_WINDOW // 2))
+            fh.seek(mid)
+            hasher.update(fh.read(_WAV_FINGERPRINT_WINDOW))
+            fh.seek(max(0, size - _WAV_FINGERPRINT_WINDOW))
+            hasher.update(fh.read(_WAV_FINGERPRINT_WINDOW))
+    return hasher.hexdigest()[:24]
+
+
+def _omni_meta_fingerprint(path: Path) -> str:
+    try:
+        st = path.stat()
+    except OSError:
+        return ""
+    if not stat.S_ISREG(st.st_mode):
+        return ""
+    hasher = hashlib.sha256()
+    hasher.update(f"{st.st_size}\0{st.st_mtime_ns}\0{st.st_ino}\0".encode("utf-8"))
+    if st.st_size <= _META_FINGERPRINT_MAX_BYTES:
+        try:
+            with path.open("rb") as fh:
+                hasher.update(fh.read(_META_FINGERPRINT_MAX_BYTES))
+        except OSError:
+            return ""
+    return hasher.hexdigest()[:24]
+
+
+def _omni_root_stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return (st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+
+
+class Worker:
+    def __init__(self) -> None:
+        self.engine: str | None = None
+        self.device: str | None = None
+        self.model: Any = None
+        self.sample_rate: int = 0
+        self._voices: list[dict[str, str]] = []
+        self._voice_langs: dict[str, str] = {}
+        self._kokoro_mode: str | None = None
+        self._kokoro_sids: dict[str, int] = {}
+        self._kokoro_pt_paths: dict[str, Path] = {}
+        self._kokoro_repo_id: str = "hexgrad/Kokoro-82M"
+        self._kokoro_pipelines: dict[str, Any] = {}
+        self._omni_dir: Path | None = None
+        self._omni_refs: dict[str, tuple[Path, str, Path, str]] = {}
+        self._omni_prompts: dict[str, Any] = {}
+        self._omni_prompt_keys: dict[str, tuple[str, str, str]] = {}
+        self._omni_root_sig: tuple[int, int, int] | None = None
+
+    def load(self, request: dict[str, Any]) -> dict[str, Any]:
+        if self.model is not None:
+            raise ValueError("A TTS model is already loaded in this worker")
+        engine = request.get("engine")
+        if engine not in ("vieneu", "kokoro", "omnivoice"):
+            raise ValueError(f"Unsupported TTS engine: {engine!r}")
+        device = request.get("device", "cpu")
+        if device not in ("cpu", "cuda"):
+            raise ValueError(f"Unsupported device: {device!r}")
+        model_dir = _existing_dir(request.get("model_path"), "model_path")
+        hf_cache_raw = request.get("hf_cache")
+        hf_cache = _existing_dir(hf_cache_raw, "hf_cache") if hf_cache_raw is not None else None
+
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        os.environ["HF_DATASETS_OFFLINE"] = "1"
+        if hf_cache is not None:
+            os.environ["HF_HUB_CACHE"] = str(hf_cache)
+
+        if engine == "vieneu":
+            if hf_cache is None:
+                raise ValueError("hf_cache is required for VieNeu")
+            self._load_vieneu(model_dir, device)
+        elif engine == "kokoro":
+            self._load_kokoro(model_dir, device)
+        else:
+            self._load_omnivoice(model_dir, device, request.get("voice_dir"))
+
+        self.engine = engine
+        self.device = device
+        return {"sample_rate": self.sample_rate, "device": self.device, "voices": list(self._voices)}
+
+    def _load_vieneu(self, model_dir: Path, device: str) -> None:
+        Vieneu = importlib.import_module('vieneu').Vieneu
+
+        if device == "cuda":
+            model = Vieneu(
+                mode="v3turbo",
+                backend="pytorch",
+                device="cuda",
+                dtype="auto",
+                backbone_repo=str(model_dir),
+            )
+            eng = getattr(model, "engine", None)
+            actual_dev = getattr(eng, "device", None)
+            if getattr(model, "backend", None) != "pytorch" or getattr(actual_dev, "type", None) != "cuda":
+                raise RuntimeError("VieNeu CUDA backend did not load on CUDA; CPU fallback is disabled")
+        else:
+            if (model_dir / "onnx_update").is_dir():
+                onnx_dir = model_dir / "onnx_update"
+                precision = "fp32"
+            elif (model_dir / "onnx_int8").is_dir():
+                onnx_dir = model_dir / "onnx_int8"
+                precision = "int8"
+            else:
+                raise ValueError(
+                    "VieNeu CPU ONNX assets missing: expected 'onnx_update' or 'onnx_int8' directory"
+                )
+            model = Vieneu(
+                mode="v3turbo",
+                backend="onnx",
+                device="cpu",
+                precision=precision,
+                onnx_dir=str(onnx_dir),
+                backbone_repo=str(model_dir),
+            )
+
+        voices: list[dict[str, str]] = []
+        voice_langs: dict[str, str] = {}
+        for item in model.list_preset_voices():
+            if not _is_voice_entry(item) or len(item) != 2:
+                raise ValueError("Invalid VieNeu preset voice entry")
+            label, voice_id = item
+            if not isinstance(label, str) or not label.strip() or not isinstance(voice_id, str) or not voice_id.strip():
+                raise ValueError("Invalid VieNeu preset voice entry")
+            clean_id = voice_id.strip()
+            voices.append({"id": clean_id, "label": label.strip(), "language": "vi"})
+            voice_langs[clean_id] = "vi"
+        if not voices:
+            raise ValueError("VieNeu preset voice catalog is empty")
+
+        self.model = model
+        self.sample_rate = int(model.sample_rate)
+        self._voices = voices
+        self._voice_langs = voice_langs
+
+    def _load_kokoro(self, model_dir: Path, device: str) -> None:
+        onnx_file = model_dir / "model.onnx"
+        if not onnx_file.is_file():
+            onnx_file = model_dir / "model.int8.onnx"
+        voices_bin = model_dir / "voices.bin"
+        tokens_txt = model_dir / "tokens.txt"
+
+        if onnx_file.is_file() and voices_bin.is_file() and tokens_txt.is_file():
+            self._load_kokoro_sherpa(model_dir, onnx_file, voices_bin, tokens_txt, device)
+            return
+
+        config_json = model_dir / "config.json"
+        voices_dir = model_dir / "voices"
+        pth_files = sorted(model_dir.glob("*.pth"))
+        if config_json.is_file() and voices_dir.is_dir() and pth_files:
+            self._load_kokoro_native(model_dir, config_json, voices_dir, pth_files, device)
+            return
+
+        raise ValueError(
+            "Invalid Kokoro local model directory: expected either a sherpa-onnx bundle "
+            "(model.onnx/model.int8.onnx, voices.bin, tokens.txt, lexicon*.txt) or a native "
+            "Kokoro snapshot (config.json, *.pth, voices/*.pt)"
+        )
+
+    def _load_kokoro_sherpa(
+        self,
+        model_dir: Path,
+        model_file: Path,
+        voices_bin: Path,
+        tokens_txt: Path,
+        device: str,
+    ) -> None:
+        if device == "cuda" and importlib.util.find_spec("onnxruntime") is not None:
+            ort = importlib.import_module('onnxruntime')
+
+            if "CUDAExecutionProvider" not in ort.get_available_providers():
+                raise RuntimeError("CUDAExecutionProvider unavailable for Kokoro ONNX; CPU fallback is disabled")
+
+        voices, sids = _discover_kokoro_onnx_voices(model_dir, model_file)
+
+        lexicons = _discover_kokoro_lexicons(model_dir)
+
+        espeak_dir = model_dir / "espeak-ng-data"
+        data_dir = str(espeak_dir) if espeak_dir.is_dir() else ""
+        if not lexicons and not data_dir:
+            raise ValueError("Kokoro ONNX bundle is missing lexicon files and espeak-ng-data")
+
+        rule_fsts = [
+            str(model_dir / name)
+            for name in ("date-zh.fst", "phone-zh.fst", "number-zh.fst")
+            if (model_dir / name).is_file()
+        ]
+
+        sherpa_onnx = importlib.import_module('sherpa_onnx')
+
+        kokoro_cfg = sherpa_onnx.OfflineTtsKokoroModelConfig(
+            model=str(model_file),
+            voices=str(voices_bin),
+            tokens=str(tokens_txt),
+            lexicon=",".join(lexicons),
+            data_dir="" if lexicons else data_dir,
+        )
+        model_cfg = sherpa_onnx.OfflineTtsModelConfig(
+            kokoro=kokoro_cfg,
+            num_threads=max(1, min(4, os.cpu_count() or 1)),
+            debug=False,
+            provider=device,
+        )
+        tts_cfg = sherpa_onnx.OfflineTtsConfig(
+            model=model_cfg,
+            rule_fsts=",".join(rule_fsts),
+        )
+        tts = sherpa_onnx.OfflineTts(tts_cfg)
+
+        supported = _lexicon_languages(lexicons)
+        if supported:
+            kept = [v for v in voices if any(_language_matches(v["language"], lang) for lang in supported)]
+            if not kept:
+                raise ValueError(
+                    f"Kokoro bundle voices share no language with its lexicons ({sorted(supported)})"
+                )
+            keep = {v["id"] for v in kept}
+            voices = kept
+            sids = {name: sid for name, sid in sids.items() if name in keep}
+
+        self.model = tts
+        self.sample_rate = int(tts.sample_rate)
+        self._voices = voices
+        self._voice_langs = {item["id"]: item["language"] for item in voices}
+        self._kokoro_mode = "sherpa"
+        self._kokoro_sids = sids
+
+    def _load_kokoro_native(
+        self,
+        model_dir: Path,
+        config_json: Path,
+        voices_dir: Path,
+        pth_files: list[Path],
+        device: str,
+    ) -> None:
+        torch = importlib.import_module('torch')
+        KModel = importlib.import_module('kokoro').KModel
+
+        if device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA unavailable for native Kokoro PyTorch; CPU fallback is disabled")
+
+        pt_files = sorted(p for p in voices_dir.glob("*.pt") if p.is_file())
+        if not pt_files:
+            raise ValueError("Native Kokoro snapshot has no voices/*.pt files")
+
+        voices: list[dict[str, str]] = []
+        pt_paths: dict[str, Path] = {}
+        for pt_file in pt_files:
+            entry = _kokoro_voice_entry(pt_file.stem)
+            voices.append(entry)
+            pt_paths[entry["id"]] = pt_file
+
+        preferred_pth = next(
+            (p for p in pth_files if p.name in ("kokoro-v1_1-zh.pth", "kokoro-v1_0.pth")),
+            pth_files[0],
+        )
+        repo_id = "hexgrad/Kokoro-82M-v1.1-zh" if "1_1" in preferred_pth.name or "1.1" in preferred_pth.name else "hexgrad/Kokoro-82M"
+
+        kmodel = KModel(repo_id=repo_id, config=str(config_json), model=str(preferred_pth)).to(device).eval()
+        first_param = next(kmodel.parameters(), None)
+        if first_param is not None and first_param.device.type != device:
+            raise RuntimeError(f"Kokoro model loaded on {first_param.device.type}, expected {device}")
+
+        self.model = kmodel
+        self.sample_rate = 24000
+        self._voices = voices
+        self._voice_langs = {item["id"]: item["language"] for item in voices}
+        self._kokoro_mode = "native"
+        self._kokoro_pt_paths = pt_paths
+        self._kokoro_repo_id = repo_id
+        self._kokoro_pipelines = {}
+
+    def _load_omnivoice(self, model_dir: Path, device: str, voice_dir: Any) -> None:
+        for name in ("config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json",
+                     "audio_tokenizer/config.json", "audio_tokenizer/model.safetensors",
+                     "audio_tokenizer/preprocessor_config.json"):
+            if not (model_dir / name).is_file():
+                raise ValueError(f"Snapshot OmniVoice thiếu {name}: {model_dir}")
+        if not isinstance(voice_dir, str) or not voice_dir:
+            raise ValueError("OmniVoice cần thư mục lưu giọng.")
+        self._omni_dir = Path(voice_dir).expanduser().resolve()
+        try:
+            torch = importlib.import_module('torch')
+            OmniVoice = importlib.import_module('omnivoice').OmniVoice
+        except ImportError as exc:
+            raise RuntimeError(f"Cài OmniVoice và PyTorch vào Python đã chọn: {exc}") from exc
+
+        if device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("PyTorch không dùng được CUDA. Chọn CPU hoặc kiểm tra bản PyTorch CUDA.")
+        model = OmniVoice.from_pretrained(
+            str(model_dir), device_map=device, dtype=torch.float16 if device == "cuda" else torch.float32,
+            local_files_only=True, load_asr=False,
+        )
+        if model.device.type != device:
+            raise RuntimeError(f"OmniVoice nạp trên {model.device}, không phải {device}.")
+        self.model = model
+        self.sample_rate = int(model.sampling_rate)
+        self._reload_omni_catalog()
+
+    def _store_omni_prompt(self, voice_id: str, prompt: Any, cache_key: tuple[str, str, str]) -> None:
+        self._omni_prompts.pop(voice_id, None)
+        self._omni_prompts[voice_id] = prompt
+        self._omni_prompt_keys[voice_id] = cache_key
+        while len(self._omni_prompts) > _OMNI_PROMPT_CACHE_LIMIT:
+            oldest_id = next(iter(self._omni_prompts))
+            self._omni_prompts.pop(oldest_id, None)
+            self._omni_prompt_keys.pop(oldest_id, None)
+
+    def _reload_omni_catalog(self) -> None:
+        if self._omni_dir is None or self.model is None:
+            return
+        presets_mod = _load_omni_presets()
+        self._omni_root_sig = _omni_root_stat_sig(self._omni_dir)
+        samples = presets_mod.read_omni_samples(self._omni_dir)
+        supported = self.model.supported_language_ids()
+        self._voices = []
+        self._voice_langs = {}
+        self._omni_refs = {}
+        meta_fps: dict[Path, str] = {}
+        pending_variants: list[tuple[Any, Path]] = []
+
+        def _folder_meta_fp(wav_path: Path) -> tuple[Path, str]:
+            meta_path = wav_path.parent / "voice.json"
+            fp = meta_fps.get(meta_path)
+            if fp is None:
+                fp = _omni_meta_fingerprint(meta_path)
+                meta_fps[meta_path] = fp
+            return meta_path, fp
+
+        for sample in samples:
+            lang = sample.language
+            if lang not in supported and lang.split("-", 1)[0] not in supported:
+                continue
+            wav = Path(sample.preview)
+            if not wav.is_file():
+                continue
+            if sample.base_voice_id or sample.emotion:
+                pending_variants.append((sample, wav))
+                continue
+            meta_path, meta_fp = _folder_meta_fp(wav)
+            self._register_omni_sample(
+                sample.id,
+                sample.label,
+                lang,
+                wav,
+                sample.sample_text,
+                sample.description,
+                audio_revision=str(getattr(sample, "audio_revision", "")),
+                meta_path=meta_path,
+                meta_fp=meta_fp,
+            )
+        for sample, wav in pending_variants:
+            base = next((voice for voice in self._voices if voice["id"] == sample.base_voice_id), None)
+            if base is None or base.get("base_voice_id"):
+                continue
+            if sample.emotion not in ("neutral", "angry", "sad", "happy"):
+                continue
+            if not _language_matches(base["language"], sample.language):
+                continue
+            if any(
+                voice.get("base_voice_id") == sample.base_voice_id and voice.get("emotion") == sample.emotion
+                for voice in self._voices
+            ):
+                continue
+            meta_path, meta_fp = _folder_meta_fp(wav)
+            self._register_omni_sample(
+                sample.id,
+                sample.label,
+                sample.language,
+                wav,
+                sample.sample_text,
+                sample.description,
+                sample.base_voice_id,
+                sample.emotion,
+                audio_revision=str(getattr(sample, "audio_revision", "")),
+                meta_path=meta_path,
+                meta_fp=meta_fp,
+            )
+
+        for cached_id in list(self._omni_prompts):
+            ref = self._omni_refs.get(cached_id)
+            if ref is None:
+                self._omni_prompts.pop(cached_id, None)
+                self._omni_prompt_keys.pop(cached_id, None)
+                continue
+            wav, transcript, _, _ = ref
+            cached_key = self._omni_prompt_keys.get(cached_id)
+            if cached_key is None or cached_key[:2] != (str(wav), transcript.strip()):
+                self._omni_prompts.pop(cached_id, None)
+                self._omni_prompt_keys.pop(cached_id, None)
+
+    def _omni_variant_metadata(self, data: dict[str, Any], language: str) -> tuple[str, str]:
+        base_voice_id, emotion = (data.get(key, "") for key in ("base_voice_id", "emotion"))
+        if (not isinstance(base_voice_id, str) or not isinstance(emotion, str)
+                or base_voice_id != base_voice_id.strip()):
+            raise ValueError("base_voice_id và emotion phải là văn bản hợp lệ.")
+        if not base_voice_id and not emotion:
+            return "", ""
+        if not base_voice_id or emotion not in ("neutral", "angry", "sad", "happy"):
+            raise ValueError("Chọn giọng gốc và cảm xúc neutral, angry, sad hoặc happy.")
+        base = next((voice for voice in self._voices if voice["id"] == base_voice_id), None)
+        if base is None:
+            raise ValueError(f"Không tìm thấy giọng gốc '{base_voice_id}'.")
+        if base.get("base_voice_id"):
+            raise ValueError("Không thể dùng giọng cảm xúc làm giọng gốc.")
+        if not _language_matches(base["language"], language):
+            raise ValueError("Ngôn ngữ giọng cảm xúc phải khớp với giọng gốc.")
+        existing = next((voice for voice in self._voices
+                         if voice.get("base_voice_id") == base_voice_id and voice.get("emotion") == emotion), None)
+        if existing is not None:
+            raise ValueError(f"Giọng gốc đã có mẫu {emotion}: {existing['label']} ({existing['id']}). "
+                             "Mẫu hiện có được giữ nguyên.")
+        return base_voice_id, emotion
+
+    def _omni_metadata(self, data: dict[str, Any]) -> tuple[str, str, str]:
+        label, lang, text = (data.get(key) for key in ("label", "language", "text"))
+        if not isinstance(label, str) or not 1 <= len(label.strip()) <= 80:
+            raise ValueError("Tên giọng phải có từ 1 đến 80 ký tự.")
+        if not isinstance(lang, str) or not re.fullmatch(r"[a-z]{2,8}(?:-[a-z0-9]{1,8})*", lang):
+            raise ValueError("Mã ngôn ngữ không hợp lệ.")
+        supported = self.model.supported_language_ids()
+        if lang not in supported and lang.split("-", 1)[0] not in supported:
+            raise ValueError(f"OmniVoice không hỗ trợ mã ngôn ngữ '{lang}'.")
+        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 300:
+            raise ValueError("Nội dung câu mẫu phải có từ 1 đến 300 ký tự.")
+        return label.strip(), lang, text.strip()
+
+    def _register_omni_sample(
+        self,
+        voice_id: str,
+        label: str,
+        language: str,
+        wav: Path,
+        text: str,
+        description: object,
+        base_voice_id: str = "",
+        emotion: str = "",
+        *,
+        audio_revision: str = "",
+        meta_path: Path | None = None,
+        meta_fp: str | None = None,
+    ) -> dict[str, str]:
+        if not isinstance(description, str):
+            raise ValueError("Mô tả giọng phải là văn bản.")
+        clean_text = text.strip()
+        voice = {
+            "id": voice_id,
+            "label": label.strip(),
+            "language": language,
+            "description": description.strip(),
+            "sample_text": clean_text,
+            "preview": str(wav),
+            "base_voice_id": base_voice_id,
+            "emotion": emotion,
+        }
+        if audio_revision:
+            voice["audio_revision"] = audio_revision
+        resolved_meta = meta_path if meta_path is not None else (wav.parent / "voice.json")
+        resolved_fp = meta_fp if meta_fp is not None else _omni_meta_fingerprint(resolved_meta)
+        self._voices.append(voice)
+        self._voice_langs[voice_id] = language
+        self._omni_refs[voice_id] = (wav, clean_text, resolved_meta, resolved_fp)
+        return voice
+
+    def _register_omni_voice(self, voice_id: str, label: str, language: str, wav: Path, text: str,
+                             description: object, base_voice_id: str = "", emotion: str = "") -> dict[str, str]:
+        display_label = f"{label.strip()} [{emotion}]" if emotion else label.strip()
+        return self._register_omni_sample(
+            voice_id, display_label, language, wav, text, description, base_voice_id, emotion
+        )
+
+    def _omni_language_id(self, language: str) -> str:
+        return language if language in self.model.supported_language_ids() else language.split("-", 1)[0]
+
+    def _create_omni_voice(self, request: dict[str, Any]) -> dict[str, Any]:
+        root = self._omni_dir
+        if self.engine != "omnivoice" or root is None:
+            raise ValueError("Chọn OmniVoice trước khi thêm giọng.")
+        label, language, text = self._omni_metadata(request)
+        base_voice_id, emotion = self._omni_variant_metadata(request, language)
+        instruction, reference = request.get("instruct"), request.get("reference")
+        if not isinstance(instruction, str) or not isinstance(reference, str) or bool(instruction.strip()) == bool(reference):
+            raise ValueError("Nhập mô tả giọng hoặc chọn một tệp WAV mẫu.")
+        if base_voice_id and not reference:
+            raise ValueError("Giọng cảm xúc cần tệp WAV và bản chép lời chính xác, không dùng mô tả giọng.")
+        root.mkdir(parents=True, exist_ok=True)
+        voice_id = uuid4().hex
+        with tempfile.TemporaryDirectory(prefix=".voice-", dir=root) as tmp:
+            folder = Path(tmp) / voice_id
+            folder.mkdir()
+            wav = folder / "reference.wav"
+            if reference:
+                import soundfile as sf
+
+                path = Path(reference)
+                if path.suffix.lower() != ".wav" or not path.is_file():
+                    raise ValueError("Chọn một tệp WAV có sẵn trên máy.")
+                with sf.SoundFile(str(path)) as source:
+                    rate = source.samplerate
+                    if (source.format not in {"WAV", "WAVEX"} or not 1 <= len(source) / rate <= 20
+                            or source.channels > 2 or rate > 96000):
+                        raise ValueError("Chọn WAV dài 1–20 giây, mono hoặc stereo, tối đa 96 kHz. "
+                                         "Nên dùng mẫu 5–10 giây.")
+                    samples = source.read(dtype="float32", always_2d=True).mean(axis=1)
+                _write_mono_wav(wav, samples, rate)
+            else:
+                audio, = self.model.generate(text=text, language=self._omni_language_id(language),
+                                             instruct=instruction.strip(), postprocess_output=False, fade_duration=0)
+                _write_mono_wav(wav, audio, self.sample_rate)
+            prompt = self.model.create_voice_clone_prompt(ref_audio=str(wav), ref_text=text, preprocess_prompt=False)
+            (folder / "voice.json").write_text(json.dumps({"label": label, "language": language, "text": text,
+                                                         "description": instruction.strip(),
+                                                         "base_voice_id": base_voice_id, "emotion": emotion},
+                                                        ensure_ascii=False), encoding="utf-8")
+            folder.rename(root / voice_id)
+        wav = root / voice_id / "reference.wav"
+        self._store_omni_prompt(voice_id, prompt, (str(wav), text.strip(), _omni_wav_fingerprint(wav)))
+        voice = self._register_omni_voice(voice_id, label, language, wav, text, instruction, base_voice_id, emotion)
+        self._omni_root_sig = _omni_root_stat_sig(root)
+        return {"voice": voice, "preview": str(wav)}
+
+    def voices(self) -> list[dict[str, str]]:
+        if self.model is None:
+            raise ValueError("No TTS model is loaded")
+        if self.engine == "omnivoice" and self._omni_dir is not None:
+            self._reload_omni_catalog()
+        return list(self._voices)
+
+    def _speech_request(self, request: dict[str, Any]) -> tuple[str, str, str, Path]:
+        if self.model is None:
+            raise ValueError("No TTS model is loaded")
+        text = request.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text must be a non-empty string")
+        voice_id = request.get("voice_id")
+        if not isinstance(voice_id, str) or not voice_id.strip():
+            raise ValueError("voice_id must be a non-empty string")
+        voice_id = voice_id.strip()
+        if voice_id not in self._voice_langs and self.engine == "omnivoice" and self._omni_dir is not None:
+            self._reload_omni_catalog()
+        if voice_id not in self._voice_langs:
+            raise ValueError(f"Unknown voice_id {voice_id!r} for loaded {self.engine} catalog")
+        language = request.get("language")
+        if not isinstance(language, str) or not language.strip():
+            raise ValueError("language must be a non-empty string")
+        expected_lang = self._voice_langs[voice_id]
+        if not _language_matches(expected_lang, language):
+            raise ValueError(
+                f"Voice {voice_id!r} requires language compatible with {expected_lang!r}, got {language!r}"
+            )
+        output_raw = request.get("output_path")
+        if not isinstance(output_raw, str) or not output_raw.strip():
+            raise ValueError("output_path must be a non-empty path")
+        output = Path(output_raw).expanduser().resolve()
+        if output.exists() and output.is_dir():
+            raise ValueError(f"output_path must not be a directory: {output}")
+        return text, voice_id, language, output
+
+    def _omni_prompt(self, voice_id: str) -> Any:
+        if self._omni_dir is None:
+            prompt = self._omni_prompts.get(voice_id)
+            if prompt is not None:
+                return prompt
+            raise ValueError(f"Không tìm thấy tệp WAV mẫu cho giọng '{voice_id}': {voice_id}")
+
+        previous_ref = self._omni_refs.get(voice_id)
+        reloaded = False
+
+        # Cheap O(1) root stat check: catches top-level add/remove/rename/CRUD swaps without scanning presets.
+        if _omni_root_stat_sig(self._omni_dir) != self._omni_root_sig:
+            self._reload_omni_catalog()
+            reloaded = True
+
+        ref = self._omni_refs.get(voice_id)
+        if ref is None and not reloaded:
+            self._reload_omni_catalog()
+            reloaded = True
+            ref = self._omni_refs.get(voice_id)
+        if ref is None:
+            self._omni_prompts.pop(voice_id, None)
+            self._omni_prompt_keys.pop(voice_id, None)
+            missing_path = previous_ref[0] if previous_ref is not None else voice_id
+            raise ValueError(f"Không tìm thấy tệp WAV mẫu cho giọng '{voice_id}': {missing_path}")
+
+        wav, transcript, meta_path, expected_meta_fp = ref
+        # Cheap O(1) per-preset metadata check: catches in-place voice.json edits or swaps
+        # even when filesystem mtime granularity leaves root stat unchanged.
+        if not reloaded and _omni_meta_fingerprint(meta_path) != expected_meta_fp:
+            self._reload_omni_catalog()
+            reloaded = True
+            ref = self._omni_refs.get(voice_id)
+            if ref is None:
+                self._omni_prompts.pop(voice_id, None)
+                self._omni_prompt_keys.pop(voice_id, None)
+                raise ValueError(f"Không tìm thấy tệp WAV mẫu cho giọng '{voice_id}': {wav}")
+            wav, transcript, meta_path, expected_meta_fp = ref
+
+        wav_fp = ""
+        if wav.is_file():
+            try:
+                wav_fp = _omni_wav_fingerprint(wav)
+            except OSError:
+                wav_fp = ""
+        if not wav_fp and not reloaded:
+            self._reload_omni_catalog()
+            reloaded = True
+            ref = self._omni_refs.get(voice_id)
+            if ref is None:
+                self._omni_prompts.pop(voice_id, None)
+                self._omni_prompt_keys.pop(voice_id, None)
+                raise ValueError(f"Không tìm thấy tệp WAV mẫu cho giọng '{voice_id}': {wav}")
+            wav, transcript, _, _ = ref
+            if wav.is_file():
+                try:
+                    wav_fp = _omni_wav_fingerprint(wav)
+                except OSError:
+                    wav_fp = ""
+        if not wav_fp:
+            self._omni_prompts.pop(voice_id, None)
+            self._omni_prompt_keys.pop(voice_id, None)
+            raise ValueError(f"Không tìm thấy tệp WAV mẫu cho giọng '{voice_id}': {wav}")
+
+        ref_text = transcript.strip()
+        cache_key = (str(wav), ref_text, wav_fp)
+        prompt = self._omni_prompts.get(voice_id)
+        if prompt is not None and self._omni_prompt_keys.get(voice_id) == cache_key:
+            self._omni_prompts.pop(voice_id, None)
+            self._omni_prompts[voice_id] = prompt
+            return prompt
+
+        # Pass explicit "" (never None) for audio-only samples so OmniVoice 0.2.1 encodes
+        # genuine reference audio tokens without auto-loading/downloading Whisper ASR.
+        prompt = self.model.create_voice_clone_prompt(
+            ref_audio=str(wav),
+            ref_text=ref_text,
+            preprocess_prompt=False,
+        )
+        self._store_omni_prompt(voice_id, prompt, cache_key)
+        return prompt
+
+    def synthesize_batch(self, request: dict[str, Any]) -> dict[str, Any]:
+        clips = request.get('clips')
+        if (self.engine != 'omnivoice' or not _is_list(clips) or not 1 <= len(clips) <= 8
+                or not all(_is_dict(item) for item in clips)):
+            raise ValueError('OmniVoice batch must contain 1 to 8 clips')
+        items = [self._speech_request(item) for item in clips]
+        if len({item[3] for item in items}) != len(items):
+            raise ValueError('Batch output paths must be distinct')
+        batch_prompts: dict[str, Any] = {}
+        prompts = [
+            batch_prompts[voice]
+            if voice in batch_prompts
+            else batch_prompts.setdefault(voice, self._omni_prompt(voice))
+            for _, voice, _, _ in items
+        ]
+        audios = self.model.generate(
+            text=[text for text, _, _, _ in items],
+            language=[self._omni_language_id(lang.strip().lower().replace('_', '-')) for _, _, lang, _ in items],
+            voice_clone_prompt=prompts,
+            denoise=False, guidance_scale=2.3,
+            # Silence detection and fades can erase quiet terminal speech.
+            postprocess_output=False, fade_duration=0,
+        )
+        if len(audios) != len(items):
+            raise RuntimeError('OmniVoice returned an incorrect batch size')
+        for index, (audio, (_, _, _, output)) in enumerate(zip(audios, items, strict=True)):
+            try:
+                _write_mono_wav(output, audio, self.sample_rate)
+            except ValueError as exc:
+                setattr(exc, '_tts_diagnostics', {**getattr(exc, '_tts_diagnostics', {}), 'batch_index': index})
+                raise
+        return {'outputs': [str(output) for _, _, _, output in items], 'sample_rate': self.sample_rate}
+
+    def synthesize(self, request: dict[str, Any]) -> dict[str, Any]:
+        text, voice_id, language, output = self._speech_request(request)
+        audio: Any
+
+        if self.engine == "vieneu":
+            audio = self.model.infer(text, voice=voice_id)
+            sr = self.sample_rate
+        elif self.engine == "omnivoice":
+            prompt = self._omni_prompt(voice_id)
+            locale = language.strip().lower().replace("_", "-")
+            audio, = self.model.generate(text=text, language=self._omni_language_id(locale), voice_clone_prompt=prompt,
+                                         denoise=False, guidance_scale=2.3, postprocess_output=False, fade_duration=0)
+            sr = self.sample_rate
+        elif self._kokoro_mode == "sherpa":
+            sid = self._kokoro_sids[voice_id]
+            generated = self.model.generate(text, sid=sid, speed=1.0)
+            audio = generated.samples
+            sr = int(generated.sample_rate)
+        elif self._kokoro_mode == "native":
+            import numpy as np
+
+            KPipeline = importlib.import_module('kokoro').KPipeline
+            lang_code = voice_id[0].lower()
+            pipeline = self._kokoro_pipelines.get(lang_code)
+            if pipeline is None:
+                pipeline = KPipeline(lang_code=lang_code, repo_id=self._kokoro_repo_id, model=self.model)
+                self._kokoro_pipelines[lang_code] = pipeline
+            pt_path = self._kokoro_pt_paths[voice_id]
+            parts: list[np.ndarray[Any, np.dtype[Any]]] = []
+            for result in pipeline(text, voice=str(pt_path)):
+                if result.audio is not None:
+                    chunk = result.audio.detach().cpu().numpy() if hasattr(result.audio, "detach") else np.asarray(result.audio)
+                    if chunk.size:
+                        parts.append(chunk)
+            if not parts:
+                raise RuntimeError(f"Kokoro returned no audio for voice {voice_id!r}")
+            audio = np.concatenate(parts)
+            sr = self.sample_rate
+        else:
+            raise RuntimeError("Worker model state is uninitialized")
+
+        _write_mono_wav(output, audio, sr)
+        return {"output_path": str(output), "sample_rate": sr}
+
+    def dispatch(self, request: dict[str, Any]) -> Any:
+        if not _is_dict(request) or not isinstance(request.get("command"), str):
+            raise ValueError("Worker request must contain a string 'command'")
+        cmd = request["command"]
+        if cmd == "load":
+            return self.load(request)
+        if cmd == "voices":
+            return self.voices()
+        if cmd == "synthesize":
+            return self.synthesize(request)
+        if cmd == 'synthesize_batch':
+            return self.synthesize_batch(request)
+        if cmd == "create_voice":
+            return self._create_omni_voice(request)
+        if cmd == "close":
+            return None
+        raise ValueError(f"Unknown worker command: {cmd!r}")
+
+
+def main() -> None:
+    # Keep native/SDK stdout writes away from the JSON-lines protocol fd.
+    protocol = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    worker = Worker()
+    for line in sys.stdin:
+        request: Any = None
+        try:
+            request = json.loads(line)
+            with contextlib.redirect_stdout(sys.stderr):
+                result = worker.dispatch(request)
+            reply: dict[str, Any] = {"ok": True, "result": result}
+        except ValueError as exc:
+            reply = {"ok": False, "error_type": "ValueError", "error": str(exc)}
+            if hasattr(exc, '_tts_diagnostics'):
+                reply['audio_diagnostics'] = getattr(exc, '_tts_diagnostics')
+        except Exception as exc:
+            reply = {"ok": False, "error_type": type(exc).__name__, "error": str(exc)}
+        protocol.write(json.dumps(reply, ensure_ascii=False) + "\n")
+        protocol.flush()
+        if _is_dict(request) and request.get("command") == "close":
+            break
+    protocol.close()
+
+
+if __name__ == "__main__":
+    main()

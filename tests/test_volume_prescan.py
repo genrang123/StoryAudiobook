@@ -8,21 +8,22 @@ import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
 
 import pytest
 
-from story_audiobook.backend import UncertainError
-from story_audiobook.chat_client import ChatClient, ChatConfig, ChatError, ChatSchemaError, MAX_SCHEMA_ATTEMPTS
-from story_audiobook.importers import DraftChapter
-from story_audiobook.legacy_runs import discover_legacy, import_legacy
-from story_audiobook.registry import internal_id, register_character, registry, resolve_id, voice_role
-from story_audiobook.store import AnalysisSpan, Project
-from story_audiobook.volume_prescan import (
+from story_audiobook.pipeline.backend import UncertainError
+from story_audiobook.chat.chat_client import ChatClient, ChatConfig, ChatError, ChatSchemaError, MAX_SCHEMA_ATTEMPTS
+from story_audiobook.projects.importers import DraftChapter
+from story_audiobook.projects.legacy_runs import discover_legacy, import_legacy
+from story_audiobook.projects.registry import internal_id, register_character, registry, resolve_id, voice_role
+from story_audiobook.projects.store import AnalysisSpan, Project
+from story_audiobook.projects.volume_prescan import (
     chapter_pov, eligible, prescan_pending, prescan_volume, volume_characters,
 )
-from story_audiobook.volume_runs import delete_run, list_runs, new_run, select_run
+from story_audiobook.projects.volume_runs import delete_run, list_runs, new_run, select_run
 
 
 class Endpoint:
@@ -571,11 +572,30 @@ def test_hesitation_matching_never_completes_partial_names_or_joins_sentences(tm
         assert len(chat.calls) == 1 and registry(project) == []
 
 
-def test_example_chapter_two_accepts_full_name_with_spoken_hesitation(tmp_path):
-    from pathlib import Path
-    from story_audiobook.importers import load_epub
+def build_chapter_two_epub(tmp_path: Path) -> Path:
+    from test_quick_project import build_epub
 
-    source = Path(__file__).resolve().parents[1] / 'example' / 'v1.epub'
+    chapter_two_body = '</p><p>'.join([
+        '“My name’s Hirata Yousuke.”',
+        'The helper, a girl wearing my high school’s uniform, gave her brave and frank opinion to the boy.',
+        '“My name is Kushida Kikyou.”',
+        '“Um… My name is Inogashira…Kokoro.”',
+    ])
+    return build_epub(
+        tmp_path / 'sample_volume.epub',
+        ['en'],
+        [
+            ('Chapter 1: Morning', 'The bus rolled quietly toward the school gate.'),
+            ('Chapter 2: Introductions', chapter_two_body),
+            ('Chapter 3: After School', 'Students left the homeroom in small groups.'),
+        ],
+    )
+
+
+def test_example_chapter_two_accepts_full_name_with_spoken_hesitation(tmp_path: Path) -> None:
+    from story_audiobook.projects.importers import load_epub
+
+    source = build_chapter_two_epub(tmp_path)
     chapters, _ = load_epub(source)
     chapter = next(row for row in chapters if row.title.startswith('Chapter 2:'))
     quote = next(line for line in chapter.text.splitlines() if 'My name is Inogashira…Kokoro.' in line)
@@ -590,11 +610,10 @@ def test_example_chapter_two_accepts_full_name_with_spoken_hesitation(tmp_path):
 
 @pytest.mark.parametrize('alias', ['the helper, a girl wearing my high school’s uniform',
                                  'The Helper, A Girl Wearing My High School’s Uniform'])
-def test_example_chapter_two_alias_case_keeps_exact_quotes_and_saved_scan(tmp_path, alias):
-    from pathlib import Path
-    from story_audiobook.importers import load_epub
+def test_example_chapter_two_alias_case_keeps_exact_quotes_and_saved_scan(tmp_path: Path, alias) -> None:
+    from story_audiobook.projects.importers import load_epub
 
-    source = Path(__file__).resolve().parents[1] / 'example' / 'v1.epub'
+    source = build_chapter_two_epub(tmp_path)
     chapters, _ = load_epub(source)
     chapter = next(row for row in chapters if row.title.startswith('Chapter 2:'))
     quote = 'The helper, a girl wearing my high school’s uniform, gave her brave and frank opinion to the boy.'
@@ -616,7 +635,7 @@ def test_example_chapter_two_alias_case_keeps_exact_quotes_and_saved_scan(tmp_pa
 
 
 def test_case_insensitive_label_never_accepts_a_case_changed_source_quote(tmp_path):
-    from story_audiobook.volume_prescan import _validate
+    from story_audiobook.projects.volume_prescan import _validate
 
     with Project(tmp_path / 'book', create=True) as project:
         _append(project, ['Alice greeted the helper.'])
@@ -857,7 +876,7 @@ def test_uncertain_evidence_repair_requires_approval_and_never_resends_source(tm
 
 
 def test_remapped_pending_evidence_draft_keeps_unknown_chapter_invalid():
-    from story_audiobook.volume_prescan import remap_result
+    from story_audiobook.projects.volume_prescan import remap_result
 
     raw = {'new_or_updated_characters': [_row('char_alice', 'Alice', 2, 'Alice waited.')],
            'chapter_povs': [{'chapter': 1, 'pov_type': 'first_person', 'pov_character_id': 'char_alice'}],
@@ -914,7 +933,7 @@ def test_registry_merge_failure_logs_safe_alias_detail_and_rolls_back_without_re
         register_character(*args, **kwargs)
         raise ValueError(secret)
 
-    monkeypatch.setattr('story_audiobook.registry.register_character', fail_after_write)
+    monkeypatch.setattr('story_audiobook.projects.registry.register_character', fail_after_write)
     with Project(tmp_path / 'book', create=True) as project:
         volume = _append(project, ['Alice waited.'])
         chat = Endpoint()
@@ -1046,7 +1065,7 @@ def test_saved_prescan_survives_provider_changes_after_reopen(tmp_path, config):
 
 @pytest.mark.parametrize('change', ['instruction', 'schema', 'source_hash'])
 def test_provider_independent_scan_still_rejects_changed_source_or_contract(tmp_path, monkeypatch, change):
-    from story_audiobook import volume_prescan
+    from story_audiobook.projects import volume_prescan
 
     with Project(tmp_path / 'book', create=True) as project:
         volume = _append(project, ['Alice waited.'])
@@ -1391,7 +1410,7 @@ def test_finished_old_unknown_cache_and_old_failed_draft_use_targeted_resolution
 
 
 def test_legacy_pov_check_migration_preserves_rows_and_accepts_unknown_on_reopen(tmp_path):
-    from story_audiobook.volume_prescan import migrate
+    from story_audiobook.projects.volume_prescan import migrate
 
     root = tmp_path / 'book'
     with Project(root, create=True) as project:
@@ -1416,7 +1435,7 @@ def test_legacy_pov_check_migration_preserves_rows_and_accepts_unknown_on_reopen
             with project.script_transaction():
                 project.db.execute("UPDATE chapter_povs SET pov_type='third_person' WHERE chapter=2")
     with Project(root) as project:
-        assert project.db.execute('PRAGMA user_version').fetchone() == (11,)
+        assert project.db.execute('PRAGMA user_version').fetchone() == (12,)
         assert chapter_pov(project, 1) == {'pov_type': 'first_person', 'pov_character_id': None}
 
 
@@ -1472,7 +1491,7 @@ def test_fourth_send_evidence_repair_finalizes_unknown_without_fifth_send(tmp_pa
 
 
 def test_pov_provenance_and_pending_registry_remap_with_copied_chapters():
-    from story_audiobook.volume_prescan import remap_result
+    from story_audiobook.projects.volume_prescan import remap_result
 
     value = {'new_or_updated_characters': [], 'chapter_povs': [], '_pov_resolution_done': True,
              '_registry': [{'id': 'char_old', 'canonical_name': 'Alice', 'aliases': []}],
