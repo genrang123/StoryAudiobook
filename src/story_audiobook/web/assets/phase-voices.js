@@ -20,7 +20,37 @@
     vieneu: "VieNeu",
     omnivoice: "OmniVoice",
     kokoro: "Kokoro ONNX",
+    espeak: "eSpeak NG",
+    supertonic: "Supertonic 3",
   };
+
+  function resolveEditionEngineChoices(detail) {
+    const edition = detail && detail.edition && typeof detail.edition === "object" ? detail.edition : null;
+    if (!edition) return [];
+    const seen = new Set();
+    const out = [];
+    const pushEng = (rawId) => {
+      const id = typeof rawId === "string" ? rawId.trim().toLowerCase() : "";
+      if (!id || seen.has(id) || !Object.hasOwn(ENGINE_LABELS, id)) return;
+      seen.add(id);
+      out.push({ id, label: ENGINE_LABELS[id] || id });
+    };
+    if (Array.isArray(edition.tts_engine_choices) && edition.tts_engine_choices.length > 0) {
+      for (const item of edition.tts_engine_choices) {
+        if (!item || typeof item !== "object" || item.compatible === false) continue;
+        pushEng(item.id || item.engine);
+      }
+    } else {
+      const lang = typeof edition.language === "string" ? edition.language.trim().toLowerCase().split("-")[0] : "vi";
+      const defaults = lang === "vi"
+        ? ["vieneu", "omnivoice"]
+        : (lang === "en" || lang === "zh" ? ["kokoro", "espeak", "omnivoice"] : ["omnivoice"]);
+      for (const engId of defaults) pushEng(engId);
+      if (edition.tts_engine) pushEng(edition.tts_engine);
+    }
+    if (edition.tts_engine_override) pushEng(edition.tts_engine_override);
+    return out;
+  }
 
   const SYSTEM_ROLE_LABELS = {
     narrator: "Người kể chuyện",
@@ -120,7 +150,10 @@
       apiRequest: null,
       showToast: null,
       ttsInstall: null,
+      onRequestSingleVoice: null,
     },
+    singleVoiceSelectedId: "",
+    singleVoiceError: "",
     expandedRole: null,
     previewRole: null,
     previewVoiceId: "",
@@ -151,13 +184,83 @@
     return typeof window !== "undefined" ? (window.StoryAudiobookAvatars || null) : null;
   }
 
+  function getEditionLanguage(detail) {
+    const raw = detail && detail.edition && typeof detail.edition.language === "string"
+      ? detail.edition.language.trim().toLowerCase()
+      : "";
+    return raw;
+  }
+
+  function isCommercialEdition(detail, voices) {
+    if (detail && detail.edition && typeof detail.edition.purpose === "string") {
+      return detail.edition.purpose.trim().toLowerCase() === "commercial";
+    }
+    if (voices && typeof voices.purpose === "string") {
+      return voices.purpose.trim().toLowerCase() === "commercial";
+    }
+    return false;
+  }
+
+  function isCommercialEngineBlocked(detail, voices) {
+    if (!isCommercialEdition(detail, voices)) return false;
+    const rights = detail && detail.edition && detail.edition.rights && typeof detail.edition.rights === "object"
+      ? detail.edition.rights
+      : null;
+    if (rights && (rights.engine_eligible === false || rights.audio_allowed === false)) return true;
+    if (voices && voices.engine_eligible === false) return true;
+    const rawStatus = String(
+      (rights && rights.status) ||
+      (detail && detail.edition && detail.edition.rights_state) ||
+      "",
+    ).trim().toLowerCase();
+    return Boolean(
+      rawStatus === "unknown_engine" ||
+      rawStatus === "blocked_non_commercial" ||
+      rawStatus === "unverified_assets" ||
+      rawStatus === "unverified_voice_rights",
+    );
+  }
+
+  function resolveSingleVoiceCandidates(detail, voices) {
+    if (!voices || typeof voices !== "object") return [];
+    const isCommercial = isCommercialEdition(detail, voices);
+    if (isCommercial && isCommercialEngineBlocked(detail, voices)) {
+      return [];
+    }
+    const explicitEligible = Array.isArray(voices.eligible_voices)
+      ? voices.eligible_voices
+      : (Array.isArray(voices.commercial_eligible_voices) ? voices.commercial_eligible_voices : null);
+    if (isCommercial && explicitEligible) {
+      return explicitEligible.filter((v) => (
+        v && v.id && v.commercial_eligible === true && v.rights_status !== "unverified" && v.rights_status !== "blocked"
+      ));
+    }
+    const catalog = Array.isArray(voices.catalog_voices) ? voices.catalog_voices : [];
+    if (!isCommercial) return catalog.filter((v) => v && v.id);
+    return catalog.filter((v) => {
+      if (!v || !v.id) return false;
+      if (v.commercial_eligible === false || v.eligible === false) return false;
+      if (
+        v.commercial_eligible === true ||
+        v.eligible === true ||
+        v.rights_status === "verified" ||
+        v.rights_status === "commercial_ready" ||
+        v.rights_status === "eligible"
+      ) {
+        return true;
+      }
+      return false;
+    });
+  }
+
   function buildScopeKey(detail) {
     if (!detail || !detail.id) return "";
     const runNum = Number.isInteger(detail.active_run_number) ? detail.active_run_number : 1;
     const vol = detail.selected_volume_id === undefined
       ? "default"
       : (detail.selected_volume_id === null ? "all" : String(detail.selected_volume_id));
-    return `${detail.id}|${runNum}|${vol}`;
+    const lang = getEditionLanguage(detail);
+    return lang ? `${detail.id}|${runNum}|${vol}|${lang}` : `${detail.id}|${runNum}|${vol}`;
   }
 
   function voicesMatchesDetail(detail, voices) {
@@ -175,6 +278,11 @@
       detail.selected_volume_id !== undefined &&
       voices.selected_volume_id !== detail.selected_volume_id
     ) {
+      return false;
+    }
+    const detailLang = getEditionLanguage(detail);
+    const voicesLang = typeof voices.language === "string" ? voices.language.trim().toLowerCase() : "";
+    if (detailLang && voicesLang && detailLang !== voicesLang) {
       return false;
     }
     return true;
@@ -525,6 +633,10 @@
       expected_run_number: detail.active_run_number || 1,
       volume_id: detail.selected_volume_id === undefined ? null : detail.selected_volume_id,
     };
+    const edLang = getEditionLanguage(detail);
+    if (edLang) {
+      body.language = edLang;
+    }
     if (voices.voice_revision) {
       body.expected_voice_revision = voices.voice_revision;
     }
@@ -642,6 +754,138 @@
         key: "Trình duyệt không thể bắt đầu phát mẫu giọng đọc. Bấm Thử lại để phát.",
       });
       updateAllCardStates();
+    }
+  }
+
+  async function startSingleVoicePreview(voiceId, voiceLabel) {
+    const detail = state.detail;
+    const voices = state.voices;
+    const apiRequest = state.callbacks.apiRequest;
+    if (!state.active || !detail || !voices || !voiceId || typeof apiRequest !== "function") return;
+    if (state.previewRole === "__single__" && state.previewStatus !== "idle") {
+      stopPreview();
+      renderSingleVoicePanel();
+      return;
+    }
+
+    stopPreview();
+    state.singleVoiceError = "";
+    const reqSeq = ++state.previewReqSeq;
+    const startScopeKey = state.scopeKey;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    state.previewAbort = ctrl;
+    state.previewRole = "__single__";
+    state.previewVoiceId = voiceId;
+    state.previewStatus = "loading";
+    state.previewSource = "synthesize";
+    updateAllCardStates();
+    renderSingleVoicePanel();
+
+    const useCatalogPreview = Boolean(voices && typeof voices.engine === "string" && voices.engine.trim());
+    const edLang = getEditionLanguage(detail);
+    const previewUrl = useCatalogPreview
+      ? "/api/tts/voices/preview"
+      : `/api/projects/${encodeURIComponent(detail.id)}/voices/preview`;
+    const body = useCatalogPreview
+      ? {
+          engine: voices.engine.trim(),
+          voice_id: voiceId,
+          language: edLang || undefined,
+        }
+      : {
+          role: "narrator",
+          voice_id: voiceId,
+          sample_kind: "dialogue",
+          expected_run_number: detail.active_run_number || 1,
+          volume_id: detail.selected_volume_id === undefined ? null : detail.selected_volume_id,
+        };
+    if (!useCatalogPreview) {
+      if (edLang) body.language = edLang;
+      if (voices.voice_revision) body.expected_voice_revision = voices.voice_revision;
+    }
+
+    let payload = null;
+    try {
+      payload = await apiRequest(previewUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+    } catch (err) {
+      if (reqSeq !== state.previewReqSeq) return;
+      state.previewAbort = null;
+      if (err && err.name === "AbortError") return;
+      state.previewRole = null;
+      state.previewVoiceId = "";
+      state.previewStatus = "idle";
+      state.singleVoiceError = (err && err.message) ? String(err.message) : t("Không thể tạo mẫu nghe thử giọng đọc. Bấm Thử lại để kiểm tra lại.");
+      renderSingleVoicePanel();
+      return;
+    }
+
+    if (reqSeq !== state.previewReqSeq || !state.active || state.scopeKey !== startScopeKey) return;
+    state.previewAbort = null;
+
+    const audioUrl = payload && typeof payload.audio_url === "string" ? payload.audio_url : "";
+    if (!audioUrl || !audioUrl.startsWith("/api/")) {
+      state.previewRole = null;
+      state.previewVoiceId = "";
+      state.previewStatus = "idle";
+      state.singleVoiceError = t("Máy chủ cục bộ không trả về đường dẫn âm thanh nghe thử hợp lệ.");
+      renderSingleVoicePanel();
+      return;
+    }
+
+    const audio = ensureAudioElement();
+    if (!audio) {
+      state.previewRole = null;
+      state.previewVoiceId = "";
+      state.previewStatus = "idle";
+      state.singleVoiceError = t("Trình duyệt không hỗ trợ phần tử phát âm thanh cục bộ.");
+      renderSingleVoicePanel();
+      return;
+    }
+    if (state.rootEl && audio.parentNode !== state.rootEl && typeof state.rootEl.appendChild === "function") {
+      state.rootEl.appendChild(audio);
+    }
+    pauseMainPlayerIfPlaying();
+    bindMainAudioCollisionGuard();
+
+    audio.onended = () => {
+      if (reqSeq !== state.previewReqSeq) return;
+      state.previewRole = null;
+      state.previewVoiceId = "";
+      state.previewStatus = "idle";
+      renderSingleVoicePanel();
+    };
+    audio.onerror = () => {
+      if (reqSeq !== state.previewReqSeq) return;
+      state.previewRole = null;
+      state.previewVoiceId = "";
+      state.previewStatus = "idle";
+      state.singleVoiceError = t("Không phát được tệp mẫu giọng đọc cục bộ. Bấm Thử lại để phát lại.");
+      renderSingleVoicePanel();
+    };
+
+    audio.src = audioUrl;
+    state.previewStatus = "playing";
+    renderSingleVoicePanel();
+
+    try {
+      const playRes = typeof audio.play === "function" ? audio.play() : null;
+      if (playRes && typeof playRes.then === "function") {
+        await playRes;
+      }
+    } catch (err) {
+      if (reqSeq !== state.previewReqSeq) return;
+      if (err && err.name === "AbortError") return;
+      resetAudioElement(audio);
+      state.previewRole = null;
+      state.previewVoiceId = "";
+      state.previewStatus = "idle";
+      state.singleVoiceError = t("Trình duyệt không thể bắt đầu phát mẫu giọng đọc. Bấm Thử lại để phát.");
+      renderSingleVoicePanel();
     }
   }
 
@@ -843,6 +1087,30 @@
       lockChip.title = t("Giữ nguyên giọng này khi chạy lại bước 3. Gán giọng");
       refs.badgesEl.appendChild(lockChip);
     }
+    if (isCommercialEdition(state.detail, voices) && item.assigned) {
+      const engineBlocked = isCommercialEngineBlocked(state.detail, voices);
+      const itemStatus = String(item.rights_status || "").trim().toLowerCase();
+      const eligible = !engineBlocked && item.commercial_eligible !== false && (
+        item.commercial_eligible === true ||
+        itemStatus === "verified" ||
+        itemStatus === "commercial_ready" ||
+        itemStatus === "eligible"
+      );
+      const unverified = engineBlocked ||
+        item.commercial_eligible === false ||
+        itemStatus === "unverified" ||
+        itemStatus === "blocked" ||
+        itemStatus === "unverified_voice_rights" ||
+        itemStatus === "blocked_non_commercial" ||
+        itemStatus === "unknown_engine" ||
+        itemStatus === "custom_unverified";
+      if (eligible || unverified) {
+        const rightsChip = document.createElement("span");
+        rightsChip.className = eligible ? "pv-chip pv-chip-rights-ok" : "pv-chip pv-chip-rights-warn";
+        rightsChip.textContent = eligible ? t("Đủ quyền bán") : t("Chưa xác minh quyền bán");
+        refs.badgesEl.appendChild(rightsChip);
+      }
+    }
 
     const voiceInfo = describeRoleVoice(item, voices);
     refs.voicePill.textContent = voiceInfo.text;
@@ -980,8 +1248,29 @@
     const engineChip = document.createElement("span");
     engineChip.className = "pv-meta-chip pv-engine-chip";
 
+    const editionEngineRow = document.createElement("div");
+    editionEngineRow.className = "pv-edition-engine-row";
+    editionEngineRow.hidden = true;
+    const editionEngineLabel = document.createElement("label");
+    editionEngineLabel.className = "pv-edition-engine-label";
+    editionEngineLabel.htmlFor = "pv-edition-tts-engine-select";
+    editionEngineLabel.textContent = t("Bộ đọc bản này");
+    const editionEngineSelect = document.createElement("select");
+    editionEngineSelect.id = "pv-edition-tts-engine-select";
+    editionEngineSelect.className = "pv-edition-engine-select";
+    editionEngineSelect.dataset.pvEditionEngineSelect = "1";
+    editionEngineSelect.setAttribute("aria-label", t("Bộ đọc cho bản ngôn ngữ hiện tại"));
+    editionEngineSelect.addEventListener("change", () => {
+      if (typeof state.callbacks.onChangeEditionEngine === "function") {
+        state.callbacks.onChangeEditionEngine(editionEngineSelect.value);
+      }
+    });
+    editionEngineRow.appendChild(editionEngineLabel);
+    editionEngineRow.appendChild(editionEngineSelect);
+
     meta.appendChild(countChip);
     meta.appendChild(engineChip);
+    meta.appendChild(editionEngineRow);
 
     header.appendChild(headingGroup);
     header.appendChild(meta);
@@ -997,6 +1286,81 @@
     ttsBanner.setAttribute("role", "status");
     ttsBanner.hidden = true;
 
+    const singleVoiceBox = document.createElement("div");
+    singleVoiceBox.className = "pv-single-voice-box";
+    singleVoiceBox.setAttribute("role", "region");
+    singleVoiceBox.setAttribute("aria-label", t("Dùng một giọng cho cả cuốn"));
+    singleVoiceBox.hidden = true;
+
+    const singleVoiceHead = document.createElement("div");
+    singleVoiceHead.className = "pv-single-voice-head";
+    const singleVoiceTitle = document.createElement("h3");
+    singleVoiceTitle.className = "pv-single-voice-title";
+    singleVoiceTitle.textContent = t("Dùng một giọng cho cả cuốn");
+    const singleVoiceHint = document.createElement("p");
+    singleVoiceHint.className = "pv-single-voice-hint";
+    singleVoiceHead.appendChild(singleVoiceTitle);
+    singleVoiceHead.appendChild(singleVoiceHint);
+
+    const singleVoiceControls = document.createElement("div");
+    singleVoiceControls.className = "pv-single-voice-controls";
+    const singleVoiceSelect = document.createElement("select");
+    singleVoiceSelect.className = "pv-single-voice-select";
+    singleVoiceSelect.setAttribute("aria-label", t("Chọn giọng dùng cho cả cuốn"));
+    singleVoiceSelect.addEventListener("change", () => {
+      state.singleVoiceSelectedId = singleVoiceSelect.value || "";
+      state.singleVoiceError = "";
+      renderSingleVoicePanel();
+    });
+
+    const singleVoicePreviewBtn = document.createElement("button");
+    singleVoicePreviewBtn.type = "button";
+    singleVoicePreviewBtn.className = "pv-btn pv-single-preview-btn";
+    singleVoicePreviewBtn.dataset.pvSingleAction = "preview";
+    singleVoicePreviewBtn.addEventListener("click", () => {
+      const selectedOpt = singleVoiceSelect.options && singleVoiceSelect.selectedIndex >= 0
+        ? singleVoiceSelect.options[singleVoiceSelect.selectedIndex]
+        : null;
+      startSingleVoicePreview(singleVoiceSelect.value, selectedOpt ? selectedOpt.textContent : singleVoiceSelect.value);
+    });
+
+    const singleVoiceApplyBtn = document.createElement("button");
+    singleVoiceApplyBtn.type = "button";
+    singleVoiceApplyBtn.className = "pv-btn pv-single-apply-btn";
+    singleVoiceApplyBtn.dataset.pvSingleAction = "apply";
+    singleVoiceApplyBtn.addEventListener("click", () => {
+      if (typeof state.callbacks.onRequestSingleVoice !== "function") return;
+      const voiceId = singleVoiceSelect.value || "";
+      if (!voiceId) return;
+      const selectedOpt = singleVoiceSelect.options && singleVoiceSelect.selectedIndex >= 0
+        ? singleVoiceSelect.options[singleVoiceSelect.selectedIndex]
+        : null;
+      const scopedRoles = state.voices && Array.isArray(state.voices.roles)
+        ? state.voices.roles.filter((r) => r && r.in_scope !== false)
+        : [];
+      const assignedCount = scopedRoles.filter((r) => r.assigned).length;
+      state.callbacks.onRequestSingleVoice({
+        voiceId,
+        voiceLabel: selectedOpt ? selectedOpt.textContent : voiceId,
+        language: getEditionLanguage(state.detail) || "vi",
+        assignedCount,
+        opener: singleVoiceApplyBtn,
+      });
+    });
+
+    singleVoiceControls.appendChild(singleVoiceSelect);
+    singleVoiceControls.appendChild(singleVoicePreviewBtn);
+    singleVoiceControls.appendChild(singleVoiceApplyBtn);
+
+    const singleVoiceStatus = document.createElement("p");
+    singleVoiceStatus.className = "pv-single-voice-status";
+    singleVoiceStatus.setAttribute("role", "status");
+    singleVoiceStatus.hidden = true;
+
+    singleVoiceBox.appendChild(singleVoiceHead);
+    singleVoiceBox.appendChild(singleVoiceControls);
+    singleVoiceBox.appendChild(singleVoiceStatus);
+
     const emptyBox = document.createElement("div");
     emptyBox.className = "pv-empty";
     emptyBox.hidden = true;
@@ -1008,6 +1372,7 @@
     root.appendChild(header);
     root.appendChild(installSlot);
     root.appendChild(ttsBanner);
+    root.appendChild(singleVoiceBox);
     root.appendChild(emptyBox);
     root.appendChild(list);
 
@@ -1018,8 +1383,116 @@
 
     host.appendChild(root);
     state.rootEl = root;
-    state.rootEl._pvRefs = { title, subtitle, countChip, engineChip, installSlot, ttsBanner, emptyBox, list };
+    state.rootEl._pvRefs = {
+      title,
+      subtitle,
+      countChip,
+      engineChip,
+      editionEngineRow,
+      editionEngineLabel,
+      editionEngineSelect,
+      installSlot,
+      ttsBanner,
+      singleVoiceBox,
+      singleVoiceTitle,
+      singleVoiceHint,
+      singleVoiceSelect,
+      singleVoicePreviewBtn,
+      singleVoiceApplyBtn,
+      singleVoiceStatus,
+      emptyBox,
+      list,
+    };
     return root;
+  }
+
+  function renderSingleVoicePanel() {
+    if (!state.rootEl || !state.rootEl._pvRefs) return;
+    const refs = state.rootEl._pvRefs;
+    const box = refs.singleVoiceBox;
+    if (!box) return;
+    const detail = state.detail;
+    const voices = state.voices;
+    const showPanel = Boolean(
+      detail &&
+      voices &&
+      (detail.edition || voices.single_voice_supported) &&
+      typeof state.callbacks.onRequestSingleVoice === "function",
+    );
+    if (!showPanel) {
+      box.hidden = true;
+      return;
+    }
+
+    box.hidden = false;
+    box.setAttribute("aria-label", t("Dùng một giọng cho cả cuốn"));
+    refs.singleVoiceTitle.textContent = t("Dùng một giọng cho cả cuốn");
+    const isCommercial = isCommercialEdition(detail, voices);
+    refs.singleVoiceHint.textContent = isCommercial
+      ? t("Chỉ hiển thị giọng đã xác minh quyền thương mại. Bạn có thể nghe thử đoạn thoại trước khi xác nhận thay toàn bộ vai.")
+      : t("Chọn một giọng đọc cho toàn bộ vai trong bản ngôn ngữ này. Nghe thử đoạn thoại trước khi áp dụng.");
+
+    const candidates = resolveSingleVoiceCandidates(detail, voices);
+    const select = refs.singleVoiceSelect;
+    select.setAttribute("aria-label", t("Chọn giọng dùng cho cả cuốn"));
+    const nextSig = candidates.map((v) => `${v.id}\u0000${v.label || ""}`).join("\u0001");
+    if (select.dataset.pvSingleSig !== nextSig) {
+      select.textContent = "";
+      if (candidates.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = isCommercial
+          ? t("Chưa có giọng đủ quyền bán")
+          : t("Chưa có giọng trong danh mục");
+        select.appendChild(opt);
+      } else {
+        for (const v of candidates) {
+          const opt = document.createElement("option");
+          opt.value = v.id;
+          opt.textContent = v.label ? `${v.label} (${v.id})` : v.id;
+          select.appendChild(opt);
+        }
+      }
+      select.dataset.pvSingleSig = nextSig;
+    }
+
+    if (candidates.length > 0) {
+      const keepVal = state.singleVoiceSelectedId && candidates.some((v) => v.id === state.singleVoiceSelectedId)
+        ? state.singleVoiceSelectedId
+        : candidates[0].id;
+      state.singleVoiceSelectedId = keepVal;
+      if (select.value !== keepVal) select.value = keepVal;
+    } else {
+      state.singleVoiceSelectedId = "";
+      select.value = "";
+    }
+
+    const canEdit = voices.can_edit !== false && !(detail.job && detail.job.active);
+    const hasCandidates = candidates.length > 0;
+    const isPreviewingSingle = state.previewRole === "__single__" && state.previewStatus !== "idle";
+    select.disabled = !hasCandidates || !canEdit;
+
+    refs.singleVoicePreviewBtn.disabled = !hasCandidates || voices.tts_ready === false;
+    refs.singleVoicePreviewBtn.textContent = isPreviewingSingle
+      ? (state.previewStatus === "loading" ? t("Đang tạo mẫu… · Hủy") : t("Dừng nghe thử"))
+      : t("Nghe thử đoạn thoại");
+
+    refs.singleVoiceApplyBtn.disabled = !hasCandidates || !canEdit;
+    refs.singleVoiceApplyBtn.textContent = t("Dùng cho cả cuốn");
+
+    if (state.singleVoiceError) {
+      refs.singleVoiceStatus.hidden = false;
+      refs.singleVoiceStatus.className = "pv-single-voice-status is-error";
+      refs.singleVoiceStatus.textContent = state.singleVoiceError;
+    } else if (isCommercial && !hasCandidates) {
+      refs.singleVoiceStatus.hidden = false;
+      refs.singleVoiceStatus.className = "pv-single-voice-status is-warning";
+      refs.singleVoiceStatus.textContent = t("Chưa có giọng cục bộ nào được xác minh quyền thương mại cho ngôn ngữ này.");
+    } else {
+      refs.singleVoiceStatus.hidden = true;
+      refs.singleVoiceStatus.className = "pv-single-voice-status";
+      refs.singleVoiceStatus.textContent = "";
+    }
   }
 
   function renderLoading(host) {
@@ -1030,13 +1503,63 @@
     if (refs.list) refs.list.setAttribute("aria-label", t("Danh sách nhân vật và người kể chuyện đã gán giọng"));
     refs.countChip.textContent = t("Đang đồng bộ…");
     refs.engineChip.hidden = true;
+    if (refs.editionEngineRow) refs.editionEngineRow.hidden = true;
     if (refs.installSlot) refs.installSlot.hidden = true;
+    if (refs.singleVoiceBox) refs.singleVoiceBox.hidden = true;
     refs.ttsBanner.hidden = true;
     refs.emptyBox.hidden = false;
     refs.emptyBox.textContent = t("Đang tải danh sách nhân vật và giọng đọc cho phạm vi hiện tại…");
     refs.list.hidden = true;
     refs.list.textContent = "";
     state.cardRefs.clear();
+  }
+
+  function renderEditionEngineControl() {
+    if (!state.rootEl || !state.rootEl._pvRefs) return;
+    const refs = state.rootEl._pvRefs;
+    if (!refs.editionEngineRow || !refs.editionEngineSelect) return;
+    const detail = state.detail;
+    const edition = detail && detail.edition && typeof detail.edition === "object" ? detail.edition : null;
+    if (!detail || !edition || typeof state.callbacks.onChangeEditionEngine !== "function") {
+      refs.editionEngineRow.hidden = true;
+      return;
+    }
+    const choices = resolveEditionEngineChoices(detail);
+    if (choices.length === 0) {
+      refs.editionEngineRow.hidden = true;
+      return;
+    }
+    const override = typeof edition.tts_engine_override === "string"
+      ? edition.tts_engine_override.trim().toLowerCase()
+      : "";
+    const effective = typeof edition.tts_engine === "string" ? edition.tts_engine.trim().toLowerCase() : "";
+    const effectiveLabel = effective ? (ENGINE_LABELS[effective] || effective) : "";
+    const autoLabel = !override && effectiveLabel
+      ? t("Tự động ({engine})", { engine: effectiveLabel })
+      : t("Tự động (theo ứng dụng)");
+    const desiredVal = override && choices.some((c) => c.id === override) ? override : "auto";
+    refs.editionEngineLabel.textContent = t("Bộ đọc bản này");
+    refs.editionEngineSelect.setAttribute("aria-label", t("Bộ đọc cho bản ngôn ngữ hiện tại"));
+    const sig = `${autoLabel}\u0001${choices.map((c) => `${c.id}\u0000${c.label}`).join("\u0001")}`;
+    if (refs.editionEngineSelect.dataset.pvEngineSig !== sig) {
+      refs.editionEngineSelect.textContent = "";
+      const autoOpt = document.createElement("option");
+      autoOpt.value = "auto";
+      autoOpt.textContent = autoLabel;
+      refs.editionEngineSelect.appendChild(autoOpt);
+      for (const ch of choices) {
+        const opt = document.createElement("option");
+        opt.value = ch.id;
+        opt.textContent = ch.label;
+        refs.editionEngineSelect.appendChild(opt);
+      }
+      refs.editionEngineSelect.dataset.pvEngineSig = sig;
+    }
+    if (refs.editionEngineSelect.value !== desiredVal) {
+      refs.editionEngineSelect.value = desiredVal;
+    }
+    refs.editionEngineSelect.disabled = Boolean(detail.job && detail.job.active);
+    refs.editionEngineRow.hidden = false;
   }
 
   function sync(params = {}) {
@@ -1049,12 +1572,16 @@
       apiRequest = null,
       showToast = null,
       ttsInstall = null,
+      onRequestSingleVoice = null,
+      onChangeEditionEngine = null,
     } = params || {};
 
     state.callbacks.openVoiceDialog = typeof openVoiceDialog === "function" ? openVoiceDialog : null;
     state.callbacks.apiRequest = typeof apiRequest === "function" ? apiRequest : null;
     state.callbacks.showToast = typeof showToast === "function" ? showToast : null;
     state.callbacks.ttsInstall = ttsInstall && typeof ttsInstall.render === "function" ? ttsInstall : null;
+    state.callbacks.onRequestSingleVoice = typeof onRequestSingleVoice === "function" ? onRequestSingleVoice : null;
+    state.callbacks.onChangeEditionEngine = typeof onChangeEditionEngine === "function" ? onChangeEditionEngine : null;
 
     if (!host) {
       stopPreview();
@@ -1082,6 +1609,8 @@
       stopPreview();
       state.expandedRole = null;
       state.roleErrors.clear();
+      state.singleVoiceError = "";
+      state.singleVoiceSelectedId = "";
       state.cardRefs.clear();
       state.rootEl = null;
       state.scopeKey = nextScopeKey;
@@ -1103,7 +1632,7 @@
     const scopedRoles = allRoles.filter((r) => r && r.in_scope !== false);
 
     // Stop active preview if the previewed role disappeared or its assigned voice/TTS changed.
-    if (state.previewRole) {
+    if (state.previewRole && state.previewRole !== "__single__") {
       const currentPreviewItem = scopedRoles.find((r) => r.role === state.previewRole) || null;
       const eligibility = currentPreviewItem
         ? evaluateRolePreviewEligibility(currentPreviewItem, voices)
@@ -1186,6 +1715,9 @@
       refs.ttsBanner.hidden = true;
       refs.ttsBanner.textContent = "";
     }
+
+    renderEditionEngineControl();
+    renderSingleVoicePanel();
 
     if (scopedRoles.length === 0) {
       refs.emptyBox.hidden = false;
@@ -1286,6 +1818,9 @@
       refs.ttsBanner.hidden = true;
       refs.ttsBanner.textContent = "";
     }
+
+    renderEditionEngineControl();
+    renderSingleVoicePanel();
 
     if (scopedRoles.length === 0) {
       refs.emptyBox.hidden = false;

@@ -146,6 +146,75 @@
           </div>
         </div>
 
+        <div id="edition-bar" class="edition-bar" role="region" aria-label="Bản ngôn ngữ và mục đích sử dụng" data-i18n-attrs="aria-label" hidden>
+          <div class="edition-controls-row">
+            <div class="edition-field">
+              <label class="edition-field-label" for="edition-language-select" data-i18n>Bản ngôn ngữ</label>
+              <sakuga-select id="edition-language-select" class="edition-select" label="Bản ngôn ngữ" data-i18n-attrs="label" value="vi">
+                <option value="vi" data-i18n>Tiếng Việt</option>
+                <option value="en" data-i18n>Tiếng Anh (Mỹ)</option>
+                <option value="zh" data-i18n>Quan thoại (Giản thể)</option>
+              </sakuga-select>
+            </div>
+            <div class="edition-field">
+              <label class="edition-field-label" for="edition-purpose-select" data-i18n>Mục đích</label>
+              <sakuga-select id="edition-purpose-select" class="edition-select" label="Mục đích sử dụng" data-i18n-attrs="label" value="personal">
+                <option value="personal" data-i18n>Nghe cá nhân</option>
+                <option value="commercial" data-i18n>Để bán</option>
+              </sakuga-select>
+            </div>
+            <div class="edition-badges">
+              <span id="edition-mode-badge" class="edition-chip is-mode" hidden></span>
+              <span id="edition-rights-pill" class="edition-chip is-rights" hidden></span>
+              <span id="edition-rebuild-pill" class="edition-chip is-rebuild" data-i18n hidden>Cần tạo lại</span>
+            </div>
+          </div>
+
+          <div id="edition-source-bar" class="edition-source-row" hidden>
+            <div class="edition-source-summary">
+              <span id="edition-source-status" class="edition-source-status"></span>
+              <button
+                id="edition-source-edit-toggle"
+                class="edition-source-toggle-btn"
+                type="button"
+                aria-expanded="false"
+                aria-controls="edition-source-controls"
+                data-i18n
+                hidden
+              >Đổi</button>
+            </div>
+            <div id="edition-source-controls" class="edition-source-controls">
+              <label class="sr-only" for="edition-source-select" data-i18n>Ngôn ngữ gốc của tập</label>
+              <sakuga-select id="edition-source-select" class="edition-source-select" label="Ngôn ngữ gốc của tập" data-i18n-attrs="label" value="">
+                <option value="" data-i18n>Chọn ngôn ngữ gốc…</option>
+                <option value="vi" data-i18n>Tiếng Việt</option>
+                <option value="en" data-i18n>Tiếng Anh</option>
+                <option value="zh" data-i18n>Tiếng Trung</option>
+                <option value="ja" data-i18n>Tiếng Nhật</option>
+                <option value="ko" data-i18n>Tiếng Hàn</option>
+                <option value="other" data-i18n>Ngôn ngữ khác (mã BCP47)…</option>
+              </sakuga-select>
+              <input
+                id="edition-source-custom-input"
+                class="edition-source-custom-input"
+                type="text"
+                placeholder="Mã BCP47 (vd: fr, ar, pt-BR)"
+                aria-label="Mã ngôn ngữ gốc BCP47"
+                data-i18n-attrs="placeholder,aria-label"
+                autocomplete="off"
+                spellcheck="false"
+                maxlength="32"
+                hidden
+              >
+              <sakuga-action id="edition-source-confirm-wrap" variant="primary" size="xs">
+                <button id="edition-source-confirm-btn" class="edition-source-btn" type="button" data-i18n>Xác nhận ngôn ngữ gốc</button>
+              </sakuga-action>
+            </div>
+          </div>
+
+          <div id="edition-rights-note" class="edition-rights-note" role="status" aria-live="polite" hidden></div>
+        </div>
+
         <div id="phase-strip-row" class="phase-strip-row" data-i18n-tabs="phase-strip" hidden>
           <sakuga-tabs id="phase-strip" class="header-phase-tabs" label="Tiến trình 5 bước">
             <option value="analyze">Phân tích</option>
@@ -352,6 +421,22 @@
             <button id="play-merged-btn" class="output-merged-link" type="button" data-i18n hidden>Nghe tệp MP3 gộp</button>
           </sakuga-action>
         </div>
+
+        <div id="output-previous-export" class="output-previous-export" role="region" aria-label="Bản xuất trước" data-i18n-attrs="aria-label" hidden>
+          <div class="previous-export-head">
+            <span id="previous-export-badge" class="previous-export-badge" data-i18n>Bản xuất trước</span>
+            <span id="previous-export-rebuild-note" class="previous-export-rebuild-note" data-i18n hidden>Cần tạo lại</span>
+          </div>
+          <p id="previous-export-caption" class="previous-export-caption" hidden></p>
+          <div class="previous-export-actions">
+            <sakuga-action id="play-previous-export-action" variant="ghost" size="sm" class="output-merged-action" hidden>
+              <button id="play-previous-export-btn" class="output-merged-link" type="button" data-i18n hidden>Nghe bản xuất trước</button>
+            </sakuga-action>
+            <sakuga-action id="download-previous-export-action" variant="ghost" size="sm" class="output-merged-action" hidden>
+              <a id="download-previous-export-link" class="output-merged-link output-merged-download" download data-i18n hidden>Tải bản xuất trước</a>
+            </sakuga-action>
+          </div>
+        </div>
       </div>
 
       <div id="job-status-box" class="job-status-box" hidden>
@@ -371,6 +456,10 @@
           <sakuga-action id="sidebar-omni-add-voice-wrap" variant="secondary" size="xs" class="voices-header-action" hidden>
             <button id="sidebar-omni-add-voice-btn" type="button" data-i18n>Thêm giọng</button>
           </sakuga-action>
+        </div>
+        <div id="sidebar-edition-engine-row" class="sidebar-edition-engine-row" hidden>
+          <label class="sidebar-edition-engine-label" for="edition-tts-engine-select" data-i18n>Bộ đọc bản này</label>
+          <select id="edition-tts-engine-select" class="edition-engine-select" aria-label="Bộ đọc cho bản ngôn ngữ hiện tại" data-i18n-attrs="aria-label"></select>
         </div>
         <div id="sidebar-tts-install" class="tts-install-slot is-compact" role="region" aria-label="Cài mô hình giọng đọc" data-i18n-attrs="aria-label" hidden></div>
         <div id="voices-empty" class="pane-empty-note" data-i18n hidden>Chưa có danh sách nhân vật. Chạy bước 1 (Phân tích) để nhận diện nhân vật.</div>
@@ -522,6 +611,8 @@
           <dd id="consent-run" class="mono-data" hidden></dd>
           <dt id="consent-scope-label" data-i18n hidden>Phạm vi</dt>
           <dd id="consent-scope" hidden></dd>
+          <dt id="consent-edition-label" data-i18n hidden>Bản ngôn ngữ</dt>
+          <dd id="consent-edition" hidden></dd>
           <dt id="consent-phase-label" data-i18n hidden>Bước xử lý</dt>
           <dd id="consent-phase" hidden></dd>
           <dt data-i18n>Máy chủ nhận</dt>
@@ -733,12 +824,18 @@
                     <option value="vieneu" data-i18n>VieNeu (tiếng Việt v3 Turbo)</option>
                     <option value="omnivoice">OmniVoice</option>
                     <option value="kokoro">Kokoro ONNX</option>
+                    <option value="espeak" data-i18n>eSpeak NG (CPU · tiếng Anh Mỹ / Quan thoại)</option>
+                    <option value="supertonic" data-i18n>Supertonic 3 (CPU · tiếng Anh)</option>
                   </sakuga-select>
                   <sakuga-studio-button variant="secondary" sfx="none">
                     <button id="settings-probe-tts-btn" type="button" data-i18n>Kiểm tra bộ đọc</button>
                   </sakuga-studio-button>
                 </div>
                 <span id="settings-tts-guidance" class="field-hint"></span>
+                <span id="settings-tts-license-note" class="field-hint settings-tts-license-note" hidden>
+                  <span data-i18n>Xuất bản thương mại với Supertonic 3 (chỉ tiếng Anh, áp dụng cho giọng mẫu đăng ký, không gồm mọi tệp thủ công hay Quan thoại) phải công bố rõ bản đọc do máy tạo (OpenRAIL mục (e)).</span>
+                  <a id="settings-tts-license-link" class="inline-license-link" href="https://huggingface.co/Supertone/supertonic-3/blob/3cadd1ee6394adea1bd021217a0e650ede09a323/LICENSE" target="_blank" rel="noopener noreferrer" data-i18n>Giấy phép OpenRAIL</a>
+                </span>
                 <div id="settings-probe-tts-result" class="inline-feedback" role="status" aria-live="polite" hidden></div>
               </div>
               <div id="settings-tts-install" class="tts-install-slot" role="region" aria-label="Cài mô hình giọng đọc" data-i18n-attrs="aria-label" hidden></div>
@@ -1076,6 +1173,32 @@
         </sakuga-studio-button>
         <sakuga-studio-button variant="secondary" sfx="none" class="danger-action">
           <button id="omni-delete-voice-confirm-btn" class="danger-confirm-btn" type="submit" data-i18n>Xóa giọng</button>
+        </sakuga-studio-button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Dialog 10: Confirm Single Voice Overwrite -->
+  <dialog id="single-voice-dialog" class="modal-dialog modal-compact" aria-labelledby="single-voice-title" aria-describedby="single-voice-desc">
+    <form id="single-voice-form" class="modal-form" novalidate>
+      <header class="modal-header">
+        <h2 id="single-voice-title" class="modal-title" data-i18n>Dùng một giọng cho cả cuốn</h2>
+      </header>
+      <div class="modal-body">
+        <p id="single-voice-desc" class="modal-copy" data-i18n>Áp dụng giọng đã chọn cho tất cả vai trong bản ngôn ngữ hiện tại. Các giọng đã gán trước đó sẽ được thay thế sau khi bạn xác nhận.</p>
+        <div class="delete-target-box">
+          <span class="delete-target-label" data-i18n>Giọng sẽ áp dụng</span>
+          <p id="single-voice-target-name" class="delete-target-name"></p>
+          <p id="single-voice-target-meta" class="delete-target-meta" hidden></p>
+        </div>
+        <div id="single-voice-error" class="inline-feedback tone-error" role="alert" hidden></div>
+      </div>
+      <footer class="modal-footer">
+        <sakuga-studio-button variant="secondary" sfx="none">
+          <button id="single-voice-cancel-btn" type="button" data-i18n>Hủy</button>
+        </sakuga-studio-button>
+        <sakuga-studio-button variant="primary" sfx="none">
+          <button id="single-voice-confirm-btn" type="submit" data-i18n>Xác nhận dùng một giọng</button>
         </sakuga-studio-button>
       </footer>
     </form>

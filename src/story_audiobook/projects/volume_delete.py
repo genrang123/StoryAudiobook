@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..json_types import is_dict, is_list
+from . import edition_exports
 from .audio_integrity import (
     audio_content_digest,
     is_valid_sha256,
@@ -74,9 +75,21 @@ def _owned_files(root: Path, volume: int, source: str | None, chapters: set[str]
 
 
 def collect_exports(project: Project, include_single: bool, files: dict[Path, str | None]) -> None:
-    exports = [('ban-dich-bo.vi.txt', 'series_export_sha256')]
+    exports: list[tuple[str, str]] = [('ban-dich-bo.vi.txt', 'series_export_sha256')]
+    for (key,) in project.db.execute(
+        "SELECT name FROM settings WHERE name LIKE 'series_export_sha256:%' ORDER BY name"
+    ).fetchall():
+        lang = str(key).removeprefix('series_export_sha256:')
+        if _VERSION_RE.fullmatch(lang) and lang != 'original':
+            exports.append((f'ban-dich-bo.{lang}.txt', str(key)))
     if include_single:
         exports.append(('ban-dich.vi.txt', 'quick_export_sha256'))
+        for (key,) in project.db.execute(
+            "SELECT name FROM settings WHERE name LIKE 'quick_export_sha256:%' ORDER BY name"
+        ).fetchall():
+            lang = str(key).removeprefix('quick_export_sha256:')
+            if _VERSION_RE.fullmatch(lang) and lang != 'original':
+                exports.append((f'ban-dich.{lang}.txt', str(key)))
     for name, key in exports:
         path = project.output_root / name
         digest = project.setting(key)
@@ -138,6 +151,26 @@ def _audio_export_file(project: Project, version: str, filename: str) -> Path | 
     return folder / filename
 
 
+def _previous_audio_export_file(project: Project, version: str, archive_name: str) -> Path | None:
+    if not archive_name or '/' in archive_name or '\\' in archive_name or '\x00' in archive_name:
+        return None
+    audio = project.output_root / 'audio'
+    if not stat.S_ISDIR(_mode(audio)):
+        return None
+    folder = audio / version
+    if not stat.S_ISDIR(_mode(folder)):
+        return None
+    prev_dir = folder / edition_exports.PREVIOUS_DIR_NAME
+    if edition_exports.is_reparse_or_symlink(prev_dir):
+        raise ValueError(f'Đường dẫn không an toàn khi xóa tập: {prev_dir}')
+    if not stat.S_ISDIR(_mode(prev_dir)):
+        return None
+    candidate = prev_dir / archive_name
+    if candidate.parent != prev_dir or edition_exports.is_reparse_or_symlink(candidate):
+        raise ValueError(f'Đường dẫn không an toàn khi xóa tập: {candidate}')
+    return candidate
+
+
 def _matching_audio_digest(path: Path, expected_sha256: str) -> str | None:
     if path.is_symlink():
         return None
@@ -196,6 +229,33 @@ def collect_audio_exports(project: Project, volume: int, files: dict[Path, str |
     revoked: list[tuple[str]] = []
     for name, raw in rows:
         parts = name.split(':')
+        if len(parts) == 4 and parts[0] == 'audio_export' and parts[1] == '__previous__':
+            _, _, version, scope = parts
+            if scope not in {volume_key, 'all'} or not _VERSION_RE.fullmatch(version):
+                continue
+            parsed_prev = edition_exports.parse_previous_export_receipt(
+                raw, version=version, scope=scope
+            )
+            prev_cids: list[int] | None
+            if parsed_prev is not None:
+                prev_cids = [cid for cid, _ in parsed_prev.chapters]
+            else:
+                fallback_parsed = _parse_audio_export_receipt(raw)
+                prev_cids = fallback_parsed.chapter_ids if fallback_parsed is not None else None
+            if scope == 'all' and prev_cids is not None and all(cid in other_chapters for cid in prev_cids):
+                continue
+            revoked.append((name,))
+            if parsed_prev is None:
+                continue
+            if scope == volume_key and any(cid in other_chapters for cid in prev_cids or ()):
+                continue
+            prev_path = _previous_audio_export_file(project, version, parsed_prev.archive_name)
+            if prev_path is None:
+                continue
+            digest = _matching_audio_digest(prev_path, parsed_prev.sha256)
+            if digest is not None:
+                files[prev_path] = digest
+            continue
         if len(parts) != 3 or parts[0] != 'audio_export':
             continue
         _, version, scope = parts

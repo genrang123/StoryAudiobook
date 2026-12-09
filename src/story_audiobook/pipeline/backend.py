@@ -37,8 +37,19 @@ from ..projects.audio_integrity import (
     open_regular_audio,
     parse_chapter_receipt,
 )
+from ..projects.commercial_provenance import (
+    build_chapter_voice_provenance,
+    check_chapter_commercial_eligibility,
+    is_commercial_project,
+    save_chapter_voice_provenance,
+)
 from ..projects.exports import format_profile, write_text
 from ..json_types import is_dict
+from ..speech.commercial_voices import (
+    CommercialVoiceError,
+    assess_commercial_engine,
+    assert_commercial_voices_eligible,
+)
 from ..speech.local_tts import (
     TtsConfig, TtsSession, Voice, fast_voice_catalog, model_identity, save_cached_voices,
 )
@@ -47,7 +58,10 @@ from .script_pipeline import (
     DialogueNarratorSpeakerError,
     analyze_chapter,
     is_dialogue_narrator_span,
+    is_original_chapter,
+    is_original_language,
     previous_translation_sample,
+    source_language_for_volume,
     translate_chapter,
     validate_chapter,
     voice_role_for_span,
@@ -199,6 +213,8 @@ class ChapterAudioRecipe:
     matched_emotions: int = 0
     neutral_fallbacks: int = 0
     base_fallbacks: int = 0
+    used_voice_ids: tuple[str, ...] = ()
+    role_voices: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 def build_chapter_audio_recipe(
@@ -221,20 +237,21 @@ def build_chapter_audio_recipe(
     Returns None only when *pause* signals cancellation.
     """
     validate_chapter(project, chapter.id, version, read_only=read_only)
-    spans = project.spans(chapter.id, '' if version == 'original' else version)
+    use_original_text = (version == 'original') or is_original_chapter(project, chapter, version)
+    spans = project.spans(chapter.id, '' if use_original_text else version)
     role_assignments = (
         assignments
         if assignments is not None
         else project.voice_assignments(version, identity.partition(':')[0])
     )
     hints = (
-        project.reading_pauses(chapter.id, version)
+        project.reading_pauses(chapter.id, 'original' if use_original_text else version)
         if table_exists(project.db, 'reading_pauses')
         else {}
     )
     original_hints = (
         {unit + offset: level for (unit, offset), level in hints.items()}
-        if version == 'original'
+        if use_original_text
         else {}
     )
     recipes: list[tuple[str, str, str, int]] = []
@@ -246,6 +263,8 @@ def build_chapter_audio_recipe(
     revisions: dict[str, str] = voice_revisions if voice_revisions is not None else {}
     matched_emotions = neutral_fallbacks = base_fallbacks = 0
     actor_base_voice: dict[str, tuple[str, str]] = {}
+    used_voice_ids_set: set[str] = set()
+    role_voice_map: dict[str, set[str]] = {}
     if emotion_task and progress is not None:
         progress(f'{chapter.title} · Cảm xúc: đang tự chọn mẫu cho hội thoại…')
     for span in spans:
@@ -253,9 +272,9 @@ def build_chapter_audio_recipe(
             return None
         if not span.text.strip():
             continue
-        if version == 'original':
+        if use_original_text:
             text = span.text
-        elif span.translation is None or span.stale:
+        elif span.translation is None or not span.translation.strip() or span.stale or span.source_copy:
             raise ValueError(f'{chapter.title}: bản dịch còn thiếu hoặc cần xem lại.')
         else:
             text = span.translation
@@ -312,10 +331,12 @@ def build_chapter_audio_recipe(
                     paragraph = (has_paragraph_break(chapter.text[prev_source_end:source_start])
                                  or has_paragraph_break(prev_text[prev_end:] + text[:head]))
                 pauses.append(pause_target(prev_part, part, paragraph, prev_role, pause_role, level, sentence=sentence))
-            level = (original_hints.get(span.start + end) if version == 'original' else hints.get((span.id, end)))
+            level = (original_hints.get(span.start + end) if use_original_text else hints.get((span.id, end)))
             previous = (span.id, source_end, text, end, part, pause_role, end in breaks, level)
             voice_rev = revisions.get(voice, '') if is_omnivoice else ''
             recipes.append((clip_key(part, identity, voice, language, voice_revision=voice_rev), part, voice, span.id))
+            used_voice_ids_set.add(voice)
+            role_voice_map.setdefault(role, set()).add(voice)
     if emotion_task and progress is not None:
         progress(f'{chapter.title} · Cảm xúc: {matched_emotions} đoạn khớp mẫu, '
                  f'{neutral_fallbacks} đoạn dùng neutral, {base_fallbacks} đoạn dùng giọng gốc. '
@@ -328,6 +349,8 @@ def build_chapter_audio_recipe(
         matched_emotions=matched_emotions,
         neutral_fallbacks=neutral_fallbacks,
         base_fallbacks=base_fallbacks,
+        used_voice_ids=tuple(sorted(used_voice_ids_set)),
+        role_voices=tuple((r, tuple(sorted(vids))) for r, vids in sorted(role_voice_map.items())),
     )
 
 
@@ -441,16 +464,53 @@ class Runner:
         fingerprint = recipe.fingerprint
         recipes = recipe.recipes
         pauses = recipe.pauses
+        role_voices_dict = {role: list(vids) for role, vids in recipe.role_voices}
+        session_config = getattr(session, 'config', None)
+        engine_name = identity.partition(':')[0]
+        commercial_assessment = (
+            assess_commercial_engine(engine_name or None, config=session_config)
+            if session_config is not None
+            else assess_commercial_engine(engine_name)
+        )
+        commercial_mode = is_commercial_project(self.project, version=version)
+        if commercial_mode:
+            assert_commercial_voices_eligible(
+                recipe.used_voice_ids,
+                engine_name or None,
+                assessment=commercial_assessment,
+            )
+            if commercial_assessment.model_identity and commercial_assessment.model_identity != identity:
+                raise CommercialVoiceError(
+                    'Định danh mô hình đang dùng không khớp bộ trọng số đã xác minh thương mại.',
+                    code='unverified_assets',
+                    details={
+                        'expected_model_identity': commercial_assessment.model_identity,
+                        'actual_model_identity': identity,
+                    },
+                )
         output = self.project.audio_path(chapter.id, version)
         encoded_audio: EncodedAudio | None = None
         re_encoded = False
-        if force or not self.project.chapter_audio_file_matches(
+        needs_reencode = force or not self.project.chapter_audio_file_matches(
             chapter.id,
             version,
             expected_fingerprint=fingerprint,
             require_current=False,
             strict_fingerprint=True,
-        ):
+        )
+        if not needs_reencode and commercial_mode:
+            existing_check = check_chapter_commercial_eligibility(
+                self.project,
+                chapter.id,
+                version,
+                expected_fingerprint=fingerprint,
+                expected_used_voice_ids=recipe.used_voice_ids,
+                verify_file_digest=True,
+                require_current=False,
+            )
+            if not existing_check.eligible:
+                needs_reencode = True
+        if needs_reencode:
             cache = self.project.output_root / 'clips'
             if cache.resolve().parent != self.project.output_root:
                 raise ValueError('Thư mục WAV trỏ ra ngoài dự án.')
@@ -574,6 +634,23 @@ class Runner:
                         )
                 except OSError:
                     chapter_published_changed = True
+            chapter_provenance: dict[str, Any] | None = None
+            if encoded_audio.file_sha256 is not None and not chapter_published_changed:
+                chapter_provenance = build_chapter_voice_provenance(
+                    chapter_id=chapter.id,
+                    version=version,
+                    audio_fingerprint=fingerprint,
+                    file_sha256=encoded_audio.file_sha256,
+                    file_size=file_size,
+                    file_mtime_ns=file_mtime_ns,
+                    used_voice_ids=recipe.used_voice_ids,
+                    role_voices=role_voices_dict,
+                    clip_count=len(recipes),
+                    assessment=commercial_assessment,
+                    engine=engine_name,
+                    device=str(getattr(session_config, 'device', '') or ''),
+                    model_identity=identity,
+                )
             self.project.save_chapter_audio_index(
                 chapter.id,
                 version,
@@ -589,6 +666,7 @@ class Runner:
                 ],
                 file_sha256=encoded_audio.file_sha256,
                 receipt_stale=chapter_published_changed,
+                voice_provenance=chapter_provenance,
             )
             if chapter_published_changed:
                 self.project.invalidate_audio_exports(chapter.id, version)
@@ -606,6 +684,29 @@ class Runner:
             with self.project.script_transaction():
                 self.project.db.execute('INSERT OR REPLACE INTO audio VALUES (?,?,?,1)',
                                         (chapter.id, version, fingerprint))
+            if re_encoded:
+                fallback_prov: dict[str, Any] | None = None
+                try:
+                    if output.is_file() and output.stat().st_size > 0:
+                        fallback_sha, fallback_st = hash_staged_file(output)
+                        fallback_prov = build_chapter_voice_provenance(
+                            chapter_id=chapter.id,
+                            version=version,
+                            audio_fingerprint=fingerprint,
+                            file_sha256=fallback_sha,
+                            file_size=int(fallback_st.st_size),
+                            file_mtime_ns=int(fallback_st.st_mtime_ns),
+                            used_voice_ids=recipe.used_voice_ids,
+                            role_voices=role_voices_dict,
+                            clip_count=len(recipes),
+                            assessment=commercial_assessment,
+                            engine=engine_name,
+                            device=str(getattr(session_config, 'device', '') or ''),
+                            model_identity=identity,
+                        )
+                except (OSError, RuntimeError, ValueError):
+                    fallback_prov = None
+                save_chapter_voice_provenance(self.project, chapter.id, version, fallback_prov)
         if re_encoded:
             self.project.invalidate_audio_exports(chapter.id, version)
         cache = self.project.output_root / 'clips'
@@ -813,7 +914,7 @@ class Runner:
     def translate_chapters(
         self,
         chapters: list[Chapter],
-        chat: ChatClient,
+        chat: ChatClient | None,
         retry_uncertain: bool | set[tuple[int, str, str, int]] = False,
         pause: Callable[[], bool] = lambda: False,
         progress: Callable[[str], None] = lambda _: None,
@@ -827,14 +928,32 @@ class Runner:
         active = {cid for cid, in self.project.db.execute('SELECT id FROM active_chapters')}
         if any(c.id not in active for c in selected):
             raise ValueError('Chương không thuộc lượt chạy đang chọn.')
-        if not self.project.has_consent(chat.config.base_url):
-            raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
         target = language_code(version if version is not None else self.project.setting('target_language', 'vi'))
+        needs_ai = any(not is_original_chapter(self.project, c, target) for c in selected)
+        if needs_ai:
+            if chat is None:
+                raise ValueError('Sách còn phần chưa dịch; cần máy chủ AI đã cấu hình.')
+            if not self.project.has_consent(chat.config.base_url):
+                raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
         concurrency = self._chapter_concurrency()
         for volume_id, grouped in groupby(selected, key=lambda c: c.volume_id):
             if pause():
                 return
             jobs = list(grouped)
+            if is_original_language(source_language_for_volume(self.project, volume_id), target):
+                self._run_chapters(
+                    jobs, 'translate', target, pause, progress,
+                    lambda c: translate_chapter(
+                        self.project, c, None, version=target,
+                        retry_uncertain=retry_uncertain, pause=pause, progress=progress,
+                        force=force, staged=staged,
+                    ),
+                    preserve_done_on_abort=staged,
+                )
+                if pause() or any(self.project.status(c.id, 'translate', target) != 'done' for c in jobs):
+                    return
+                continue
+            assert chat is not None
             if concurrency <= 1 or len(jobs) == 1:
                 self._run_chapters(
                     jobs, 'translate', target, pause, progress,
@@ -981,7 +1100,11 @@ class Runner:
             pause: Callable[[], bool] = lambda: False, progress: Callable[[str], None] = lambda _: None) -> None:
         if kind not in {'analyze', 'translate', 'audio'}:
             raise ValueError('Tác vụ không hợp lệ.')
+        requested_analyze_version = ''
         if kind == 'analyze':
+            requested_analyze_version = (
+                language_code(version) if version else self.project.setting('target_language', 'vi')
+            )
             version = ''
         elif kind != 'audio' or version != 'original':
             version = language_code(version)
@@ -1048,10 +1171,13 @@ class Runner:
                         ) != output):
                     self.merge_audio(chapters, version, None, progress, keep_chapter_files=True)
             return
-        if chat is None or not self.project.has_consent(chat.config.base_url):
-            raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
         if kind == 'analyze':
-            self.analyze_chapters(chapters, chat, retry_uncertain, pause, progress, version=version or 'vi')
+            if chat is None or not self.project.has_consent(chat.config.base_url):
+                raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
+            self.analyze_chapters(
+                chapters, chat, retry_uncertain, pause, progress,
+                version=requested_analyze_version or 'vi',
+            )
         else:
             self.translate_chapters(chapters, chat, retry_uncertain, pause, progress, version=version)
 
@@ -1178,14 +1304,15 @@ class Runner:
             cursor = 0
             incomplete = False
             text: list[str] = []
-            for span in self.project.spans(chapter.id, version):
+            ch_original = is_original_chapter(self.project, chapter, version)
+            for span in self.project.spans(chapter.id, '' if ch_original else version):
                 if span.start != cursor:
                     text.append('[Thiếu đoạn]\n')
                     incomplete = True
                 cursor = span.end
-                if not span.text.strip():
+                if not span.text.strip() or ch_original:
                     text.append(span.text)
-                elif span.translation is None or span.stale:
+                elif span.translation is None or not span.translation.strip() or span.stale or span.source_copy:
                     text.append('[Còn thiếu hoặc cần xem lại]\n')
                     incomplete = True
                 else:

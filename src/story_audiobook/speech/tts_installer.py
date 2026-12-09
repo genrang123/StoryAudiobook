@@ -31,6 +31,12 @@ from uuid import uuid4
 from ..errors import PausedError
 from ..json_types import is_dict, is_list
 from .local_tts import TtsConfig, TtsSession, base_voices, list_omnivoice_voices
+from .supertonic_spec import (
+    SUPERTONIC_REQUIRED_CORE_PATHS,
+    SUPERTONIC_REQUIRED_JSON_PATHS,
+    SUPERTONIC_STOCK_PRESETS,
+    discover_supertonic_voices,
+)
 from .tts_manifests import (
     DownloadArtifact,
     ENGINE_SPECS,
@@ -170,9 +176,18 @@ def _emit_progress(
         progress(phase, safe_downloaded, None)
 
 
+def _normalize_lang_parts(tag: str) -> list[str]:
+    parts = tag.strip().replace("_", "-").lower().split("-")
+    if parts and parts[0] == "cmn":
+        return ["zh"]
+    if len(parts) >= 2 and parts[0] == "zh" and parts[1] == "cmn":
+        return ["zh"]
+    return parts
+
+
 def _language_matches(voice_lang: str, requested_lang: str) -> bool:
-    v_parts = voice_lang.strip().replace("_", "-").lower().split("-")
-    r_parts = requested_lang.strip().replace("_", "-").lower().split("-")
+    v_parts = _normalize_lang_parts(voice_lang)
+    r_parts = _normalize_lang_parts(requested_lang)
     if not v_parts[0] or not r_parts[0] or v_parts[0] != r_parts[0]:
         return False
     if len(v_parts) == 1 or len(r_parts) == 1:
@@ -494,13 +509,14 @@ def _inspect_runtime_fs(
             )
 
     packages = ("kokoro", "torch") if native_kokoro else plan.runtime.required_packages_fs
-    py_ok, missing_pkgs = _python_has_packages_fs(py_path, packages)
-    if not py_ok:
-        return (
-            False,
-            "corrupt" if marker_state == "ready" else "missing",
-            [f"thư viện Python cho {spec.label} ({', '.join(missing_pkgs[:3])})"],
-        )
+    if packages:
+        py_ok, missing_pkgs = _python_has_packages_fs(py_path, packages)
+        if not py_ok:
+            return (
+                False,
+                "corrupt" if marker_state == "ready" else "missing",
+                [f"thư viện Python cho {spec.label} ({', '.join(missing_pkgs[:3])})"],
+            )
 
     site_dirs = _site_packages_dirs(py_path)
     require_cuda_torch = plan.runtime.require_cuda_torch or (native_kokoro and device == "cuda")
@@ -871,6 +887,103 @@ def _inspect_omnivoice_model_fs(
     return False, has_any, issues, missing_bytes
 
 
+def _inspect_espeak_model_fs(
+    model_str: str,
+    plan: EngineDevicePlan,
+) -> tuple[bool, bool, list[str], int, tuple[str, ...]]:
+    """Return (complete, partial_present, missing_descriptions, missing_bytes, detected_languages)."""
+    model_dir = Path(model_str).expanduser() if model_str else None
+    if model_dir is None or not model_dir.is_dir():
+        return (
+            False,
+            False,
+            ["thư mục eSpeak NG (espeak-ng.exe và espeak-ng-data)"],
+            plan.estimated_bytes,
+            (),
+        )
+
+    has_any = any(model_dir.iterdir())
+    missing: list[str] = []
+    if tts_worker.find_espeak_cli(model_dir) is None and tts_worker.find_espeak_library(model_dir) is None:
+        missing.append("tệp thực thi espeak-ng.exe (hoặc thư viện libespeak-ng)")
+    if tts_worker.find_espeak_data_dir(model_dir) is None:
+        missing.append("dữ liệu phát âm espeak-ng-data (phondata, phontab, phonindex, intonations)")
+    if missing:
+        return False, has_any, missing, plan.estimated_bytes, ()
+
+    try:
+        voices = tts_worker.discover_espeak_voices(model_dir)
+    except (OSError, ValueError):
+        return (
+            False,
+            True,
+            ["dữ liệu ngôn ngữ en-US (en_dict) hoặc Mandarin (cmn_dict) trong espeak-ng-data"],
+            plan.estimated_bytes,
+            (),
+        )
+    langs = tuple(sorted({v["language"] for v in voices}))
+    return True, True, [], 0, langs
+
+
+def _inspect_supertonic_model_fs(
+    model_str: str,
+    plan: EngineDevicePlan,
+) -> tuple[bool, bool, list[str], int, tuple[str, ...]]:
+    """Return (complete, partial_present, missing_descriptions, missing_bytes, detected_languages)."""
+    model_dir = Path(model_str).expanduser() if model_str else None
+    if model_dir is None or not model_dir.is_dir():
+        return (
+            False,
+            False,
+            ["thư mục mô hình Supertonic 3 (ONNX và voice_styles gốc)"],
+            plan.estimated_bytes,
+            (),
+        )
+
+    required_rels = (
+        *SUPERTONIC_REQUIRED_CORE_PATHS,
+        *(preset.rel_path for preset in SUPERTONIC_STOCK_PRESETS),
+    )
+    missing_files = [
+        rel for rel in required_rels if not _file_nonempty(model_dir / Path(*rel.split("/")))
+    ]
+    corrupt_configs = [
+        rel
+        for rel in SUPERTONIC_REQUIRED_JSON_PATHS
+        if rel not in missing_files and not _json_dict_file_valid(model_dir / Path(*rel.split("/")))
+    ]
+    if not missing_files and not corrupt_configs:
+        try:
+            voices = discover_supertonic_voices(model_dir)
+        except (OSError, ValueError):
+            voices = []
+        if voices:
+            langs = tuple(sorted({v["language"] for v in voices}))
+            return True, True, [], 0, langs
+        return (
+            False,
+            True,
+            ["danh mục giọng gốc Supertonic 3 (voice_styles/F1..F5, M1..M5)"],
+            plan.estimated_bytes,
+            (),
+        )
+
+    bad_set = set(missing_files) | set(corrupt_configs)
+    missing_bytes = 0
+    for artifact in plan.direct_files:
+        if artifact.rel_path in bad_set or not _file_nonempty(model_dir / Path(*artifact.rel_path.split("/"))):
+            missing_bytes += artifact.size_bytes
+    if missing_bytes == 0:
+        missing_bytes = plan.estimated_bytes
+    has_any = any(model_dir.iterdir())
+    issues: list[str] = []
+    if missing_files:
+        issues.append(f"tệp mô hình Supertonic 3 bị thiếu ({', '.join(missing_files[:3])})")
+    if corrupt_configs:
+        issues.append(f"tệp cấu hình Supertonic 3 bị hỏng ({', '.join(corrupt_configs[:3])})")
+    return False, has_any, issues, missing_bytes, ()
+
+
 def describe_tts_install(
     engine: str,
     *,
@@ -921,6 +1034,19 @@ def describe_tts_install(
         }
 
     plan = spec.plans[clean_device]
+    if clean_engine in ("espeak", "supertonic") and not plan.supported:
+        return {
+            "available": False,
+            "needed": True,
+            "reason": plan.unsupported_reason,
+            "estimated_bytes": None,
+            "status": "unsupported_device",
+            "missing_parts": [],
+            "runtime_marker": "wrong_backend",
+            "runtime_probed": False,
+            "verified": False,
+            "verification": "unverified",
+        }
     python_str = str(prof.get("python", "") or "").strip()
     model_str = str(prof.get("model", "") or "").strip()
     hf_cache_str = str(prof.get("hf_cache", "") or "").strip()
@@ -981,6 +1107,26 @@ def describe_tts_install(
         ) = _inspect_kokoro_model_fs(model_str, plan)
         if kokoro_langs:
             detected_languages = kokoro_langs
+    elif clean_engine == "espeak":
+        (
+            model_ok,
+            model_partial,
+            model_missing,
+            missing_model_bytes,
+            espeak_langs,
+        ) = _inspect_espeak_model_fs(model_str, plan)
+        if espeak_langs:
+            detected_languages = espeak_langs
+    elif clean_engine == "supertonic":
+        (
+            model_ok,
+            model_partial,
+            model_missing,
+            missing_model_bytes,
+            supertonic_langs,
+        ) = _inspect_supertonic_model_fs(model_str, plan)
+        if supertonic_langs:
+            detected_languages = supertonic_langs
     else:
         model_ok, model_partial, model_missing, missing_model_bytes = _inspect_omnivoice_model_fs(
             model_str, plan
@@ -998,6 +1144,28 @@ def describe_tts_install(
                 "reason": reason,
                 "estimated_bytes": None,
                 "status": "unsupported_device",
+                "missing_parts": all_missing,
+                "runtime_marker": runtime_marker,
+                "runtime_probed": False,
+                "verified": False,
+                "verification": "unverified",
+            }
+        if (
+            clean_engine == "espeak"
+            and not model_ok
+            and plan.archive is not None
+            and plan.archive.archive_format == "msi"
+            and sys.platform != "win32"
+        ):
+            return {
+                "available": False,
+                "needed": True,
+                "reason": (
+                    "Gói cài tự động eSpeak NG (MSI) hiện chỉ hỗ trợ Windows x64. "
+                    "Trên hệ điều hành khác, hãy chọn sẵn thư mục chứa espeak-ng và espeak-ng-data."
+                ),
+                "estimated_bytes": None,
+                "status": "unsupported_platform",
                 "missing_parts": all_missing,
                 "runtime_marker": runtime_marker,
                 "runtime_probed": False,
@@ -1431,7 +1599,7 @@ def _provision_worker_runtime(
     cancelled: CancelCheck | None,
 ) -> Path:
     """Create an isolated application-owned venv under *root* and install pinned dependencies."""
-    if not plan.supported or not plan.runtime.pip_steps:
+    if not plan.supported:
         raise TtsInstallError(
             plan.unsupported_reason
             or f"Không thể tự động tạo môi trường Python cho {spec.label} ({plan.device})."
@@ -1586,6 +1754,8 @@ def _resolve_or_provision_python(
     _add_candidate(_existing_venv_python(root / plan.runtime.env_name))
     _add_candidate(_existing_venv_python(root / f"{plan.runtime.env_name}-{plan.device}"))
     _add_candidate(_existing_venv_python(root / f"{plan.runtime.env_name}-{plan.device}-managed"))
+    if plan.supported and not plan.runtime.pip_steps:
+        _add_candidate(Path(sys.executable))
 
     cuda_failure_seen = False
     cuda_hardware_unavailable = False
@@ -1928,6 +2098,86 @@ def _safe_extract_tar_bz2(
         ) from exc
 
 
+def _safe_extract_espeak_msi(
+    msi_path: Path,
+    dest_dir: Path,
+    *,
+    cancelled: CancelCheck | None,
+) -> None:
+    """Administratively extract an official Windows eSpeak NG MSI into *dest_dir* without global install."""
+    if sys.platform != "win32":
+        raise TtsInstallError(
+            "Gói cài tự động eSpeak NG (MSI) chỉ hỗ trợ trên Windows x64."
+        )
+    msiexec = shutil.which("msiexec") or shutil.which("msiexec.exe")
+    if not msiexec:
+        raise TtsInstallError("Không tìm thấy msiexec.exe trên Windows để giải nén gói eSpeak NG.")
+
+    raw_extract = dest_dir.parent / f".msi-raw-{uuid4().hex[:6]}"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest_dir.resolve()
+    try:
+        rc, stdout, stderr = _run_cancellable_command(
+            [msiexec, "/a", str(msi_path.resolve()), "/qn", f"TARGETDIR={raw_extract.resolve()}"],
+            env=_clean_subprocess_env(),
+            timeout=120.0,
+            cancelled=cancelled,
+        )
+        if rc != 0:
+            detail = (stderr or stdout).strip()[-400:]
+            raise TtsInstallError(
+                f"Giải nén gói MSI eSpeak NG thất bại (mã lỗi {rc})"
+                + (f": {detail}" if detail else ".")
+            )
+
+        source_root: Path | None = None
+        for candidate in (raw_extract / "eSpeak NG", raw_extract):
+            if candidate.is_dir() and (candidate / "espeak-ng-data").is_dir():
+                source_root = candidate
+                break
+        if source_root is None:
+            raise TtsInstallError("Gói MSI eSpeak NG sau khi giải nén không chứa thư mục espeak-ng-data.")
+
+        source_resolved = source_root.resolve()
+        extracted_count = 0
+        extracted_bytes = 0
+        for root_str, dirnames, filenames in os.walk(source_resolved, followlinks=False):
+            _check_cancelled(cancelled)
+            current_root = Path(root_str)
+            safe_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                child_dir = current_root / dname
+                if child_dir.is_symlink():
+                    raise TtsInstallError(f"Từ chối liên kết không an toàn trong gói eSpeak NG: {dname}")
+                safe_dirs.append(dname)
+            dirnames[:] = safe_dirs
+
+            rel_dir = current_root.relative_to(source_resolved)
+            for fname in sorted(filenames):
+                _check_cancelled(cancelled)
+                if fname.lower().endswith(".msi"):
+                    continue
+                src_file = current_root / fname
+                if src_file.is_symlink() or not src_file.is_file():
+                    raise TtsInstallError(f"Từ chối tệp không hợp lệ trong gói eSpeak NG: {fname}")
+                target = (dest_resolved / rel_dir / fname).resolve()
+                if not target.is_relative_to(dest_resolved):
+                    raise TtsInstallError(f"Từ chối đường dẫn vượt thư mục đích trong gói eSpeak NG: {fname}")
+                file_size = src_file.stat().st_size
+                extracted_count += 1
+                extracted_bytes += max(0, int(file_size))
+                if extracted_count > _MAX_ARCHIVE_MEMBERS or extracted_bytes > _MAX_ARCHIVE_EXTRACTED_BYTES:
+                    raise TtsInstallError("Dung lượng giải nén gói eSpeak NG vượt quá giới hạn an toàn.")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, target)
+    except TtsInstallError:
+        raise
+    except OSError as exc:
+        raise TtsInstallError(f"Lỗi khi giải nén gói MSI eSpeak NG: {exc}") from exc
+    finally:
+        _rmtree_ignore(raw_extract)
+
+
 def _publish_directory_swap(staged_dir: Path, target_dir: Path) -> None:
     """Atomically swap *staged_dir* into *target_dir* with rollback if the move fails."""
     target_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -2004,6 +2254,16 @@ def _validate_with_worker(
         if not voices:
             raise TtsInstallError(
                 "Gói Kokoro đã nạp nhưng không trả về danh sách giọng đọc nào."
+            )
+    elif engine == "espeak":
+        if not voices:
+            raise TtsInstallError(
+                "Gói eSpeak NG đã nạp nhưng không trả về danh sách giọng đọc en-US/Mandarin nào."
+            )
+    elif engine == "supertonic":
+        if not voices or not any(_language_matches(v.language, "en") for v in voices):
+            raise TtsInstallError(
+                "Gói Supertonic 3 đã nạp nhưng không trả về danh sách giọng preset tiếng Anh hợp lệ."
             )
     # OmniVoice is explicitly permitted to have 0 saved presets in voice_dir during model validation.
     return voices
@@ -2127,6 +2387,10 @@ def _try_validate_existing_model(
         complete, _, _, _ = _inspect_vieneu_model_fs(model_str, hf_cache_str, device, plan)
     elif engine == "kokoro":
         complete, _, _, _, _ = _inspect_kokoro_model_fs(model_str, plan)
+    elif engine == "espeak":
+        complete, _, _, _, _ = _inspect_espeak_model_fs(model_str, plan)
+    elif engine == "supertonic":
+        complete, _, _, _, _ = _inspect_supertonic_model_fs(model_str, plan)
     else:
         complete, _, _, _ = _inspect_omnivoice_model_fs(model_str, plan)
 
@@ -2385,6 +2649,120 @@ def install_tts_engine(
                 _check_cancelled(cancelled)
                 _emit_progress(progress, "publishing", total_bytes, total_bytes)
                 _publish_directory_swap(staged_model, target_model)
+
+                _emit_progress(progress, "complete", total_bytes, total_bytes)
+                return {
+                    "python": str(python_path.absolute()),
+                    "model": str(target_model.resolve()),
+                    "hf_cache": "",
+                    "device": clean_device,
+                }
+
+            if clean_engine == "espeak":
+                assert plan.archive is not None
+                target_model = models_root / plan.model_subdir
+
+                already_ok, _, _, _, _ = _inspect_espeak_model_fs(str(target_model), plan)
+                if already_ok:
+                    _emit_progress(progress, "validating", total_bytes, total_bytes)
+                    try:
+                        _validate_with_worker(
+                            engine="espeak",
+                            python_path=python_path,
+                            model_path=target_model,
+                            device=clean_device,
+                            hf_cache=None,
+                            voice_dir=None,
+                            cancelled=cancelled,
+                        )
+                        _emit_progress(progress, "complete", total_bytes, total_bytes)
+                        return {
+                            "python": str(python_path.absolute()),
+                            "model": str(target_model.resolve()),
+                            "hf_cache": "",
+                            "device": clean_device,
+                        }
+                    except TtsInstallCancelledError:
+                        raise
+                    except TtsInstallError:
+                        pass
+
+                if plan.archive.archive_format == "msi" and sys.platform != "win32":
+                    raise TtsInstallError(
+                        "Gói cài tự động eSpeak NG (MSI) chỉ hỗ trợ trên Windows x64."
+                    )
+
+                archive_path = staging_dir / "downloads" / plan.archive.rel_path
+                _emit_progress(progress, "downloading", 0, total_bytes)
+                _download_artifact_verified(
+                    plan.archive,
+                    archive_path,
+                    base_downloaded=0,
+                    total_bytes=total_bytes,
+                    progress=progress,
+                    cancelled=cancelled,
+                )
+
+                _emit_progress(progress, "extracting", total_bytes, total_bytes)
+                staged_model = staging_dir / plan.model_subdir
+                _safe_extract_espeak_msi(archive_path, staged_model, cancelled=cancelled)
+
+                extracted_ok, _, missing_desc, _, _ = _inspect_espeak_model_fs(str(staged_model), plan)
+                if not extracted_ok:
+                    raise TtsInstallError(
+                        "Gói eSpeak NG sau khi giải nén không hợp lệ: thiếu " + ", ".join(missing_desc) + "."
+                    )
+
+                _emit_progress(progress, "validating", total_bytes, total_bytes)
+                _validate_with_worker(
+                    engine="espeak",
+                    python_path=python_path,
+                    model_path=staged_model,
+                    device=clean_device,
+                    hf_cache=None,
+                    voice_dir=None,
+                    cancelled=cancelled,
+                )
+
+                _check_cancelled(cancelled)
+                _emit_progress(progress, "publishing", total_bytes, total_bytes)
+                _publish_directory_swap(staged_model, target_model)
+
+                _emit_progress(progress, "complete", total_bytes, total_bytes)
+                return {
+                    "python": str(python_path.absolute()),
+                    "model": str(target_model.resolve()),
+                    "hf_cache": "",
+                    "device": clean_device,
+                }
+
+            if clean_engine == "supertonic":
+                target_model = models_root / plan.model_subdir
+                staged_model = staging_dir / plan.model_subdir
+                to_publish = _stage_direct_files(
+                    plan.direct_files,
+                    target_model_dir=target_model,
+                    staging_model_dir=staged_model,
+                    total_bytes=total_bytes,
+                    progress=progress,
+                    cancelled=cancelled,
+                )
+
+                _emit_progress(progress, "validating", total_bytes, total_bytes)
+                _validate_with_worker(
+                    engine="supertonic",
+                    python_path=python_path,
+                    model_path=staged_model,
+                    device=clean_device,
+                    hf_cache=None,
+                    voice_dir=None,
+                    cancelled=cancelled,
+                )
+
+                _check_cancelled(cancelled)
+                _emit_progress(progress, "publishing", total_bytes, total_bytes)
+                for staged_file, final_file in to_publish:
+                    _atomic_publish_file(staged_file, final_file)
 
                 _emit_progress(progress, "complete", total_bytes, total_bytes)
                 return {

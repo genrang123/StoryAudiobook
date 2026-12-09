@@ -183,6 +183,70 @@
     "Đóng thông báo": "Dismiss",
     "Thẻ": "Tabs",
     "Thanh trượt": "Slider",
+
+    // Multilingual reader, player, sentence editing & single-voice panel
+    "Bản đọc": "Reading text",
+    "Chế độ đọc nguyên tác — giữ nguyên chính tả và chữ viết gốc.":
+      "Original reading mode — preserves original spelling and script.",
+    "Chưa sẵn sàng kịch bản nguyên tác": "Original script not ready yet",
+    "Hoàn tất bước 1 (Phân tích) để chia câu và phân vai cho chương này ở chế độ đọc nguyên tác.":
+      "Complete Step 1 (Analyze) to segment lines and detect speakers for this chapter in original reading mode.",
+    "Tải MP3 chương ({language})": "Download chapter MP3 ({language})",
+    "Tải MP3 gộp · {language} ({scope})": "Download merged MP3 · {language} ({scope})",
+    "MP3 gộp · {language} · {scope}": "Merged MP3 · {language} · {scope}",
+    "Bản xuất trước": "Previous export",
+    "Bản xuất trước · {language}": "Previous export · {language}",
+    "Bản xuất trước · {language} · {scope}": "Previous export · {language} · {scope}",
+    "Bản xuất trước · {scope}": "Previous export · {scope}",
+    "Tải bản xuất trước": "Download previous export",
+    "Tải bản xuất trước ({language})": "Download previous export ({language})",
+    "Chỉnh sửa nội dung câu": "Edit sentence text",
+    "Nội dung câu không được để trống.": "Sentence text cannot be empty.",
+    "Đang lưu…": "Saving…",
+    "Lưu câu": "Save line",
+    "Hủy": "Cancel",
+    "Sửa câu": "Edit line",
+    "Nghe thử câu": "Preview line",
+    "Nghe câu đã sửa": "Preview edited line",
+    "Đang tạo mẫu…": "Generating preview…",
+    "Dừng nghe câu": "Stop line preview",
+    "Đã sửa tay": "Edited",
+    "Cần xem lại": "Needs review",
+    "Cần tạo lại": "Needs rebuild",
+    "Nguyên tác của câu này đã thay đổi sau lần sửa tay. Chọn giữ bản sửa hoặc nhận bản dịch mới.":
+      "The original sentence changed after your manual edit. Choose to keep your edit or accept the new translation.",
+    "Bản dịch mới: {text}": "New translation: {text}",
+    "Giữ bản sửa": "Keep my edit",
+    "Nhận bản dịch mới": "Accept new translation",
+    "Đã giữ bản sửa tay cho câu này.": "Kept your manual edit for this line.",
+    "Đã áp dụng bản dịch mới cho câu này.": "Applied the new translation for this line.",
+    "Đã lưu câu đã sửa. Chương được đánh dấu Cần tạo lại audio.":
+      "Saved edited line. Chapter marked as needing audio rebuild.",
+    "Nội dung chương vừa thay đổi. Đang đồng bộ lại trước khi lưu.":
+      "Chapter content just changed. Syncing before saving.",
+    "Không thể cập nhật câu này.": "Could not update this line.",
+    "Chưa có nội dung để nghe thử câu này.": "No text available to preview for this line.",
+    "Không thể tạo âm thanh nghe thử cho câu này.": "Could not generate preview audio for this line.",
+    "Không phát được âm thanh nghe thử của câu này.": "Could not play preview audio for this line.",
+    "Trình duyệt không thể phát âm thanh nghe thử câu này.": "Browser could not play preview audio for this line.",
+    "Đủ quyền bán": "Commercial ready",
+    "Chưa xác minh quyền bán": "Commercial rights unverified",
+    "Dùng một giọng cho cả cuốn": "Use one voice for the whole book",
+    "Chỉ hiển thị giọng đã xác minh quyền thương mại. Bạn có thể nghe thử đoạn thoại trước khi xác nhận thay toàn bộ vai.":
+      "Shows only commercially verified voices. Preview a dialogue sample before confirming replacing all roles.",
+    "Chọn một giọng đọc cho toàn bộ vai trong bản ngôn ngữ này. Nghe thử đoạn thoại trước khi áp dụng.":
+      "Choose one voice for all roles in this language edition. Preview a dialogue sample before applying.",
+    "Chọn giọng dùng cho cả cuốn": "Choose voice for the whole book",
+    "Chưa có giọng đủ quyền bán": "No commercially verified voice available",
+    "Chưa có giọng trong danh mục": "No voice in catalog",
+    "Nghe thử đoạn thoại": "Preview dialogue",
+    "Dùng cho cả cuốn": "Apply to whole book",
+    "Chưa có giọng cục bộ nào được xác minh quyền thương mại cho ngôn ngữ này.":
+      "No local voice has verified commercial rights for this language yet.",
+    "Bộ đọc bản này": "Edition engine",
+    "Bộ đọc cho bản ngôn ngữ hiện tại": "Voice engine for this language edition",
+    "Tự động ({engine})": "Auto ({engine})",
+    "Tự động (theo ứng dụng)": "Auto (app default)",
   };
 
   if (typeof window !== "undefined" && window.StudioI18n && typeof window.StudioI18n.register === "function") {

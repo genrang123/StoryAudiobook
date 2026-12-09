@@ -189,7 +189,7 @@ def record_failure(root: Path, exc: Exception, *, stage: str, chapter: int | Non
                         audio[key] = value
                     elif key in ('clip_index', 'batch_size') and type(value) is int and value > 0:
                         audio[key] = value
-                    elif key == 'engine' and value in ('vieneu', 'kokoro', 'omnivoice'):
+                    elif key == 'engine' and value in ('vieneu', 'kokoro', 'omnivoice', 'espeak', 'supertonic'):
                         audio[key] = value
                     elif key == 'device' and value in ('cpu', 'cuda'):
                         audio[key] = value

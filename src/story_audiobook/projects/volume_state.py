@@ -8,7 +8,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from ..json_types import is_dict, is_list
-from . import volume_delete
+from . import edition_exports, volume_delete
 
 if TYPE_CHECKING:
     from .store import Project
@@ -164,6 +164,26 @@ def _inactive_run_audio_exports(
     ).fetchall()
     for name, raw in rows:
         parts = name.split(':')
+        if len(parts) == 4 and parts[0] == 'audio_export' and parts[1] == '__previous__':
+            _, _, version, scope = parts
+            if scope not in {volume_key, 'all'} or not _VERSION_RE.fullmatch(version):
+                continue
+            parsed_prev = edition_exports.parse_previous_export_receipt(
+                raw, version=version, scope=scope
+            )
+            if parsed_prev is None:
+                continue
+            prev_cids = [cid for cid, _ in parsed_prev.chapters]
+            if any(cid in active_ids for cid in prev_cids):
+                continue
+            if not any(cid in inactive_ids for cid in prev_cids):
+                continue
+            preserved.append((
+                name,
+                raw,
+                project.output_root / 'audio' / version / edition_exports.PREVIOUS_DIR_NAME / parsed_prev.archive_name,
+            ))
+            continue
         if len(parts) != 3 or parts[0] != 'audio_export':
             continue
         _, version, scope = parts

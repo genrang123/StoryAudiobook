@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from typing import Any, Literal, Protocol
 
 from ..chat.chat_client import ChatConfig
@@ -21,8 +22,8 @@ STATE_LABELS: dict[ReadinessState, str] = {
     "verified": "Đã kiểm tra hoạt động",
 }
 
-_TTS_ENGINES = ("vieneu", "omnivoice", "kokoro")
-_VIETNAMESE_ENGINE_ORDER = ("vieneu", "omnivoice", "kokoro")
+_TTS_ENGINES = ("vieneu", "omnivoice", "kokoro", "espeak", "supertonic")
+_VIETNAMESE_ENGINE_ORDER = ("vieneu", "omnivoice", "kokoro", "espeak", "supertonic")
 
 
 class _SettingsLike(Protocol):
@@ -315,7 +316,7 @@ def detect_voice_bundle(folder: Path, *, preferred_engine: str = "") -> Detected
                     hf_cache="",
                     missing_parts=tuple(missing),
                 )
-            else:
+            elif eng == "kokoro":
                 py = _python_in(base, ("kokoro", "venv"))
                 model = None
                 for candidate in (models_dir / "Kokoro", base / "Kokoro", base):
@@ -334,6 +335,84 @@ def detect_voice_bundle(folder: Path, *, preferred_engine: str = "") -> Detected
                     missing.append("thư mục mô hình Kokoro")
                 bundle = DetectedBundle(
                     engine="kokoro",
+                    python=str(py) if py else "",
+                    model=str(model) if model else "",
+                    hf_cache="",
+                    missing_parts=tuple(missing),
+                )
+            elif eng == "supertonic":
+                py = _python_in(base, ("supertonic", "venv"))
+                model = None
+                for candidate in (
+                    models_dir / "Supertonic3",
+                    base / "Supertonic3",
+                    models_dir / "supertonic-3",
+                    base / "supertonic-3",
+                    base,
+                ):
+                    if not candidate.is_dir():
+                        continue
+                    has_onnx = (candidate / "onnx" / "tts.json").is_file() and (
+                        candidate / "onnx" / "vocoder.onnx"
+                    ).is_file()
+                    has_styles = (candidate / "voice_styles").is_dir()
+                    if (has_onnx and has_styles) or candidate.name.casefold() in (
+                        "supertonic3",
+                        "supertonic-3",
+                        "supertonic",
+                    ):
+                        model = candidate
+                        break
+                if py is None and model is None:
+                    continue
+                missing = []
+                if py is None:
+                    missing.append("Python của bộ đọc (supertonic)")
+                if model is None:
+                    missing.append("thư mục mô hình Supertonic 3 (ONNX và voice_styles)")
+                bundle = DetectedBundle(
+                    engine="supertonic",
+                    python=str(py) if py else "",
+                    model=str(model) if model else "",
+                    hf_cache="",
+                    missing_parts=tuple(missing),
+                )
+            else:
+                py = _python_in(base, ("espeak", "venv"))
+                model = None
+                for candidate in (
+                    models_dir / "eSpeakNG",
+                    base / "eSpeakNG",
+                    models_dir / "eSpeak NG",
+                    base / "eSpeak NG",
+                    base,
+                ):
+                    if not candidate.is_dir():
+                        continue
+                    has_data = (candidate / "espeak-ng-data").is_dir() or (
+                        candidate / "eSpeak NG" / "espeak-ng-data"
+                    ).is_dir()
+                    has_bin = any(
+                        (sub / name).is_file()
+                        for sub in (candidate, candidate / "bin", candidate / "eSpeak NG")
+                        for name in ("espeak-ng.exe", "espeak-ng", "libespeak-ng.dll", "espeak-ng.dll")
+                    )
+                    if (has_data and has_bin) or candidate.name.casefold() in ("espeakng", "espeak ng"):
+                        model = candidate
+                        break
+                if py is None and model is None:
+                    continue
+                if py is None and model is not None:
+                    host_py = Path(sys.executable)
+                    if host_py.is_file():
+                        py = host_py
+                missing = []
+                if py is None:
+                    missing.append("Python của bộ đọc (espeak)")
+                if model is None:
+                    missing.append("thư mục eSpeak NG (espeak-ng.exe và espeak-ng-data)")
+                bundle = DetectedBundle(
+                    engine="espeak",
                     python=str(py) if py else "",
                     model=str(model) if model else "",
                     hf_cache="",

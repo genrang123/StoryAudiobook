@@ -254,6 +254,44 @@
     "Xóa giọng mẫu này khỏi thư viện OmniVoice? Giọng đang được dùng trong dự án sẽ không bị xóa.":
       "Remove this local voice from the OmniVoice library? Voices currently used in projects are protected from deletion.",
     "Giọng sẽ bị xóa": "Voice to delete",
+
+    // Multilingual Edition Bar, Previous Export & Single-Voice Confirmation
+    "Bản ngôn ngữ và mục đích sử dụng": "Edition language and usage purpose",
+    "Bản ngôn ngữ": "Edition language",
+    "Tiếng Việt": "Vietnamese",
+    "Tiếng Anh (Mỹ)": "English (US)",
+    "Quan thoại (Giản thể)": "Mandarin (Simplified)",
+    "Mục đích": "Purpose",
+    "Mục đích sử dụng": "Usage purpose",
+    "Nghe cá nhân": "Personal listening",
+    "Để bán": "Commercial",
+    "Cần tạo lại": "Needs rebuild",
+    "Ngôn ngữ gốc của tập": "Volume source language",
+    "Chọn ngôn ngữ gốc…": "Choose source language…",
+    "Tiếng Anh": "English",
+    "Tiếng Trung": "Chinese",
+    "Tiếng Nhật": "Japanese",
+    "Tiếng Hàn": "Korean",
+    "Ngôn ngữ khác (mã BCP47)…": "Other language (BCP47 code)…",
+    "Mã BCP47 (vd: fr, ar, pt-BR)": "BCP47 code (e.g. fr, ar, pt-BR)",
+    "Mã ngôn ngữ gốc BCP47": "Source language BCP47 code",
+    "Xác nhận ngôn ngữ gốc": "Confirm source language",
+    "Bản xuất trước": "Previous export",
+    "Nghe bản xuất trước": "Play previous export",
+    "Tải bản xuất trước": "Download previous export",
+    "Dùng một giọng cho cả cuốn": "Use one voice for the whole book",
+    "Áp dụng giọng đã chọn cho tất cả vai trong bản ngôn ngữ hiện tại. Các giọng đã gán trước đó sẽ được thay thế sau khi bạn xác nhận.":
+      "Apply the selected voice to all roles in the current language edition. Previously assigned voices will be overwritten after you confirm.",
+    "Giọng sẽ áp dụng": "Voice to apply",
+    "Xác nhận dùng một giọng": "Confirm single voice",
+    "eSpeak NG (CPU · tiếng Anh Mỹ / Quan thoại)": "eSpeak NG (CPU · US English / Mandarin)",
+    "Supertonic 3 (CPU · tiếng Anh)": "Supertonic 3 (CPU · English)",
+    "Bộ đọc bản này": "Edition engine",
+    "Bộ đọc cho bản ngôn ngữ hiện tại": "Voice engine for this language edition",
+    "Đổi": "Change",
+    "Xuất bản thương mại với Supertonic 3 (chỉ tiếng Anh, áp dụng cho giọng mẫu đăng ký, không gồm mọi tệp thủ công hay Quan thoại) phải công bố rõ bản đọc do máy tạo (OpenRAIL mục (e)).":
+      "Commercial export with Supertonic 3 (English only; applies to registered presets, not all manual files or Mandarin) must explicitly disclose machine-generated narration (OpenRAIL use restriction (e)).",
+    "Giấy phép OpenRAIL": "OpenRAIL License",
   });
 
   if (typeof document !== "undefined" && document && typeof i18n.apply === "function") {

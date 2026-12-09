@@ -7,7 +7,18 @@ from pathlib import PurePosixPath
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-ArchiveFormat = Literal["file", "tar.bz2"]
+from .supertonic_spec import (
+    SUPERTONIC_ALL_PINNED_FILES,
+    SUPERTONIC_ALLOWED_LANGUAGES,
+    SUPERTONIC_ENGINE_ID,
+    SUPERTONIC_ENGINE_LABEL,
+    SUPERTONIC_MODEL_SUBDIR,
+    SUPERTONIC_REPO_ID,
+    SUPERTONIC_REVISION,
+    SUPERTONIC_SDK_PACKAGE,
+)
+
+ArchiveFormat = Literal["file", "tar.bz2", "msi"]
 
 # Official initial manifest hosts (strict HTTPS only; never user-supplied).
 ALLOWED_SOURCE_HOSTS: frozenset[str] = frozenset({
@@ -228,6 +239,12 @@ KOKORO_ARCHIVE_URL = (
 )
 KOKORO_ARCHIVE_SIZE = 349_886_476
 KOKORO_ARCHIVE_SHA256 = "60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4"
+
+ESPEAK_ARCHIVE_URL = (
+    "https://github.com/espeak-ng/espeak-ng/releases/download/1.52.0/espeak-ng.msi"
+)
+ESPEAK_ARCHIVE_SIZE = 12_765_862
+ESPEAK_ARCHIVE_SHA256 = "7f673c709ea5dd579d3b5ebb98688cc575328a6ab7438d2bc405b88cedaeafb9"
 
 _VIENEU_CPU_MODEL_REPO = HfRepoManifest(
     repo_id=VIENEU_REPO_ID,
@@ -520,6 +537,19 @@ _KOKORO_ARCHIVE = DownloadArtifact(
     archive_format="tar.bz2",
 )
 
+_ESPEAK_ARCHIVE = DownloadArtifact(
+    rel_path="espeak-ng-1.52.0-x64.msi",
+    url=ESPEAK_ARCHIVE_URL,
+    size_bytes=ESPEAK_ARCHIVE_SIZE,
+    sha256=ESPEAK_ARCHIVE_SHA256,
+    archive_format="msi",
+)
+
+_SUPERTONIC_FILES: tuple[DownloadArtifact, ...] = tuple(
+    _hf_artifact(SUPERTONIC_REPO_ID, SUPERTONIC_REVISION, rel_path, size_bytes, sha256)
+    for rel_path, size_bytes, sha256 in SUPERTONIC_ALL_PINNED_FILES
+)
+
 
 ENGINE_SPECS: dict[str, EngineSpec] = {
     "vieneu": EngineSpec(
@@ -707,6 +737,98 @@ ENGINE_SPECS: dict[str, EngineSpec] = {
                 ),
                 direct_files=_OMNIVOICE_FILES,
                 model_subdir="OmniVoice",
+            ),
+        },
+    ),
+    "espeak": EngineSpec(
+        engine="espeak",
+        label="eSpeak NG (Formant)",
+        summary=(
+            "Bộ đọc tổng hợp formant xác định không dùng diễn viên lồng tiếng "
+            "(tiếng Anh Mỹ en-US và tiếng Trung phổ thông cmn/zh), chạy thuần CPU. "
+            "Chất lượng âm thanh mang tính tổng hợp/máy móc; mã nguồn eSpeak NG phát hành theo "
+            "GPL-3.0-or-later và chưa có miễn trừ bản quyền đầu ra rõ ràng từ thượng nguồn."
+        ),
+        languages=("en-US", "zh"),
+        supports_any_language=False,
+        requires_hf_cache=False,
+        requires_voice_presets=False,
+        supported_devices=("cpu",),
+        source_label="GitHub Releases (espeak-ng/espeak-ng 1.52.0 Windows x64 MSI)",
+        plans={
+            "cpu": EngineDevicePlan(
+                device="cpu",
+                supported=True,
+                runtime=RuntimeRequirement(
+                    env_name="espeak",
+                    required_imports=("wave", "struct"),
+                    required_packages_fs=(),
+                    pip_steps=(),
+                ),
+                archive=_ESPEAK_ARCHIVE,
+                model_subdir="eSpeakNG",
+            ),
+            "cuda": EngineDevicePlan(
+                device="cuda",
+                supported=False,
+                runtime=RuntimeRequirement(
+                    env_name="espeak",
+                    required_imports=("wave", "struct"),
+                    required_packages_fs=(),
+                    pip_steps=(),
+                ),
+                archive=_ESPEAK_ARCHIVE,
+                model_subdir="eSpeakNG",
+                unsupported_reason=(
+                    "eSpeak NG chỉ tổng hợp formant trên CPU và không hỗ trợ GPU CUDA. "
+                    "Hãy chọn thiết bị CPU để cài đặt hoặc sử dụng."
+                ),
+            ),
+        },
+    ),
+    SUPERTONIC_ENGINE_ID: EngineSpec(
+        engine=SUPERTONIC_ENGINE_ID,
+        label=SUPERTONIC_ENGINE_LABEL,
+        summary=(
+            "Bộ đọc nơ-ron ONNX ngoại tuyến chạy CPU cho tiếng Anh (en) kèm 10 giọng preset gốc "
+            "(F1–F5, M1–M5; không hỗ trợ tiếng Trung). Phát hành theo giấy phép BigScience Open RAIL-M "
+            "(Mục 6 không yêu cầu quyền với âm thanh đầu ra, tuân thủ Phụ lục A gồm công bố nội dung do máy "
+            "tạo và cấm mạo danh/nhái giọng; không có bảo đảm pháp lý từ bên thứ ba)."
+        ),
+        languages=SUPERTONIC_ALLOWED_LANGUAGES,
+        supports_any_language=False,
+        requires_hf_cache=False,
+        requires_voice_presets=False,
+        supported_devices=("cpu",),
+        source_label=f"Hugging Face ({SUPERTONIC_REPO_ID} ONNX, Open RAIL-M)",
+        plans={
+            "cpu": EngineDevicePlan(
+                device="cpu",
+                supported=True,
+                runtime=RuntimeRequirement(
+                    env_name="supertonic",
+                    required_imports=("supertonic", "onnxruntime", "numpy", "soundfile"),
+                    required_packages_fs=("supertonic", "onnxruntime", "numpy", "soundfile"),
+                    pip_steps=((SUPERTONIC_SDK_PACKAGE,),),
+                ),
+                direct_files=_SUPERTONIC_FILES,
+                model_subdir=SUPERTONIC_MODEL_SUBDIR,
+            ),
+            "cuda": EngineDevicePlan(
+                device="cuda",
+                supported=False,
+                runtime=RuntimeRequirement(
+                    env_name="supertonic",
+                    required_imports=("supertonic", "onnxruntime", "numpy", "soundfile"),
+                    required_packages_fs=("supertonic", "onnxruntime", "numpy", "soundfile"),
+                    pip_steps=(),
+                ),
+                direct_files=_SUPERTONIC_FILES,
+                model_subdir=SUPERTONIC_MODEL_SUBDIR,
+                unsupported_reason=(
+                    "Gói cài tự động Supertonic 3 (ONNX) hiện chỉ hỗ trợ thiết bị CPU. "
+                    "Hãy chọn thiết bị CPU để cài đặt hoặc sử dụng."
+                ),
             ),
         },
     ),

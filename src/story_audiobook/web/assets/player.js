@@ -244,38 +244,74 @@
     return track.scopeLabel || "";
   }
 
+  function resolvedEditionLanguageLabel(track) {
+    if (!track) return "";
+    const code = typeof track.editionLanguage === "string" ? track.editionLanguage.trim().toLowerCase() : "";
+    if (code === "vi") return t("Tiếng Việt");
+    if (code === "en") return t("Tiếng Anh (Mỹ)");
+    if (code === "zh") return t("Quan thoại (Giản thể)");
+    return track.editionLanguageLabel ? String(track.editionLanguageLabel).trim() : "";
+  }
+
   function syncTrackLabelsAndDownload() {
     const enabled = Boolean(state.track && state.track.audioUrl);
     const isMerged = Boolean(enabled && state.track.kind === "merged");
+    const isPrevious = Boolean(enabled && state.track.isPreviousExport);
+    const langLabel = enabled ? resolvedEditionLanguageLabel(state.track) : "";
     const mergedScopeLabel = isMerged ? resolvedMergedScopeLabel(state.track) : "";
-    const mergedHeading = mergedScopeLabel
-      ? t("MP3 gộp · {scope}", { scope: mergedScopeLabel })
-      : ((state.track && state.track.title) || t("Sách nói"));
+    let mergedHeading;
+    if (isPrevious) {
+      if (langLabel && mergedScopeLabel) {
+        mergedHeading = t("Bản xuất trước · {language} · {scope}", { language: langLabel, scope: mergedScopeLabel });
+      } else if (langLabel) {
+        mergedHeading = t("Bản xuất trước · {language}", { language: langLabel });
+      } else if (mergedScopeLabel) {
+        mergedHeading = t("Bản xuất trước · {scope}", { scope: mergedScopeLabel });
+      } else {
+        mergedHeading = t("Bản xuất trước");
+      }
+    } else if (isMerged && langLabel && mergedScopeLabel) {
+      mergedHeading = t("MP3 gộp · {language} · {scope}", { language: langLabel, scope: mergedScopeLabel });
+    } else if (isMerged && mergedScopeLabel) {
+      mergedHeading = t("MP3 gộp · {scope}", { scope: mergedScopeLabel });
+    } else {
+      mergedHeading = (state.track && state.track.title) || t("Sách nói");
+    }
 
     if (els.dock && els.dock.dataset) {
       els.dock.dataset.trackKind = enabled ? (isMerged ? "merged" : "chapter") : "";
+      els.dock.dataset.previousExport = isPrevious ? "1" : "";
+      els.dock.dataset.editionLanguage = enabled && state.track.editionLanguage ? String(state.track.editionLanguage) : "";
     }
     if (els.titleSr) {
       if (!state.track) {
         els.titleSr.textContent = t("Chưa chọn chương phát");
-      } else if (isMerged) {
+      } else if (isMerged || isPrevious) {
         els.titleSr.textContent = mergedHeading;
+      } else if (langLabel && state.track.title) {
+        els.titleSr.textContent = `${state.track.title} · ${langLabel}`;
       } else {
         els.titleSr.textContent = state.track.title || t("Sách nói");
       }
     }
     if (els.trackBadge) {
-      if (isMerged) {
+      if (isMerged || isPrevious) {
         els.trackBadge.textContent = mergedHeading;
         els.trackBadge.hidden = false;
+        els.trackBadge.classList.toggle("is-previous-export", isPrevious);
         if (els.trackBadge.dataset) {
           els.trackBadge.dataset.mergedScope = state.track.scope || "";
+          els.trackBadge.dataset.previousExport = isPrevious ? "1" : "";
+          els.trackBadge.dataset.editionLanguage = state.track.editionLanguage || "";
         }
       } else {
         els.trackBadge.hidden = true;
         els.trackBadge.textContent = "";
+        els.trackBadge.classList.remove("is-previous-export");
         if (els.trackBadge.dataset) {
           delete els.trackBadge.dataset.mergedScope;
+          delete els.trackBadge.dataset.previousExport;
+          delete els.trackBadge.dataset.editionLanguage;
         }
       }
     }
@@ -284,10 +320,22 @@
         els.downloadLink.href = state.track.downloadUrl;
         if (typeof els.downloadLink.setAttribute === "function") {
           els.downloadLink.setAttribute("download", state.track.filename || "");
-          if (isMerged) {
-            const dlLabel = mergedScopeLabel
-              ? t("Tải MP3 gộp ({scope})", { scope: mergedScopeLabel })
-              : t("Tải tệp MP3 gộp");
+          if (isPrevious) {
+            const dlLabel = langLabel
+              ? t("Tải bản xuất trước ({language})", { language: langLabel })
+              : t("Tải bản xuất trước");
+            els.downloadLink.setAttribute("aria-label", dlLabel);
+            els.downloadLink.setAttribute("title", dlLabel);
+          } else if (isMerged) {
+            const dlLabel = langLabel && mergedScopeLabel
+              ? t("Tải MP3 gộp · {language} ({scope})", { language: langLabel, scope: mergedScopeLabel })
+              : (mergedScopeLabel
+                ? t("Tải MP3 gộp ({scope})", { scope: mergedScopeLabel })
+                : t("Tải tệp MP3 gộp"));
+            els.downloadLink.setAttribute("aria-label", dlLabel);
+            els.downloadLink.setAttribute("title", dlLabel);
+          } else if (langLabel) {
+            const dlLabel = t("Tải MP3 chương ({language})", { language: langLabel });
             els.downloadLink.setAttribute("aria-label", dlLabel);
             els.downloadLink.setAttribute("title", dlLabel);
           } else {
@@ -297,6 +345,8 @@
         }
         if (els.downloadLink.dataset) {
           els.downloadLink.dataset.trackKind = isMerged ? "merged" : "chapter";
+          els.downloadLink.dataset.previousExport = isPrevious ? "1" : "";
+          els.downloadLink.dataset.editionLanguage = state.track.editionLanguage || "";
         }
         els.downloadLink.hidden = false;
       } else {
@@ -311,6 +361,8 @@
         }
         if (els.downloadLink.dataset) {
           delete els.downloadLink.dataset.trackKind;
+          delete els.downloadLink.dataset.previousExport;
+          delete els.downloadLink.dataset.editionLanguage;
         }
       }
     }
@@ -426,6 +478,9 @@
         scope: track.scope,
         scopeLabel: track.scopeLabel,
         isWholeBookFallback: track.isWholeBookFallback,
+        isPreviousExport: Boolean(track.isPreviousExport),
+        editionLanguage: track.editionLanguage || "",
+        editionLanguageLabel: track.editionLanguageLabel || "",
         filename: track.filename,
         downloadUrl: track.downloadUrl,
         timelineUrl: track.timelineUrl,

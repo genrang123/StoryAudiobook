@@ -10,6 +10,7 @@ from time import monotonic
 from typing import Any, TypedDict
 
 from ..projects import registry as identities
+from ..projects.editions import is_original_language, source_language_for_volume
 from ..chat.chat_client import (
     ChatClient, ChatError, ChatSchemaError, MAX_SCHEMA_ATTEMPTS, _schema_mismatch,
     complete_unit, is_clean_cancel, is_retryable_output,
@@ -28,8 +29,10 @@ from ..projects.store import (
     Project,
     Span,
     StoryFact,
+    has_translation_origins,
     is_legacy_schema,
     language_code,
+    table_columns,
     table_exists,
 )
 
@@ -41,10 +44,13 @@ __all__ = [
     'audit_chapter_script_readonly',
     'audit_saved_scripts',
     'is_dialogue_narrator_span',
+    'is_original_chapter',
+    'is_original_language',
     'prepare_chapter',
     'previous_translation_sample',
     'repair_chapter_speakers',
     'resolve_voice_role_readonly',
+    'source_language_for_volume',
     'translate_chapter',
     'validate_chapter',
     'voice_role_for_span',
@@ -212,6 +218,67 @@ Audiobook & anti-AI-slop rules:
 - Differentiate registers: clean flowing prose for narration, intimate first-person thought flow for inner_thought, and natural spoken dialogue tailored to speaker-listener rank and emotion.
 - Output clean spoken text only: no markdown (*, **, #), no translator footnotes, no parenthetical explanations, and no glosses. Use natural punctuation so TTS pauses breathe smoothly.
 - When translating to Vietnamese (vi): drop redundant subject pronouns (anh ấy, cô ấy, họ, nó) where context already makes the actor clear; avoid stiff passives ("được ... bởi"), mechanical adverbials ("một cách + tính từ"), heavy relative clauses ("điều mà", "người mà", "cái mà", "nơi mà"), and stock AI clichés ("không khỏi", "dường như", "một cảm giác ... dâng trào", "bầu không khí trở nên", "len lỏi", "vang vọng trong tâm trí", "ánh mắt lóe lên tia") unless genuinely warranted by the source. Vary sentence rhythm and use natural spoken particles in dialogue.'''
+
+_EN_TRANSLATION_ADDENDUM = '''
+- Target English edition (en): default to natural American English (en-US) spelling, idioms, and punctuation unless style_guide explicitly specifies another English variety. Produce a faithful, complete, unabridged translation of every source sentence—never omit, summarize, or invent details—and place the finished English prose in the text_vi field.'''
+
+_ZH_TRANSLATION_ADDENDUM = '''
+- Target Chinese edition (zh): default to natural Mandarin Chinese written in Simplified Chinese characters (简体中文, zh-Hans) with standard mainland Mandarin phrasing and punctuation unless style_guide explicitly specifies otherwise. Produce a faithful, complete, unabridged translation of every source sentence—never omit, summarize, or invent details—and place the finished Simplified Chinese prose in the text_vi field.'''
+
+
+def is_original_chapter(project: Project, chapter: Chapter, target: str) -> bool:
+    """Return True when *chapter*'s volume source primary language matches *target*."""
+    return is_original_language(source_language_for_volume(project, chapter.volume_id), target)
+
+
+def is_original_chapter_id(project: Project, chapter_id: int, target: str) -> bool:
+    """Return True when *chapter_id*'s volume source primary language matches *target*."""
+    if not target or target == 'original':
+        return target == 'original'
+    has_vol = not (
+        is_legacy_schema(project.db, 6) and 'volume_id' not in table_columns(project.db, 'chapters')
+    )
+    if has_vol:
+        row = project.db.execute('SELECT volume_id FROM chapters WHERE id=?', (chapter_id,)).fetchone()
+        if row is None:
+            return False
+        vol_id = int(row[0])
+    else:
+        vol_id = 1
+    return is_original_language(source_language_for_volume(project, vol_id), target)
+
+
+def _primary_language(code: str) -> str:
+    return code.strip().lower().replace('_', '-').split('-', 1)[0]
+
+
+def _target_locale_for_prompt(version: str) -> str | None:
+    norm = language_code(version)
+    if norm == 'en':
+        return 'en-US'
+    if norm == 'zh':
+        return 'zh-Hans'
+    return None
+
+
+def _translation_instruction(version: str) -> str:
+    primary = _primary_language(language_code(version))
+    if primary == 'vi':
+        return _TRANSLATION_INSTRUCTION
+    if primary == 'en':
+        return _TRANSLATION_INSTRUCTION + _EN_TRANSLATION_ADDENDUM
+    if primary == 'zh':
+        return _TRANSLATION_INSTRUCTION + _ZH_TRANSLATION_ADDENDUM
+    return _TRANSLATION_INSTRUCTION
+
+
+def _is_cjk_join(left: str, right: str) -> bool:
+    if not left or not right:
+        return False
+    return any(
+        '\u3000' <= ch <= '\u303f' or '\u4e00' <= ch <= '\u9fff' or '\uff00' <= ch <= '\uffef'
+        for ch in (left[-1], right[0])
+    )
 
 
 
@@ -439,7 +506,7 @@ def _translated_result(raw: Any, metadata: _JsonObject) -> _JsonObject:
         texts = [row['text_vi'] for row in rows]
         rows = [{'text_vi': ''.join(
             (' ' if index > segment['first'] - 1 and not texts[index - 1][-1].isspace()
-             and not texts[index][0].isspace() else '') + texts[index]
+             and not texts[index][0].isspace() and not _is_cjk_join(texts[index - 1], texts[index]) else '') + texts[index]
             for index in range(segment['first'] - 1, segment['last']))} for segment in segments]
     return {**metadata, 'segments': [{**segment, 'text_vi': row['text_vi']}
             for segment, row in zip(segments, rows)]}
@@ -1044,38 +1111,60 @@ def previous_translation_sample(
 ) -> str:
     """Return trailing translated prose from the latest completed prior chapter for style continuity."""
     target = language_code(version)
+    sc_filter = (
+        '''AND (
+            t.edited IS NOT NULL
+            OR NOT EXISTS (
+                SELECT 1 FROM translation_origins o
+                WHERE o.span=t.span AND o.language=t.language AND o.origin='source_copy'
+            )
+        )'''
+        if has_translation_origins(project.db)
+        else ''
+    )
     if chapter_id is not None:
-        prior = project.db.execute(
-            '''SELECT c.id FROM active_chapters c
-               JOIN chapter_runs r ON r.chapter=c.id AND r.kind='translate' AND r.version=? AND r.state='done'
+        candidates = project.db.execute(
+            '''SELECT c.id, c.volume_id FROM active_chapters c
                WHERE c.included AND trim(c.text, char(9,10,13,32))<>''
-               AND (c.volume_id < ? OR (c.volume_id = ? AND c.id < ?))
-               AND EXISTS(SELECT 1 FROM spans s JOIN translations t ON t.span=s.id
-                          WHERE s.chapter=c.id AND t.language=? AND t.stale=0)
-               ORDER BY c.volume_id DESC, c.id DESC LIMIT 1''',
-            (target, volume_id, volume_id, chapter_id, target),
-        ).fetchone()
+                 AND (c.volume_id < ? OR (c.volume_id = ? AND c.id < ?))
+               ORDER BY c.volume_id DESC, c.id DESC''',
+            (volume_id, volume_id, chapter_id),
+        ).fetchall()
     else:
-        prior = project.db.execute(
-            '''SELECT c.id FROM active_chapters c
-               JOIN chapter_runs r ON r.chapter=c.id AND r.kind='translate' AND r.version=? AND r.state='done'
+        candidates = project.db.execute(
+            '''SELECT c.id, c.volume_id FROM active_chapters c
                WHERE c.included AND trim(c.text, char(9,10,13,32))<>''
-               AND c.volume_id < ?
-               AND EXISTS(SELECT 1 FROM spans s JOIN translations t ON t.span=s.id
-                          WHERE s.chapter=c.id AND t.language=? AND t.stale=0)
-               ORDER BY c.volume_id DESC, c.id DESC LIMIT 1''',
-            (target, volume_id, target),
+                 AND c.volume_id < ?
+               ORDER BY c.volume_id DESC, c.id DESC''',
+            (volume_id,),
+        ).fetchall()
+    parts: list[str] = []
+    for raw_cid, raw_vid in candidates:
+        cid = int(raw_cid)
+        vid = int(raw_vid)
+        if is_original_language(source_language_for_volume(project, vid), target):
+            orig_parts = [s.text.strip() for s in project.spans(cid) if s.text.strip()]
+            if orig_parts:
+                parts = orig_parts
+                break
+            continue
+        is_done = project.db.execute(
+            "SELECT 1 FROM chapter_runs WHERE chapter=? AND kind='translate' AND version=? AND state='done' LIMIT 1",
+            (cid, target),
         ).fetchone()
-    if prior is None:
-        return ''
-    rows = project.db.execute(
-        '''SELECT coalesce(t.edited, t.generated) FROM spans s
-           JOIN translations t ON t.span=s.id
-           WHERE s.chapter=? AND t.language=? AND t.stale=0
-           ORDER BY s.start, s.id''',
-        (prior[0], target),
-    ).fetchall()
-    parts = [text.strip() for (text,) in rows if isinstance(text, str) and text.strip()]
+        if not is_done:
+            continue
+        rows = project.db.execute(
+            f'''SELECT coalesce(t.edited, t.generated) FROM spans s
+                JOIN translations t ON t.span=s.id
+                WHERE s.chapter=? AND t.language=? AND t.stale=0 {sc_filter}
+                ORDER BY s.start, s.id''',
+            (cid, target),
+        ).fetchall()
+        cand_parts = [text.strip() for (text,) in rows if isinstance(text, str) and text.strip()]
+        if cand_parts:
+            parts = cand_parts
+            break
     if not parts:
         return ''
     selected: list[str] = []
@@ -1224,10 +1313,50 @@ def _chunk_fingerprints(
     return seed, base_fps, combined_fps, meta_fps
 
 
+def _has_reusable_cross_edition_analysis(
+    project: Project,
+    chapter: Chapter,
+    chunks: Sequence[_Chunk],
+    version: str,
+    existing_work: Sequence[tuple[Any, Any, Any]],
+) -> bool:
+    """Return True when another edition already completed Phase-1 source analysis for the same source."""
+    if any(state != 'done' for _, _, state in existing_work):
+        return False
+    if not table_exists(project.db, 'script_chunks'):
+        return False
+    if project.db.execute(
+        "SELECT 1 FROM script_chunks WHERE chapter=? AND unit<0 AND state<>'done' LIMIT 1",
+        (chapter.id,),
+    ).fetchone():
+        return False
+    reconciled_versions = [
+        str(v)
+        for (v,) in project.db.execute(
+            "SELECT version FROM script_chunks WHERE chapter=? AND unit=-1 AND state='done'",
+            (chapter.id,),
+        ).fetchall()
+        if str(v) != version
+    ]
+    for other_ver in reconciled_versions:
+        if all(
+            project.db.execute(
+                """SELECT 1 FROM script_chunks
+                   WHERE chapter=? AND version=? AND state='done' AND end_offset=?
+                     AND unit IN (?, ?)
+                   LIMIT 1""",
+                (chapter.id, other_ver, chunk['end'], -2 - chunk['start'], chunk['start']),
+            ).fetchone()
+            for chunk in chunks
+        ):
+            return True
+    return False
+
+
 def analyze_chapter(
     project: Project,
     chapter: Chapter,
-    chat: ChatClient,
+    chat: ChatClient | None,
     *,
     version: str = 'vi',
     retry_uncertain: bool | set[tuple[int, str, str, int]] = False,
@@ -1245,28 +1374,7 @@ def analyze_chapter(
     version = language_code(version)
     if pause():
         return False
-    uncertain: list[tuple[int, str, str, int]] = [
-        (int(ch), str(k), str(v), int(u))
-        for ch, k, v, u in project.db.execute(
-            '''SELECT chapter,kind,version,unit FROM work WHERE chapter=?
-               AND state='uncertain' AND kind IN ('script','reconcile','analyze','scene')''',
-            (chapter.id,),
-        ).fetchall()
-    ]
-    if table_exists(project.db, 'script_chunks'):
-        for row_ver, row_unit in project.db.execute(
-            '''SELECT version,unit FROM script_chunks WHERE chapter=?
-               AND state='uncertain' AND unit<0''',
-            (chapter.id,),
-        ).fetchall():
-            u_int = int(row_unit)
-            key = (
-                (chapter.id, 'reconcile', str(row_ver), 0)
-                if u_int == -1
-                else (chapter.id, 'script', str(row_ver), -2 - u_int)
-            )
-            if key not in uncertain:
-                uncertain.append(key)
+    uncertain = project.source_analysis_uncertain(chapter.id)
     if retry_uncertain is not True and any(
         not isinstance(retry_uncertain, set) or key not in retry_uncertain for key in uncertain
     ):
@@ -1275,31 +1383,24 @@ def analyze_chapter(
     chunks = _plan(chapter.text, protected)
     if not chunks:
         raise ValueError('Không thể phân tích chương trống.')
-    background, facts, chapter_pov, glossary, style_guide, _previous_sample, preferences = _chapter_context(
-        project, chapter, version, context
-    )
-    seed, base_fingerprints, combined_fingerprints, metadata_fingerprints = _chunk_fingerprints(
-        project, chapter, version, chat, chunks, background, chapter_pov,
-        glossary, facts, preferences, protected, style_guide,
-    )
-    config = seed[0]
     existing_work = project.db.execute(
         '''SELECT kind,version,state FROM work WHERE chapter=? AND kind IN ('script','reconcile')''',
         (chapter.id,),
     ).fetchall()
-    reusable = not force and all(state == 'done' for _, v, state in existing_work if v == version)
-    cached_meta = reusable and all(
-        _receipt(project, chapter.id, version, -2 - chunk['start'], mfp) is not None
-        or _receipt(project, chapter.id, version, chunk['start'], cfp) is not None
-        or _receipt(project, chapter.id, version, chunk['start'], bfp) is not None
-        for chunk, mfp, cfp, bfp in zip(chunks, metadata_fingerprints, combined_fingerprints, base_fingerprints)
-    )
     cached_reconcile = project.db.execute(
         '''SELECT 1 FROM script_chunks WHERE chapter=? AND version=? AND unit=-1 AND state='done' ''',
         (chapter.id, version),
     ).fetchone()
     legacy = not existing_work and not project.db.execute(
-        'SELECT 1 FROM script_chunks WHERE chapter=?', (chapter.id,)
+        """SELECT 1 FROM script_chunks sc
+           WHERE sc.chapter=? AND (
+               sc.unit < 0 OR NOT EXISTS (
+                   SELECT 1 FROM work w
+                   WHERE w.chapter=sc.chapter AND w.kind='script_translation'
+                     AND w.version=sc.version AND w.unit=sc.unit
+               )
+           ) LIMIT 1""",
+        (chapter.id,),
     ).fetchone()
     explicitly_pending = project.db.execute(
         '''SELECT 1 FROM chapter_runs WHERE chapter=? AND state='pending'
@@ -1315,7 +1416,51 @@ def analyze_chapter(
                     f"{chapter.title}: có {len(audit['flagged_spans'])} đoạn thoại đang gắn vai người kể hệ thống "
                     "(SYS_NARRATOR); cần sửa người nói (giữ nguyên bản dịch đã lưu)."
                 )
-    if not force and not explicitly_pending and ((cached_meta and cached_reconcile) or legacy):
+    cross_edition_reusable = not force and _has_reusable_cross_edition_analysis(
+        project, chapter, chunks, version, existing_work
+    )
+    if not force and not explicitly_pending and (cross_edition_reusable or legacy):
+        try:
+            validate_chapter(project, chapter.id, 'original')
+        except DialogueNarratorSpeakerError:
+            raise
+        except ValueError:
+            pass
+        else:
+            with project.script_transaction():
+                _mark_analyze_done(project, chapter.id)
+            return True
+    if chat is None:
+        if not force and not explicitly_pending and existing_work and all(
+            state == 'done' for _, _, state in existing_work
+        ) and cached_reconcile:
+            try:
+                validate_chapter(project, chapter.id, 'original')
+            except DialogueNarratorSpeakerError:
+                raise
+            except ValueError:
+                pass
+            else:
+                with project.script_transaction():
+                    _mark_analyze_done(project, chapter.id)
+                return True
+        raise ValueError('Sách còn phần chưa phân tích; cần máy chủ AI đã cấu hình.')
+    background, facts, chapter_pov, glossary, style_guide, _previous_sample, preferences = _chapter_context(
+        project, chapter, version, context
+    )
+    seed, base_fingerprints, combined_fingerprints, metadata_fingerprints = _chunk_fingerprints(
+        project, chapter, version, chat, chunks, background, chapter_pov,
+        glossary, facts, preferences, protected, style_guide,
+    )
+    config = seed[0]
+    reusable = not force and all(state == 'done' for _, v, state in existing_work if v == version)
+    cached_meta = reusable and all(
+        _receipt(project, chapter.id, version, -2 - chunk['start'], mfp) is not None
+        or _receipt(project, chapter.id, version, chunk['start'], cfp) is not None
+        or _receipt(project, chapter.id, version, chunk['start'], bfp) is not None
+        for chunk, mfp, cfp, bfp in zip(chunks, metadata_fingerprints, combined_fingerprints, base_fingerprints)
+    )
+    if not force and not explicitly_pending and (cached_meta and cached_reconcile):
         try:
             validate_chapter(project, chapter.id, 'original')
         except DialogueNarratorSpeakerError:
@@ -1397,8 +1542,8 @@ def analyze_chapter(
         with project.script_transaction():
             if force:
                 project.db.execute(
-                    'DELETE FROM script_chunks WHERE chapter=? AND version=?',
-                    (chapter.id, version),
+                    'DELETE FROM script_chunks WHERE chapter=? AND unit<0',
+                    (chapter.id,),
                 )
             for kind, target in (('analyze', ''), ('scene', '')):
                 project.db.execute(
@@ -1659,14 +1804,14 @@ def analyze_chapter(
             if staged
             else {}
         )
-        before_stale = (
+        before_stale: dict[tuple[int, str], tuple[int, bool]] = (
             {
-                int(sid): (int(stale_val), edited_val is not None)
-                for sid, stale_val, edited_val in project.db.execute(
-                    '''SELECT t.span, t.stale, t.edited FROM translations t
+                (int(sid), str(lang)): (int(stale_val), edited_val is not None)
+                for sid, lang, stale_val, edited_val in project.db.execute(
+                    '''SELECT t.span, t.language, t.stale, t.edited FROM translations t
                        JOIN spans s ON s.id=t.span
-                       WHERE s.chapter=? AND t.language=?''',
-                    (chapter.id, version),
+                       WHERE s.chapter=?''',
+                    (chapter.id,),
                 ).fetchall()
             }
             if staged
@@ -1691,11 +1836,7 @@ def analyze_chapter(
                 )
         _apply_reconciliation(project, chapter, temps, reconciled, all_segments, protected_snapshot)
         _save_receipt(project, chapter.id, 'reconcile', version, 0, len(chapter.text), reconcile_fingerprint, reconciled)
-        project.db.execute(
-            '''UPDATE work SET state='done' WHERE chapter=? AND state='uncertain'
-               AND kind IN ('analyze','scene')''',
-            (chapter.id,),
-        )
+        project.clear_superseded_source_analysis(chapter.id, version)
         active_starts = {chunk['start'] for chunk in chunks}
         active_units = active_starts | {-2 - chunk['start'] for chunk in chunks} | {-1}
         for (unit,) in project.db.execute(
@@ -1752,18 +1893,18 @@ def analyze_chapter(
                 before_trans_key = (before_sig[1], before_sig[2], before_sig[4], before_sig[8], before_sig[9])
                 after_trans_key = (after_sig[1], after_sig[2], after_sig[4], after_sig[8], after_sig[9])
                 if before_trans_key == after_trans_key:
-                    prev_trans = before_stale.get(span_id)
-                    if prev_trans is not None and not prev_trans[1]:
-                        project.db.execute(
-                            'UPDATE translations SET stale=? WHERE span=? AND language=? AND edited IS NULL',
-                            (prev_trans[0], span_id, version),
-                        )
+                    for (sid_key, lang_key), prev_trans in before_stale.items():
+                        if sid_key == span_id and not prev_trans[1]:
+                            project.db.execute(
+                                'UPDATE translations SET stale=? WHERE span=? AND language=? AND edited IS NULL',
+                                (prev_trans[0], span_id, lang_key),
+                            )
                 else:
                     translation_deps_changed = True
                     audio_deps_changed = True
                     project.db.execute(
-                        'UPDATE translations SET stale=1 WHERE span=? AND language=? AND edited IS NULL',
-                        (span_id, version),
+                        'UPDATE translations SET stale=1 WHERE span=? AND edited IS NULL',
+                        (span_id,),
                     )
                 if before_sig[1:] != after_sig[1:]:
                     audio_deps_changed = True
@@ -1909,6 +2050,22 @@ def translate_chapter(
     version = language_code(version)
     if pause():
         return False
+
+    if is_original_chapter(project, chapter, version):
+        # Canonical original mode: never invoke translation AI and never delete/overwrite
+        # preexisting paid work, uncertain receipts, or retained manual/paid translation rows.
+        validate_chapter(project, chapter.id, 'original')
+        spans = project.spans(chapter.id, version)
+        if not spans:
+            raise ValueError('Chương chưa có phân đoạn từ bước Phân tích.')
+        if pause():
+            return False
+        with project.script_transaction():
+            project.materialize_original_translations(chapter.id, version)
+            validate_chapter(project, chapter.id, version)
+            _mark_translate_done(project, chapter.id, version)
+        return True
+
     uncertain: list[tuple[int, str, str, int]] = [
         (int(ch), str(k), str(v), int(u))
         for ch, k, v, u in project.db.execute(
@@ -1946,7 +2103,7 @@ def translate_chapter(
 
     translatable = [s for s in spans if s.text.strip()]
     all_translated_fresh = bool(translatable) and all(
-        isinstance(s.translation, str) and bool(s.translation.strip()) and not s.stale
+        isinstance(s.translation, str) and bool(s.translation.strip()) and not s.stale and not s.source_copy
         for s in translatable
     )
     pending_trans_work = project.db.execute(
@@ -2100,14 +2257,11 @@ def translate_chapter(
             if not chunk_spans:
                 continue
             metadata_unit = -2 - chunk['start']
-            saved_meta_row = project.db.execute(
-                'SELECT result FROM script_chunks WHERE chapter=? AND version=? AND unit=?',
-                (chapter.id, version, metadata_unit),
-            ).fetchone()
+            saved_meta_raw = project.saved_chunk_metadata(chapter.id, version, metadata_unit)
             saved_meta: _JsonObject | None = None
-            if saved_meta_row and saved_meta_row[0]:
+            if saved_meta_raw:
                 try:
-                    loaded = json.loads(saved_meta_row[0])
+                    loaded = json.loads(saved_meta_raw)
                     if is_dict(loaded):
                         saved_meta = loaded
                 except (TypeError, ValueError):
@@ -2163,6 +2317,9 @@ def translate_chapter(
                     **background,
                 }
                 base_payload['prior_pov_character_ids'] = sorted(prior_povs)
+                target_locale = _target_locale_for_prompt(version)
+                if target_locale is not None:
+                    base_payload['target_locale'] = target_locale
                 if chapter_pov is not None:
                     base_payload.update(chapter_pov)
                 if style_guide:
@@ -2177,6 +2334,7 @@ def translate_chapter(
                 repair_seed = _digest(
                     seed[1:], chapter.text, chunk['start'], chunk['end'], chunk['protected_boundaries']
                 )
+                trans_instruction = _translation_instruction(version)
                 progress(f'{chapter.title} · Dịch {index}/{len(chunks)}')
 
                 def parse_translation(value: Any, meta: _JsonObject = chunk_metadata) -> _JsonObject:
@@ -2184,10 +2342,10 @@ def translate_chapter(
 
                 parsed = _request(
                     project, chapter, chat, 'script_translation', version, chunk['start'], chunk['end'],
-                    _digest(combined_fp, chunk_metadata, _TRANSLATION_INSTRUCTION),
-                    translation_payload, _TRANSLATION_SCHEMA, _TRANSLATION_INSTRUCTION,
+                    _digest(combined_fp, chunk_metadata, trans_instruction),
+                    translation_payload, _TRANSLATION_SCHEMA, trans_instruction,
                     parse_translation, pause, progress,
-                    repair_fingerprint=_digest(repair_seed, chunk_metadata, _TRANSLATION_INSTRUCTION),
+                    repair_fingerprint=_digest(repair_seed, chunk_metadata, trans_instruction),
                     field_repair=False,
                     ignore_existing_candidate=staged,
                     preserve_done_on_error=staged,
@@ -2205,7 +2363,7 @@ def translate_chapter(
             for span, row in zip(chunk_spans, translated_rows):
                 if span.id in edited_map:
                     continue
-                if not force and not retranslate_for_fp and isinstance(span.translation, str) and span.translation.strip() and not span.stale:
+                if not force and not retranslate_for_fp and isinstance(span.translation, str) and span.translation.strip() and not span.stale and not span.source_copy:
                     continue
                 text_vi = str(row.get('text_vi', '')).strip()
                 if not text_vi:
@@ -2517,7 +2675,7 @@ def repair_chapter_speakers(
     }
 
 
-def prepare_chapter(project: Project, chapter: Chapter, chat: ChatClient, *, version: str = 'vi',
+def prepare_chapter(project: Project, chapter: Chapter, chat: ChatClient | None, *, version: str = 'vi',
                     retry_uncertain: bool | set[tuple[int, str, str, int]] = False,
                     pause: Callable[[], bool] = lambda: False,
                     progress: Callable[[str], None] = lambda _: None, force: bool = False,
@@ -2684,13 +2842,14 @@ def validate_chapter(
     read_only: bool = False,
 ) -> None:
     """Validate chapter script (version='original' checks Phase 1 only; target language checks Phase 1 + Phase 2)."""
+    version = 'original' if version == 'original' else language_code(version)
     ro = read_only or _is_query_only(project)
     source = project.db.execute('SELECT text, title FROM chapters WHERE id=?', (chapter_id,)).fetchone()
     if source is None or not source[0].strip():
         raise ValueError('Không có nguyên văn chương để kiểm tra kịch bản.')
     chapter_title = source[1] or f'Chương {chapter_id}'
 
-    # Phase-1 uncertain / incomplete checks
+    # Phase-1 uncertain / incomplete checks (shared across editions)
     if project.db.execute(
         '''SELECT 1 FROM work WHERE chapter=? AND state='uncertain'
            AND kind IN ('analyze','scene','script','reconcile','speaker_repair') LIMIT 1''',
@@ -2701,26 +2860,30 @@ def validate_chapter(
     if has_script_chunks:
         if project.db.execute(
             '''SELECT 1 FROM script_chunks WHERE chapter=? AND unit!=-1
-               AND (?='original' OR version=?) AND version NOT IN
-               (SELECT version FROM script_chunks WHERE chapter=? AND unit=-1 AND state='done') LIMIT 1''',
-            (chapter_id, version, version, chapter_id),
+               AND (unit<0 OR EXISTS (
+                   SELECT 1 FROM work WHERE chapter=? AND kind='script'
+               ))
+               AND NOT EXISTS (
+                   SELECT 1 FROM script_chunks WHERE chapter=? AND unit=-1 AND state='done'
+               ) LIMIT 1''',
+            (chapter_id, chapter_id, chapter_id),
         ).fetchone():
             raise ValueError('Kịch bản thiếu đối soát hoàn tất; chưa thể tiếp tục.')
         if project.db.execute(
-            '''SELECT 1 FROM script_chunks WHERE chapter=? AND state<>'done' AND unit<0
-               AND (?='original' OR version=?) LIMIT 1''',
-            (chapter_id, version, version),
+            '''SELECT 1 FROM script_chunks WHERE chapter=? AND state<>'done' AND unit<0 LIMIT 1''',
+            (chapter_id,),
         ).fetchone():
             raise ValueError('Kịch bản còn khối phân tích chưa hoàn tất.')
     if project.db.execute(
         '''SELECT 1 FROM work WHERE chapter=? AND kind IN ('script','reconcile')
-           AND state<>'done' AND (?='original' OR version=?) LIMIT 1''',
-        (chapter_id, version, version),
+           AND state<>'done' LIMIT 1''',
+        (chapter_id,),
     ).fetchone():
         raise ValueError('Kịch bản chưa hoàn tất đối soát; chưa thể tiếp tục.')
 
     # Phase-2 uncertain / incomplete checks (only when validating a translated version)
-    if version != 'original':
+    is_canonical_original = (version == 'original') or is_original_chapter_id(project, chapter_id, version)
+    if not is_canonical_original:
         if project.db.execute(
             '''SELECT 1 FROM work WHERE chapter=? AND state='uncertain'
                AND kind IN ('translate','script_translation','address')
@@ -2741,14 +2904,17 @@ def validate_chapter(
         ).fetchone():
             raise ValueError('Bản dịch còn khối chưa hoàn tất.')
 
-    spans = project.spans(chapter_id, '' if version == 'original' else version)
+    spans = project.spans(chapter_id, '' if is_canonical_original else version)
     cursor = 0
     for span in spans:
         if span.start != cursor or span.end <= span.start or span.end > len(source[0]):
             raise ValueError('Kịch bản không phủ nguyên văn đầy đủ, liên tục và đúng thứ tự.')
         cursor = span.end
-        if version != 'original' and span.text.strip() and (
-            not isinstance(span.translation, str) or not span.translation.strip() or span.stale
+        if not is_canonical_original and span.text.strip() and (
+            not isinstance(span.translation, str)
+            or not span.translation.strip()
+            or span.stale
+            or span.source_copy
         ):
             raise ValueError('Kịch bản thiếu bản dịch hợp lệ hoặc còn bản dịch cần cập nhật.')
         if span.segment_type and span.segment_type not in _TYPES:

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 import hashlib
 import json
 from typing import Any
@@ -16,11 +16,17 @@ from ..pipeline.voice_selection import has_uncertain_voice, voice_work_state
 from ..pipeline.workflow import (
     PHASE_IDS,
     PHASE_LABELS,
-    TARGET,
     chapter_has_complete_translation,
     included_chapters,
     needs_scene,
     voice_roles,
+)
+from ..projects.editions import (
+    DEFAULT_PURPOSE,
+    edition_purpose as read_edition_purpose,
+    is_original_language,
+    is_supported_edition,
+    volume_source_info,
 )
 from ..projects.store import (
     Chapter,
@@ -30,7 +36,7 @@ from ..projects.store import (
     table_columns,
     table_exists,
 )
-from .i18n import localize_readiness_detail, phase_label, t
+from .i18n import current_locale, localize_readiness_detail, phase_label, t
 
 __all__ = [
     "PHASE_IDS",
@@ -90,6 +96,10 @@ class PipelinePlan:
     chapter_analyzed: dict[int, bool]
     chapter_translated: dict[int, bool]
     chapter_audio_ready: dict[int, bool]
+    edition_mode: str = "translation"
+    edition_purpose: str = DEFAULT_PURPOSE
+    chapter_is_original: dict[int, bool] = field(default_factory=lambda: {})
+    unconfirmed_volume_ids: tuple[int, ...] = ()
 
     def phase_control(self, phase_id: str) -> dict[str, Any]:
         return self.phase_map[phase_id]
@@ -523,11 +533,17 @@ def compute_scope_revision(
     voice_assignments: dict[str, tuple[str, str, bool]],
     merged_available: bool,
     uncertain_items: list[dict[str, Any]],
+    edition_purpose: str = DEFAULT_PURPOSE,
+    volume_sources: Sequence[tuple[int, str, bool, bool]] = (),
+    commercial_status: str = "",
 ) -> str:
     payload = {
         "run": active_run_number,
         "volume": selected_volume,
         "lang": target_lang,
+        "purpose": edition_purpose,
+        "sources": list(volume_sources),
+        "commercial_status": commercial_status,
         "engine": engine,
         "tts": tts_identity,
         "chapters": chapter_states,
@@ -582,6 +598,33 @@ def _dialogue_blocker(issues: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _source_confirmation_blocker(unconfirmed_volume_ids: Sequence[int]) -> dict[str, Any]:
+    return {
+        "code": "source_language_required",
+        "volume_ids": list(unconfirmed_volume_ids),
+        "message": t(
+            "Chưa xác nhận ngôn ngữ gốc cho tập mới tải lên. "
+            "Hãy chọn và xác nhận ngôn ngữ gốc của truyện trước khi chạy xử lý có tính phí."
+        ),
+    }
+
+
+def _commercial_blocker(policy: Mapping[str, Any]) -> dict[str, Any]:
+    code = str(policy.get("code") or "commercial_rights_unverified")
+    message = str(
+        policy.get("message")
+        or t(
+            "Bản Để bán yêu cầu bộ đọc và tất cả giọng trong MP3 đã được xác minh quyền thương mại. "
+            "Bạn vẫn có thể Phân tích và Dịch trước."
+        )
+    )
+    return {
+        "code": code,
+        "purpose": "commercial",
+        "message": message,
+    }
+
+
 def evaluate_pipeline_plan(
     project: Project,
     all_chapters: list[Chapter],
@@ -602,15 +645,44 @@ def evaluate_pipeline_plan(
     active_phase_skip_if_complete: bool = False,
     busy_message: str | None = None,
     expected_audio_fingerprints: Mapping[int, str | None] | None = None,
+    edition_purpose: str | None = None,
+    commercial_policy: Mapping[str, Any] | None = None,
 ) -> PipelinePlan:
     """Compute the 5-phase Studio plan, artifact counts, blockers, and scope revision."""
     effective_busy_message = t("Dự án đang chạy nền.") if busy_message is None else busy_message
-    supports_pipeline = target_lang == TARGET
+    supports_pipeline = is_supported_edition(target_lang)
+    effective_purpose = (
+        edition_purpose
+        if edition_purpose in {"personal", "commercial"}
+        else read_edition_purpose(project, target_lang)
+    )
     engine = readiness_report.tts_engine
     scoped_all = [
         c for c in all_chapters if selected_volume is None or c.volume_id == selected_volume
     ]
     scoped_included = included_chapters(all_chapters, selected_volume)
+
+    scoped_vol_ids = sorted({c.volume_id for c in scoped_included})
+    vol_source_infos = {vid: volume_source_info(project, vid) for vid in scoped_vol_ids}
+    unconfirmed_volume_ids = tuple(
+        vid for vid in scoped_vol_ids if vol_source_infos[vid].needs_confirmation
+    )
+    volume_source_states = tuple(
+        (
+            vid,
+            vol_source_infos[vid].language,
+            vol_source_infos[vid].confirmed,
+            vol_source_infos[vid].needs_confirmation,
+        )
+        for vid in scoped_vol_ids
+    )
+    chapter_is_original: dict[int, bool] = {
+        ch.id: is_original_language(vol_source_infos[ch.volume_id].language, target_lang)
+        for ch in scoped_included
+    }
+    all_original = bool(scoped_included) and all(chapter_is_original.values())
+    foreign_chapters = [ch for ch in scoped_included if not chapter_is_original[ch.id]]
+    edition_mode = "original" if all_original else "translation"
 
     dialogue_issues = find_dialogue_narrator_issues(project, scoped_all, scoped_included)
     dialogue_by_chapter = {int(item["chapter_id"]): item for item in dialogue_issues}
@@ -629,6 +701,10 @@ def evaluate_pipeline_plan(
     uncertain_by_phase: dict[str, list[dict[str, Any]]] = {pid: [] for pid in PHASE_IDS}
     for item in uncertain_items:
         owner = str(item["phase"])
+        if owner == "translate":
+            cid_u = item.get("chapter_id")
+            if isinstance(cid_u, int) and chapter_is_original.get(cid_u, False):
+                continue
         if owner in uncertain_by_phase:
             uncertain_by_phase[owner].append(item)
 
@@ -664,12 +740,15 @@ def evaluate_pipeline_plan(
             uncertain_analyze_chapters=uncertain_analyze_chapters,
             uncertain_analyze_volumes=uncertain_analyze_volumes,
         )
-        trans_st = project.status(ch.id, "translate", target_lang)
-        is_translated = (
-            ch.id not in uncertain_translate_chapters
-            and trans_st not in {"uncertain", "failed"}
-            and chapter_has_complete_translation(project, ch, target_lang)
-        )
+        if chapter_is_original[ch.id]:
+            is_translated = True
+        else:
+            trans_st = project.status(ch.id, "translate", target_lang)
+            is_translated = (
+                ch.id not in uncertain_translate_chapters
+                and trans_st not in {"uncertain", "failed"}
+                and chapter_has_complete_translation(project, ch, target_lang)
+            )
         own_audio = (
             project.audio_current_path(
                 ch.id,
@@ -699,7 +778,8 @@ def evaluate_pipeline_plan(
 
     total_chapters = len(scoped_included)
     analyzed_done = sum(1 for v in chapter_analyzed.values() if v)
-    translated_done = sum(1 for v in chapter_translated.values() if v)
+    foreign_total = len(foreign_chapters)
+    translated_done = sum(1 for ch in foreign_chapters if chapter_translated[ch.id])
 
     # Legacy merged-only projects: if a valid merged export covers all chapters and all chapters have current audio
     all_audio_via_export = bool(
@@ -733,13 +813,21 @@ def evaluate_pipeline_plan(
 
     roles_total = len(required_roles)
     # Phase 3 is done only when Phase 1 has produced roles (and is clean) AND every required role is validly assigned
-    analyze_complete = bool(total_chapters > 0 and analyzed_done == total_chapters and not dialogue_issues and not uncertain_by_phase["analyze"])
-    translate_complete = bool(
-        analyze_complete
-        and total_chapters > 0
-        and translated_done == total_chapters
-        and not uncertain_by_phase["translate"]
+    analyze_complete = bool(
+        total_chapters > 0
+        and analyzed_done == total_chapters
+        and not dialogue_issues
+        and not uncertain_by_phase["analyze"]
     )
+    if all_original:
+        translate_complete = bool(total_chapters > 0)
+    else:
+        translate_complete = bool(
+            analyze_complete
+            and foreign_total > 0
+            and translated_done == foreign_total
+            and not uncertain_by_phase["translate"]
+        )
     voices_complete = bool(
         analyze_complete
         and roles_total > 0
@@ -748,7 +836,8 @@ def evaluate_pipeline_plan(
         and (bool(tts_identity) or readiness_report.tts.state != "missing")
     )
     synthesize_complete = bool(
-        translate_complete
+        analyze_complete
+        and translate_complete
         and total_chapters > 0
         and audio_done == total_chapters
     )
@@ -756,6 +845,27 @@ def evaluate_pipeline_plan(
         synthesize_complete
         and merged_audio_available
         and all(chapter_audio_any.values())
+    )
+
+    commercial_status = (
+        str(commercial_policy.get("status") or "")
+        if commercial_policy is not None and effective_purpose == "commercial"
+        else ""
+    )
+    commercial_engine_blocked = bool(
+        commercial_policy is not None
+        and effective_purpose == "commercial"
+        and commercial_policy.get("engine_eligible") is False
+    )
+    commercial_audio_blocked = bool(
+        commercial_policy is not None
+        and effective_purpose == "commercial"
+        and commercial_policy.get("audio_allowed") is False
+    )
+    commercial_export_blocked = bool(
+        commercial_policy is not None
+        and effective_purpose == "commercial"
+        and commercial_policy.get("export_allowed") is False
     )
 
     scope_revision = compute_scope_revision(
@@ -768,6 +878,9 @@ def evaluate_pipeline_plan(
         voice_assignments=assignments,
         merged_available=merged_audio_available,
         uncertain_items=uncertain_items,
+        edition_purpose=effective_purpose,
+        volume_sources=volume_source_states,
+        commercial_status=commercial_status,
     )
 
     # Build 5 ordered phase descriptors
@@ -782,6 +895,8 @@ def evaluate_pipeline_plan(
         is_complete: bool,
         may_incur_ai_cost: bool,
         blockers: list[dict[str, Any]],
+        *,
+        skipped: bool = False,
     ) -> None:
         uncertain_list = uncertain_by_phase[phase_id]
         if job_active:
@@ -806,15 +921,24 @@ def evaluate_pipeline_plan(
         elif not supports_pipeline:
             state = "blocked"
             can_run = False
+            unsupported_msg = (
+                f"Web Studio currently supports Vietnamese (vi), English (en), and Chinese (zh) as target languages; '{target_lang}' is not supported yet."
+                if current_locale() == "en"
+                else t(
+                    "Studio web hiện chỉ hỗ trợ ngôn ngữ đích tiếng Việt (vi), tiếng Anh (en) và tiếng Trung (zh), chưa hỗ trợ '{target_lang}'.",
+                    target_lang=target_lang,
+                )
+            )
             blockers = [
                 {
                     "code": "unsupported_language",
-                    "message": t(
-                        "Studio web hiện chỉ hỗ trợ ngôn ngữ đích tiếng Việt (vi), chưa hỗ trợ '{target_lang}'.",
-                        target_lang=target_lang,
-                    ),
+                    "message": unsupported_msg,
                 }
             ]
+        elif skipped and is_complete:
+            state = "done"
+            can_run = False
+            blockers = []
         elif uncertain_list:
             state = "uncertain"
             can_run = False
@@ -848,13 +972,16 @@ def evaluate_pipeline_plan(
             "total_units": total_units,
             "can_run": can_run,
             "may_incur_ai_cost": may_incur_ai_cost,
+            "skipped": skipped,
             "blockers": blockers,
         }
         phases.append(entry)
         phase_map[phase_id] = entry
 
-    # Phase 1: analyze
+    # Phase 1: analyze (always allowed independent of commercial audio/export eligibility)
     p1_blockers: list[dict[str, Any]] = []
+    if unconfirmed_volume_ids and not analyze_complete:
+        p1_blockers.append(_source_confirmation_blocker(unconfirmed_volume_ids))
     if dialogue_issues:
         p1_blockers.append(_dialogue_blocker(dialogue_issues))
     p1_needs_ai = not analyze_complete
@@ -864,27 +991,34 @@ def evaluate_pipeline_plan(
             p1_blockers.append(setup1)
     _finalize_phase("analyze", 1, analyzed_done, total_chapters, analyze_complete, p1_needs_ai, p1_blockers)
 
-    # Phase 2: translate
+    # Phase 2: translate (skipped with 0 AI cost in original mode; always independent of commercial audio eligibility)
     p2_blockers: list[dict[str, Any]] = []
-    if dialogue_issues:
-        p2_blockers.append(_dialogue_blocker(dialogue_issues))
-    elif not analyze_complete:
-        p2_blockers.append(
-            {
-                "code": "prerequisite_incomplete",
-                "required_phase": "analyze",
-                "message": t("Cần hoàn tất bước 1. Phân tích trước khi dịch."),
-            }
-        )
-    p2_needs_ai = not translate_complete
-    if p2_needs_ai:
-        setup2 = missing_setup_info(readiness_report, which_fn, need_ai=True, need_tts=False, need_ffmpeg=False)
-        if setup2 is not None:
-            p2_blockers.append(setup2)
-    _finalize_phase("translate", 2, translated_done, total_chapters, translate_complete, p2_needs_ai, p2_blockers)
+    if all_original:
+        _finalize_phase("translate", 2, 0, 0, translate_complete, False, [], skipped=True)
+    else:
+        if unconfirmed_volume_ids and not translate_complete:
+            p2_blockers.append(_source_confirmation_blocker(unconfirmed_volume_ids))
+        if dialogue_issues:
+            p2_blockers.append(_dialogue_blocker(dialogue_issues))
+        elif not analyze_complete:
+            p2_blockers.append(
+                {
+                    "code": "prerequisite_incomplete",
+                    "required_phase": "analyze",
+                    "message": t("Cần hoàn tất bước 1. Phân tích trước khi dịch."),
+                }
+            )
+        p2_needs_ai = not translate_complete
+        if p2_needs_ai:
+            setup2 = missing_setup_info(readiness_report, which_fn, need_ai=True, need_tts=False, need_ffmpeg=False)
+            if setup2 is not None:
+                p2_blockers.append(setup2)
+        _finalize_phase("translate", 2, translated_done, foreign_total, translate_complete, p2_needs_ai, p2_blockers)
 
     # Phase 3: assign_voices
     p3_blockers: list[dict[str, Any]] = []
+    if unconfirmed_volume_ids and not voices_complete:
+        p3_blockers.append(_source_confirmation_blocker(unconfirmed_volume_ids))
     if dialogue_issues:
         p3_blockers.append(_dialogue_blocker(dialogue_issues))
     elif not analyze_complete:
@@ -895,6 +1029,8 @@ def evaluate_pipeline_plan(
                 "message": t("Cần hoàn tất bước 1. Phân tích để có danh sách nhân vật trước khi gán giọng."),
             }
         )
+    if commercial_engine_blocked and commercial_policy is not None and not voices_complete:
+        p3_blockers.append(_commercial_blocker(commercial_policy))
     is_series = len(project.volumes()) > 1
     p3_needs_assign = not voices_complete
     if is_series and analyze_complete:
@@ -938,8 +1074,18 @@ def evaluate_pipeline_plan(
 
     # Phase 4: synthesize_audio (0 AI cost!)
     p4_blockers: list[dict[str, Any]] = []
+    if unconfirmed_volume_ids and not synthesize_complete:
+        p4_blockers.append(_source_confirmation_blocker(unconfirmed_volume_ids))
     if dialogue_issues:
         p4_blockers.append(_dialogue_blocker(dialogue_issues))
+    elif not analyze_complete:
+        p4_blockers.append(
+            {
+                "code": "prerequisite_incomplete",
+                "required_phase": "analyze",
+                "message": t("Cần hoàn tất bước 1. Phân tích trước khi tạo audio."),
+            }
+        )
     elif not translate_complete:
         p4_blockers.append(
             {
@@ -956,6 +1102,8 @@ def evaluate_pipeline_plan(
                 "message": t("Cần hoàn tất bước 3. Gán giọng hợp lệ cho mọi vai trước khi tạo audio."),
             }
         )
+    if commercial_audio_blocked and commercial_policy is not None and not synthesize_complete:
+        p4_blockers.append(_commercial_blocker(commercial_policy))
     if not synthesize_complete:
         setup4 = missing_setup_info(readiness_report, which_fn, need_ai=False, need_tts=True, need_ffmpeg=True)
         if setup4 is not None:
@@ -965,6 +1113,8 @@ def evaluate_pipeline_plan(
     # Phase 5: merge_export (0 AI cost, 0 TTS!)
     p5_blockers: list[dict[str, Any]] = []
     if not merge_complete:
+        if unconfirmed_volume_ids:
+            p5_blockers.append(_source_confirmation_blocker(unconfirmed_volume_ids))
         if not synthesize_complete:
             p5_blockers.append(
                 {
@@ -973,6 +1123,8 @@ def evaluate_pipeline_plan(
                     "message": t("Cần tạo đủ MP3 cho mọi chương trong phạm vi trước khi ghép audio."),
                 }
             )
+        if commercial_export_blocked and commercial_policy is not None:
+            p5_blockers.append(_commercial_blocker(commercial_policy))
         setup5 = missing_setup_info(readiness_report, which_fn, need_ai=False, need_tts=False, need_ffmpeg=True)
         if setup5 is not None:
             p5_blockers.append(setup5)
@@ -1007,4 +1159,8 @@ def evaluate_pipeline_plan(
         chapter_analyzed=chapter_analyzed,
         chapter_translated=chapter_translated,
         chapter_audio_ready=chapter_audio_own,
+        edition_mode=edition_mode,
+        edition_purpose=effective_purpose,
+        chapter_is_original=chapter_is_original,
+        unconfirmed_volume_ids=unconfirmed_volume_ids,
     )

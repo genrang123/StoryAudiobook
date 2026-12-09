@@ -374,15 +374,19 @@ def _synthetic_specs() -> tuple[dict[str, tts_manifests.EngineSpec], dict[str, b
 
 
 def test_curated_manifests_and_public_engine_mapping_are_pinned_and_allowlisted() -> None:
-    assert set(tts_installer.TTS_INSTALL_ENGINES) == {"vieneu", "kokoro", "omnivoice"}
+    assert set(tts_installer.TTS_INSTALL_ENGINES) == {"vieneu", "kokoro", "omnivoice", "espeak", "supertonic"}
     for engine, meta in tts_installer.TTS_INSTALL_ENGINES.items():
         assert meta["engine"] == engine
-        assert meta["estimated_bytes"] > 100_000_000
+        min_bytes = 10_000_000 if engine == "espeak" else 100_000_000
+        assert meta["estimated_bytes"] > min_bytes
         assert "cpu" in meta["supported_devices"]
 
     assert tts_installer.TTS_INSTALL_ENGINES["vieneu"]["requires_hf_cache"] is True
     assert tts_installer.TTS_INSTALL_ENGINES["kokoro"]["requires_hf_cache"] is False
     assert tts_installer.TTS_INSTALL_ENGINES["omnivoice"]["requires_voice_presets"] is True
+    assert tts_installer.TTS_INSTALL_ENGINES["espeak"]["requires_hf_cache"] is False
+    assert tts_installer.TTS_INSTALL_ENGINES["espeak"]["requires_voice_presets"] is False
+    assert tts_installer.TTS_INSTALL_ENGINES["espeak"]["supported_devices"] == ["cpu"]
 
     # Verify every curated artifact in real ENGINE_SPECS uses strict HTTPS official URLs + SHA256
     for spec in tts_manifests.ENGINE_SPECS.values():
