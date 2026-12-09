@@ -18,9 +18,9 @@ from typing import Any
 
 from ..errors import PausedError
 from ..json_types import is_dict, is_list
-from . import omni_presets, tts_worker
+from . import omni_presets, supertonic_spec, tts_worker
 
-_ENGINES = ("vieneu", "kokoro", "omnivoice")
+_ENGINES = ("vieneu", "kokoro", "omnivoice", "espeak", "supertonic")
 _DEVICES = ("cpu", "cuda")
 _OMNI_MAX_BATCH_CLIPS = 8
 _SMALL_FILE_LIMIT = 1_048_576
@@ -28,9 +28,18 @@ _SAMPLE_WINDOW = 65_536
 _IGNORED_DIRS = {"__pycache__", ".git"}
 
 
+def _normalize_lang_parts(tag: str) -> list[str]:
+    parts = tag.strip().replace("_", "-").lower().split("-")
+    if parts and parts[0] == "cmn":
+        return ["zh"]
+    if len(parts) >= 2 and parts[0] == "zh" and parts[1] == "cmn":
+        return ["zh"]
+    return parts
+
+
 def _language_matches(voice_lang: str, requested_lang: str) -> bool:
-    v_parts = voice_lang.strip().replace("_", "-").lower().split("-")
-    r_parts = requested_lang.strip().replace("_", "-").lower().split("-")
+    v_parts = _normalize_lang_parts(voice_lang)
+    r_parts = _normalize_lang_parts(requested_lang)
     if not v_parts[0] or not r_parts[0] or v_parts[0] != r_parts[0]:
         return False
     if len(v_parts) == 1 or len(r_parts) == 1:
@@ -728,6 +737,50 @@ def list_omnivoice_voices(voice_dir: Path | None, language: str | None = None) -
     return registered
 
 
+def list_espeak_voices(model: Path | None, language: str | None = None) -> list[Voice] | None:
+    """Discover built-in eSpeak NG US English and Mandarin formant voices without spawning a worker."""
+    if model is None:
+        return None
+    try:
+        model_dir = model.expanduser()
+        if not model_dir.is_dir():
+            return None
+        raw_voices = tts_worker.discover_espeak_voices(model_dir)
+    except (OSError, ValueError):
+        return None
+    parsed: list[Voice] = []
+    for item in raw_voices:
+        try:
+            parsed.append(parse_voice_metadata(item))
+        except (RuntimeError, ValueError):
+            return None
+    if language is not None:
+        return [voice for voice in parsed if _language_matches(voice.language, language)]
+    return parsed
+
+
+def list_supertonic_voices(model: Path | None, language: str | None = None) -> list[Voice] | None:
+    """Discover official stock English presets for Supertonic 3 ONNX without loading weights."""
+    if model is None:
+        return None
+    try:
+        model_dir = model.expanduser()
+        if not model_dir.is_dir():
+            return None
+        raw_voices = supertonic_spec.discover_supertonic_voices(model_dir)
+    except (OSError, ValueError):
+        return None
+    parsed: list[Voice] = []
+    for item in raw_voices:
+        try:
+            parsed.append(parse_voice_metadata(item))
+        except (RuntimeError, ValueError):
+            return None
+    if language is not None:
+        return [voice for voice in parsed if _language_matches(voice.language, language)]
+    return parsed
+
+
 def discover_voice_catalog(
     engine: str,
     *,
@@ -743,6 +796,10 @@ def discover_voice_catalog(
         return list_vieneu_voices(python, model, language)
     if engine == "kokoro":
         return list_kokoro_voices(model, language)
+    if engine == "espeak":
+        return list_espeak_voices(model, language)
+    if engine == "supertonic":
+        return list_supertonic_voices(model, language)
     raise ValueError(f"Unsupported TTS engine {engine!r}; expected one of {_ENGINES}")
 
 

@@ -434,7 +434,7 @@ def test_real_page_open_and_describe_zero_network_and_no_runtime_writes(
         _, _, settings_raw = _http(server, "GET", "/api/settings")
         settings_json = json.loads(settings_raw.decode("utf-8"))
         _assert_install_contract(settings_json["tts"]["install"], expected_engine="vieneu")
-        assert set(settings_json["tts"]["installs"].keys()) == {"vieneu", "omnivoice", "kokoro"}
+        assert set(settings_json["tts"]["installs"].keys()) == {"vieneu", "omnivoice", "kokoro", "espeak", "supertonic"}
         for eng, info in settings_json["tts"]["installs"].items():
             _assert_install_contract(info, expected_engine=eng)
 

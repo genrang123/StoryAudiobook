@@ -369,6 +369,9 @@ _EN_CATALOG: dict[str, CatalogEntry] = {
     "Bộ đọc TTS chỉ chấp nhận 'vieneu', 'omnivoice' hoặc 'kokoro'.": (
         "TTS engine must be 'vieneu', 'omnivoice', or 'kokoro'."
     ),
+    "Bộ đọc TTS chỉ chấp nhận 'vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic'.": (
+        "TTS engine must be 'vieneu', 'omnivoice', 'kokoro', 'espeak', or 'supertonic'."
+    ),
     "Trình cài đặt không trả về đường dẫn Python hợp lệ.": (
         "The installer did not return a valid Python path."
     ),
@@ -460,11 +463,35 @@ _EN_CATALOG: dict[str, CatalogEntry] = {
     "Thiếu tên bộ đọc TTS cần cài đặt ('vieneu', 'omnivoice' hoặc 'kokoro').": (
         "Missing TTS engine name to install ('vieneu', 'omnivoice', or 'kokoro')."
     ),
+    "Thiếu tên bộ đọc TTS cần cài đặt ('vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic').": (
+        "Missing TTS engine name to install ('vieneu', 'omnivoice', 'kokoro', 'espeak', or 'supertonic')."
+    ),
     "Tên bộ đọc TTS phải là chuỗi ký tự ('vieneu', 'omnivoice' hoặc 'kokoro').": (
         "TTS engine name must be a string ('vieneu', 'omnivoice', or 'kokoro')."
     ),
+    "Tên bộ đọc TTS phải là chuỗi ký tự ('vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic').": (
+        "TTS engine name must be a string ('vieneu', 'omnivoice', 'kokoro', 'espeak', or 'supertonic')."
+    ),
     "Bộ đọc TTS không hợp lệ (chỉ chấp nhận 'vieneu', 'omnivoice' hoặc 'kokoro').": (
         "Invalid TTS engine (must be 'vieneu', 'omnivoice', or 'kokoro')."
+    ),
+    "Bộ đọc TTS không hợp lệ (chỉ chấp nhận 'vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic').": (
+        "Invalid TTS engine (must be 'vieneu', 'omnivoice', 'kokoro', 'espeak', or 'supertonic')."
+    ),
+    "Bộ đọc '{engine}' không hỗ trợ ngôn ngữ bản '{language}'.": (
+        "TTS engine '{engine}' does not support edition language '{language}'."
+    ),
+    "Mã ngôn ngữ gốc kỳ vọng (expected_source_language) không hợp lệ.": (
+        "Invalid expected source language (expected_source_language)."
+    ),
+    "Tên bộ đọc kỳ vọng (expected_tts_engine) không hợp lệ.": (
+        "Invalid expected TTS engine (expected_tts_engine)."
+    ),
+    "Ngôn ngữ gốc của tập đã thay đổi ở tab khác. Hãy tải lại dự án trước khi thao tác.": (
+        "This volume's source language changed in another tab. Reload the project before continuing."
+    ),
+    "Bộ đọc TTS của bản này đã thay đổi ở tab khác. Hãy tải lại dự án trước khi thao tác.": (
+        "This edition's TTS engine changed in another tab. Reload the project before continuing."
     ),
     "Không kiểm tra được trạng thái cài đặt của {engine}.": (
         "Could not check installation status for {engine}."
@@ -1332,6 +1359,14 @@ _TTS_GUIDANCE: dict[Locale, dict[str, str]] = {
             "Chuẩn bị môi trường Python đã cài sherpa-onnx và bộ mô hình Kokoro ONNX "
             "có dữ liệu phát âm cho ngôn ngữ cần đọc."
         ),
+        "espeak": (
+            "Chuẩn bị thư mục eSpeak NG chứa tệp espeak-ng và dữ liệu espeak-ng-data "
+            "(chạy CPU ngoại tuyến cho tiếng Anh và tiếng Trung; không cần bộ nhớ đệm VieNeu)."
+        ),
+        "supertonic": (
+            "Chọn Supertonic 3 để đọc tiếng Anh trên CPU với 10 giọng gốc F1–F5 và M1–M5. "
+            "Khi phát hành, hãy ghi rõ bản thu sử dụng giọng tổng hợp."
+        ),
     },
     "en": {
         "vieneu": (
@@ -1345,6 +1380,14 @@ _TTS_GUIDANCE: dict[Locale, dict[str, str]] = {
         "kokoro": (
             "Prepare a Python environment with sherpa-onnx installed and a Kokoro ONNX model "
             "bundle with pronunciation data for the target language."
+        ),
+        "espeak": (
+            "Prepare an eSpeak NG folder containing the espeak-ng executable and espeak-ng-data "
+            "(CPU-only offline synthesis for English and Mandarin; no VieNeu cache is needed)."
+        ),
+        "supertonic": (
+            "Use Supertonic 3 for offline English narration on CPU with its ten stock F1–F5 and M1–M5 voices. "
+            "When publishing, disclose that the narration is machine-generated."
         ),
     },
 }

@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 __all__ = ['Volume', 'Chapter', 'Span', 'AnalysisSpan', 'StoryFact', 'Project',
            'language_code', '_name_key', '_check_chapters',
            'schema_version', 'is_legacy_schema', 'table_exists', 'table_columns',
-           'active_chapters_source', 'has_span_pov_manual', 'migrate_v12',
+           'active_chapters_source', 'has_span_pov_manual', 'has_translation_origins', 'migrate_v12',
            'recover_pending_appends', 'is_recipe_fingerprint']
 
 _UNSET_FINGERPRINT: Any = object()
@@ -257,6 +257,28 @@ def ensure_span_columns(db: sqlite3.Connection) -> None:
             db.execute('ALTER TABLE spans ADD COLUMN pov_manual INTEGER NOT NULL DEFAULT 0')
 
 
+_TRANSLATION_ORIGINS_TABLE = '''CREATE TABLE IF NOT EXISTS translation_origins (
+    span INTEGER NOT NULL REFERENCES spans(id) ON DELETE CASCADE,
+    language TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK(origin IN ('source_copy', 'generated')),
+    PRIMARY KEY(span, language)
+)'''
+
+
+def has_translation_origins(db: sqlite3.Connection) -> bool:
+    return table_exists(db, 'translation_origins')
+
+
+def ensure_translation_origins(db: sqlite3.Connection) -> None:
+    if has_translation_origins(db):
+        return
+    if db.in_transaction:
+        db.execute(_TRANSLATION_ORIGINS_TABLE)
+    else:
+        with db:
+            db.execute(_TRANSLATION_ORIGINS_TABLE)
+
+
 def ensure_indexes(db: sqlite3.Connection) -> None:
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='translations_edited_by_lang'").fetchone():
         return
@@ -358,6 +380,7 @@ def migrate_database(db: sqlite3.Connection, root: Path) -> None:
     if version != 12:
         raise ValueError('Phiên bản dữ liệu dự án không được hỗ trợ.')
     ensure_span_columns(db)
+    ensure_translation_origins(db)
     ensure_indexes(db)
 
 
@@ -396,6 +419,7 @@ class Span:
     pov_type: str = 'third_person'
     pov_character_id: str | None = None
     pov_manual: bool = False
+    source_copy: bool = False
 
 
 @dataclass(frozen=True)
@@ -1108,17 +1132,28 @@ class Project:
             pov_type_expr = 's.pov_type'
             pov_char_expr = 's.pov_character_id'
             pov_manual_expr = 's.pov_manual' if has_span_pov_manual(self.db) else '0'
+        has_origins = has_translation_origins(self.db)
+        if has_origins:
+            source_copy_expr = "CASE WHEN t.edited IS NULL AND o.origin='source_copy' THEN 1 ELSE 0 END"
+            origin_join = 'LEFT JOIN translation_origins o ON o.span=s.id AND o.language=?'
+            params: tuple[object, ...] = (target, target, chapter)
+        else:
+            source_copy_expr = '0'
+            origin_join = ''
+            params = (target, chapter)
         return [Span(i, start, end, text[start:end], role, char, bool(manual), translated, bool(stale),
                      akind, aid, bool(amanual), segment_type, speaker_id, emotion, pov_type, pov_character_id,
-                     bool(pov_manual))
+                     bool(pov_manual), bool(source_copy))
                 for i, start, end, role, char, manual, translated, stale, akind, aid, amanual,
-                    segment_type, speaker_id, emotion, pov_type, pov_character_id, pov_manual in self.db.execute(f'''
+                    segment_type, speaker_id, emotion, pov_type, pov_character_id, pov_manual, source_copy in self.db.execute(f'''
                     SELECT s.id,s.start,s.end,s.role,s.character,s.manual,
                            coalesce(t.edited,t.generated),t.stale,
                            {akind_expr},{aid_expr},{amanual_expr},
-                           {seg_expr},{spk_expr},{emo_expr},{pov_type_expr},{pov_char_expr},{pov_manual_expr}
+                           {seg_expr},{spk_expr},{emo_expr},{pov_type_expr},{pov_char_expr},{pov_manual_expr},
+                           {source_copy_expr}
                     FROM spans s LEFT JOIN translations t ON t.span=s.id AND t.language=?
-                    WHERE s.chapter=? ORDER BY s.start''', (target, chapter))]
+                    {origin_join}
+                    WHERE s.chapter=? ORDER BY s.start''', params)]
 
     def _scene_filter(self) -> str:
         return _SCENE_GOAL_ELIGIBLE if self.setting('goal_mode') == '1' else _SCENE_ELIGIBLE
@@ -1482,8 +1517,22 @@ class Project:
         else:
             self.db.execute('UPDATE audio SET current=0 WHERE chapter=? AND version=?', (chapter, version))
 
-    def invalidate_audio_exports(self, chapter: int, version: str) -> None:
-        """Mark any merged audio export receipt referencing chapter as stale without deleting the file."""
+    def invalidate_audio_exports(
+        self,
+        chapter: int,
+        version: str,
+        *,
+        reason: str = 'chapter_invalidated',
+    ) -> None:
+        """Archive verified live exports referencing chapter as 'previous', then mark receipts stale."""
+        from . import edition_exports
+
+        edition_exports.archive_exports_for_chapter(
+            self,
+            chapter,
+            version,
+            reason=reason,
+        )
         prefix = f'audio_export:{version}:'
         rows = self.db.execute(
             'SELECT name, value FROM settings WHERE name LIKE ?',
@@ -1491,6 +1540,9 @@ class Project:
         ).fetchall()
         updates: list[tuple[str, str]] = []
         for name, raw in rows:
+            parts = str(name).split(':')
+            if len(parts) != 3 or parts[0] != 'audio_export':
+                continue
             if not raw:
                 continue
             try:
@@ -1849,12 +1901,390 @@ class Project:
             self.db.execute('''UPDATE translations SET edited=coalesce(edited,generated),stale=0
                 WHERE span=? AND language=?''', (span, language_code(language)))
 
+    def keep_edited_translation(self, span: int, language: str) -> bool:
+        """Keep a manually edited translation for one target edition and clear its stale flag."""
+        if type(span) is not int or span <= 0:
+            raise ValueError('Mã đoạn không hợp lệ.')
+        language = language_code(language)
+        with self.script_transaction():
+            row = self.db.execute(
+                '''SELECT t.edited, t.stale, s.chapter
+                   FROM translations t JOIN spans s ON s.id=t.span
+                   WHERE t.span=? AND t.language=?''',
+                (span, language),
+            ).fetchone()
+            if row is None or not isinstance(row[0], str) or not row[0].strip():
+                raise ValueError('Đoạn này chưa có bản sửa tay để giữ lại.')
+            stale, chapter = bool(row[1]), int(row[2])
+            if not stale:
+                return False
+            self.db.execute(
+                'UPDATE translations SET stale=0 WHERE span=? AND language=?',
+                (span, language),
+            )
+            self.invalidate_audio(chapter, language)
+            self.invalidate_audio_exports(chapter, language)
+            return True
+
+    def accept_generated_translation(self, span: int, language: str) -> bool:
+        """Discard a manual edit and accept the generated translation for one target edition."""
+        if type(span) is not int or span <= 0:
+            raise ValueError('Mã đoạn không hợp lệ.')
+        language = language_code(language)
+        with self.script_transaction():
+            row = self.db.execute(
+                '''SELECT t.generated, t.edited, t.stale, s.chapter
+                   FROM translations t JOIN spans s ON s.id=t.span
+                   WHERE t.span=? AND t.language=?''',
+                (span, language),
+            ).fetchone()
+            if row is None or not isinstance(row[0], str) or not row[0].strip():
+                raise ValueError('Đoạn này chưa có bản dịch máy để nhận lại.')
+            generated = str(row[0])
+            edited = row[1]
+            stale = bool(row[2])
+            chapter = int(row[3])
+            if edited is None and not stale:
+                return False
+            previous = str(edited) if edited is not None else generated
+            self.db.execute(
+                'UPDATE translations SET edited=NULL, stale=0 WHERE span=? AND language=?',
+                (span, language),
+            )
+            if previous != generated:
+                self.replace_reading_pauses(chapter, language, span, {})
+            self.invalidate_audio(chapter, language)
+            self.invalidate_audio_exports(chapter, language)
+            return True
+
     def save_generated(self, chapter: int, language: str, translations: dict[int, str]) -> None:
         self.db.executemany('''INSERT INTO translations(span,language,generated) VALUES (?,?,?)
             ON CONFLICT(span,language) DO UPDATE SET generated=excluded.generated,
             stale=CASE WHEN edited IS NULL THEN 0 ELSE stale END''',
                            ((i, language, value) for i, value in translations.items()))
+        if has_translation_origins(self.db):
+            self.db.executemany(
+                '''INSERT INTO translation_origins(span,language,origin) VALUES (?,?,'generated')
+                   ON CONFLICT(span,language) DO UPDATE SET origin='generated' ''',
+                ((i, language) for i in translations),
+            )
         self.invalidate_audio(chapter, language)
+
+    def materialize_original_translations(self, chapter: int, language: str) -> int:
+        """Idempotently materialize exact original span text under *language* tagged as source_copy.
+
+        Never overwrites preexisting manual edits or paid (non-source-copy) translations, and does
+        not invalidate audio when no spans actually change.
+        """
+        lang = language_code(language)
+        row = self.db.execute('SELECT text FROM chapters WHERE id=?', (chapter,)).fetchone()
+        if row is None:
+            raise ValueError('Chương không tồn tại.')
+        chapter_text = str(row[0])
+        has_origins = has_translation_origins(self.db)
+        if has_origins:
+            span_rows = self.db.execute(
+                '''SELECT s.id, s.start, s.end, t.generated, t.edited, t.stale, o.origin
+                   FROM spans s
+                   LEFT JOIN translations t ON t.span = s.id AND t.language = ?
+                   LEFT JOIN translation_origins o ON o.span = s.id AND o.language = ?
+                   WHERE s.chapter = ?
+                   ORDER BY s.start''',
+                (lang, lang, chapter),
+            ).fetchall()
+        else:
+            span_rows = self.db.execute(
+                '''SELECT s.id, s.start, s.end, t.generated, t.edited, t.stale, NULL
+                   FROM spans s
+                   LEFT JOIN translations t ON t.span = s.id AND t.language = ?
+                   WHERE s.chapter = ?
+                   ORDER BY s.start''',
+                (lang, chapter),
+            ).fetchall()
+        updates: dict[int, str] = {}
+        for span_id, start, end, generated, edited, stale, origin in span_rows:
+            span_text = chapter_text[int(start):int(end)]
+            if not span_text.strip():
+                continue
+            if edited is not None:
+                continue
+            is_sc = origin == 'source_copy'
+            if generated is not None and not is_sc:
+                continue
+            if is_sc and generated == span_text and not bool(stale):
+                continue
+            updates[int(span_id)] = span_text
+        if updates:
+            with self.script_transaction():
+                self.db.executemany(
+                    '''INSERT INTO translations(span,language,generated) VALUES (?,?,?)
+                       ON CONFLICT(span,language) DO UPDATE SET generated=excluded.generated,
+                       stale=CASE WHEN edited IS NULL THEN 0 ELSE stale END''',
+                    ((i, lang, value) for i, value in updates.items()),
+                )
+                if has_origins:
+                    self.db.executemany(
+                        '''INSERT INTO translation_origins(span,language,origin) VALUES (?,?,'source_copy')
+                           ON CONFLICT(span,language) DO UPDATE SET origin='source_copy' ''',
+                        ((i, lang) for i in updates),
+                    )
+                self.invalidate_audio(chapter, lang)
+        return len(updates)
+
+    def apply_volume_source_language_transition(
+        self,
+        volume_id: int,
+        old_source: str,
+        new_source: str,
+    ) -> dict[str, list[str]]:
+        """Handle real per-volume source-language transitions atomically with 0 provider calls.
+
+        Only touches *volume_id* and editions whose original/translation mode actually changed:
+        - Edition leaving original mode: archives live merged exports as 'previous', invalidates
+          chapter audio, removes unedited local source-copy rows so they cannot masquerade as
+          paid translations, retains any paid/manual rows marked stale=1 for review, and resets
+          translate/audio chapter_runs to pending.
+        - Edition entering original mode: archives live merged exports as 'previous', invalidates
+          chapter audio, retains all preexisting paid/manual rows (marking them stale=1 for review
+          without overwriting or deleting them), and resets audio chapter_runs to pending.
+        - Unaffected editions, other volumes, and preexisting work/script_chunks receipts remain
+          intact and ready.
+        """
+        from .editions import CANONICAL_EDITION_LANGUAGES, is_original_language
+
+        old_norm = (old_source or '').strip().lower()
+        new_norm = (new_source or '').strip().lower()
+        if old_norm == new_norm:
+            return {'left_original': [], 'entered_original': []}
+
+        src = active_chapters_source(self.db)
+        has_volume_col = not (
+            src == 'chapters'
+            and is_legacy_schema(self.db, 6)
+            and 'volume_id' not in table_columns(self.db, 'chapters')
+        )
+        if has_volume_col:
+            chapters = [
+                (int(cid), str(text))
+                for cid, text in self.db.execute(
+                    f'SELECT id, text FROM {src} WHERE volume_id=? ORDER BY id',
+                    (volume_id,),
+                ).fetchall()
+            ]
+        elif volume_id == 1:
+            chapters = [
+                (int(cid), str(text))
+                for cid, text in self.db.execute(f'SELECT id, text FROM {src} ORDER BY id').fetchall()
+            ]
+        else:
+            chapters = []
+        if not chapters:
+            return {'left_original': [], 'entered_original': []}
+
+        chapter_ids = [cid for cid, _ in chapters]
+        placeholders = ','.join('?' * len(chapter_ids))
+        candidates: set[str] = set(CANONICAL_EDITION_LANGUAGES)
+        for (lang_val,) in self.db.execute(
+            f'''SELECT DISTINCT t.language FROM translations t
+                JOIN spans s ON s.id = t.span
+                WHERE s.chapter IN ({placeholders})''',
+            chapter_ids,
+        ).fetchall():
+            cleaned = str(lang_val or '').strip().lower()
+            if cleaned and cleaned != 'original':
+                candidates.add(cleaned)
+        for table_name in ('audio', 'chapter_runs'):
+            for (ver_val,) in self.db.execute(
+                f'SELECT DISTINCT version FROM {table_name} WHERE chapter IN ({placeholders})',
+                chapter_ids,
+            ).fetchall():
+                cleaned = str(ver_val or '').strip().lower()
+                if cleaned and cleaned != 'original':
+                    candidates.add(cleaned)
+
+        has_origins = has_translation_origins(self.db)
+        has_chunks = table_exists(self.db, 'script_chunks')
+        left_original: list[str] = []
+        entered_original: list[str] = []
+
+        with self.script_transaction():
+            for lang in sorted(candidates):
+                was_original = is_original_language(old_norm, lang)
+                is_now_original = is_original_language(new_norm, lang)
+                if was_original == is_now_original:
+                    continue
+                if was_original and not is_now_original:
+                    left_original.append(lang)
+                    for ch_id, ch_text in chapters:
+                        self.invalidate_audio_exports(ch_id, lang, reason='source_language_changed')
+                        self.invalidate_audio(ch_id, lang)
+                        self.db.execute(
+                            "UPDATE chapter_runs SET state='pending' "
+                            "WHERE chapter=? AND kind='audio' AND version=? AND state='done'",
+                            (ch_id, lang),
+                        )
+                        has_paid_receipt = bool(
+                            self.db.execute(
+                                """SELECT 1 FROM work
+                                   WHERE chapter=? AND kind IN ('script_translation','translate')
+                                     AND version=? AND state='done' LIMIT 1""",
+                                (ch_id, lang),
+                            ).fetchone()
+                            or (
+                                has_chunks
+                                and self.db.execute(
+                                    """SELECT 1 FROM script_chunks
+                                       WHERE chapter=? AND version=? AND unit>=0 AND state='done' LIMIT 1""",
+                                    (ch_id, lang),
+                                ).fetchone()
+                            )
+                        )
+                        if has_origins:
+                            rows = self.db.execute(
+                                '''SELECT s.id, s.start, s.end, t.generated, t.edited, o.origin
+                                   FROM spans s
+                                   JOIN translations t ON t.span = s.id AND t.language = ?
+                                   LEFT JOIN translation_origins o ON o.span = s.id AND o.language = ?
+                                   WHERE s.chapter = ?
+                                   ORDER BY s.start''',
+                                (lang, lang, ch_id),
+                            ).fetchall()
+                        else:
+                            rows = self.db.execute(
+                                '''SELECT s.id, s.start, s.end, t.generated, t.edited, NULL
+                                   FROM spans s
+                                   JOIN translations t ON t.span = s.id AND t.language = ?
+                                   WHERE s.chapter = ?
+                                   ORDER BY s.start''',
+                                (lang, ch_id),
+                            ).fetchall()
+                        for span_id, start, end, generated, edited, origin in rows:
+                            span_text = ch_text[int(start):int(end)]
+                            generated_is_source_copy = (origin == 'source_copy') or (
+                                origin != 'generated'
+                                and generated == span_text
+                                and not has_paid_receipt
+                            )
+                            if generated_is_source_copy and edited is None:
+                                self.db.execute(
+                                    'DELETE FROM translations WHERE span=? AND language=?',
+                                    (span_id, lang),
+                                )
+                                if has_origins:
+                                    self.db.execute(
+                                        'DELETE FROM translation_origins WHERE span=? AND language=?',
+                                        (span_id, lang),
+                                    )
+                            elif generated_is_source_copy and edited is not None:
+                                self.db.execute(
+                                    'UPDATE translations SET generated=NULL, stale=1 '
+                                    'WHERE span=? AND language=?',
+                                    (span_id, lang),
+                                )
+                                if has_origins:
+                                    self.db.execute(
+                                        'DELETE FROM translation_origins WHERE span=? AND language=?',
+                                        (span_id, lang),
+                                    )
+                            else:
+                                self.db.execute(
+                                    'UPDATE translations SET stale=1 WHERE span=? AND language=?',
+                                    (span_id, lang),
+                                )
+                        self.db.execute(
+                            "UPDATE chapter_runs SET state='pending' "
+                            "WHERE chapter=? AND kind='translate' AND version=? AND state='done'",
+                            (ch_id, lang),
+                        )
+                elif not was_original and is_now_original:
+                    entered_original.append(lang)
+                    for ch_id, _ch_text in chapters:
+                        self.invalidate_audio_exports(ch_id, lang, reason='source_language_changed')
+                        self.invalidate_audio(ch_id, lang)
+                        self.db.execute(
+                            "UPDATE chapter_runs SET state='pending' "
+                            "WHERE chapter=? AND kind='audio' AND version=? AND state='done'",
+                            (ch_id, lang),
+                        )
+                        if has_origins:
+                            self.db.execute(
+                                '''UPDATE translations SET stale=1
+                                   WHERE language=? AND span IN (SELECT id FROM spans WHERE chapter=?)
+                                     AND (
+                                         edited IS NOT NULL
+                                         OR NOT EXISTS (
+                                             SELECT 1 FROM translation_origins o
+                                             WHERE o.span=translations.span
+                                               AND o.language=translations.language
+                                               AND o.origin='source_copy'
+                                         )
+                                     )''',
+                                (lang, ch_id),
+                            )
+                        else:
+                            self.db.execute(
+                                '''UPDATE translations SET stale=1
+                                   WHERE language=? AND span IN (SELECT id FROM spans WHERE chapter=?)''',
+                                (lang, ch_id),
+                            )
+        return {'left_original': left_original, 'entered_original': entered_original}
+
+    def source_analysis_uncertain(self, chapter: int) -> list[tuple[int, str, str, int]]:
+        """Return all uncertain Phase-1 source-analysis receipts for *chapter* across every edition."""
+        keys: list[tuple[int, str, str, int]] = [
+            (int(ch), str(k), str(v), int(u))
+            for ch, k, v, u in self.db.execute(
+                '''SELECT chapter,kind,version,unit FROM work WHERE chapter=?
+                   AND state='uncertain'
+                   AND kind IN ('script','reconcile','analyze','scene','speaker_repair')''',
+                (chapter,),
+            ).fetchall()
+        ]
+        seen = set(keys)
+        if table_exists(self.db, 'script_chunks'):
+            for row_ver, row_unit in self.db.execute(
+                '''SELECT version,unit FROM script_chunks WHERE chapter=?
+                   AND state='uncertain' AND unit<0''',
+                (chapter,),
+            ).fetchall():
+                u_int = int(row_unit)
+                key = (
+                    (chapter, 'reconcile', str(row_ver), 0)
+                    if u_int == -1
+                    else (chapter, 'script', str(row_ver), -2 - u_int)
+                )
+                if key not in seen:
+                    seen.add(key)
+                    keys.append(key)
+        return keys
+
+    def saved_chunk_metadata(self, chapter: int, version: str, unit: int) -> str | None:
+        """Return saved completed Phase-1 metadata JSON for *unit*, preferring *version* then any edition."""
+        if not table_exists(self.db, 'script_chunks'):
+            return None
+        row = self.db.execute(
+            '''SELECT result FROM script_chunks
+               WHERE chapter=? AND unit=? AND state='done'
+               ORDER BY CASE WHEN version=? THEN 0 ELSE 1 END, version
+               LIMIT 1''',
+            (chapter, unit, version),
+        ).fetchone()
+        return str(row[0]) if row and row[0] else None
+
+    def clear_superseded_source_analysis(self, chapter: int, active_version: str) -> None:
+        """Settle superseded Phase-1 receipts after a valid analysis commit without touching any edition's translations."""
+        self.db.execute(
+            '''UPDATE work SET state='done'
+               WHERE chapter=? AND state<>'done'
+                 AND kind IN ('analyze','scene','script','reconcile')''',
+            (chapter,),
+        )
+        if table_exists(self.db, 'script_chunks'):
+            self.db.execute(
+                '''DELETE FROM script_chunks
+                   WHERE chapter=? AND version<>? AND unit<0 AND state<>'done' ''',
+                (chapter, active_version),
+            )
 
     def glossary(self, language: str) -> dict[str, str]:
         return dict(self.db.execute('SELECT original,translated FROM glossary WHERE language=? ORDER BY original',
@@ -1969,21 +2399,52 @@ class Project:
                     return state
             return 'done' if states == {'done'} else 'pending'
         if kind in {'analyze', 'scene'}:
-            script_version = self.setting('target_language', 'vi')
             states = {row[0] for row in self.db.execute('''SELECT state FROM work WHERE chapter=?
-                AND kind IN ('script','reconcile') AND version=?''', (chapter, script_version))}
+                AND kind IN ('script','reconcile')''', (chapter,))}
             if 'uncertain' in states:
+                return 'uncertain'
+            if table_exists(self.db, 'script_chunks') and self.db.execute(
+                "SELECT 1 FROM script_chunks WHERE chapter=? AND unit<0 AND state='uncertain' LIMIT 1",
+                (chapter,),
+            ).fetchone():
                 return 'uncertain'
             if states - {'done'}:
                 return 'failed' if 'failed' in states else 'pending'
-        elif kind == 'translate':
-            states = {row[0] for row in self.db.execute('''SELECT state FROM work WHERE chapter=?
-                AND kind IN ('script_translation','translate') AND version=?''', (chapter, version))}
-            if 'uncertain' in states:
-                return 'uncertain'
-            if states - {'done'}:
-                return 'failed' if 'failed' in states else 'pending'
-        if self.db.execute('''SELECT 1 FROM work WHERE chapter=? AND kind=? AND version=?
+        is_original_translate = False
+        if kind == 'translate':
+            if version and version != 'original':
+                from .editions import is_original_language, source_language_for_volume
+
+                has_vol = not (
+                    is_legacy_schema(self.db, 6) and 'volume_id' not in table_columns(self.db, 'chapters')
+                )
+                if has_vol:
+                    vol_row = self.db.execute('SELECT volume_id FROM chapters WHERE id=?', (chapter,)).fetchone()
+                    vol_id = int(vol_row[0]) if vol_row is not None else 1
+                else:
+                    vol_id = 1
+                is_original_translate = is_original_language(
+                    source_language_for_volume(self, vol_id), version
+                )
+            if not is_original_translate:
+                states = {row[0] for row in self.db.execute('''SELECT state FROM work WHERE chapter=?
+                    AND kind IN ('script_translation','translate') AND (version=? OR version='')''', (chapter, version))}
+                if 'uncertain' in states:
+                    return 'uncertain'
+                if table_exists(self.db, 'script_chunks') and self.db.execute(
+                    '''SELECT 1 FROM script_chunks sc
+                       WHERE sc.chapter=? AND sc.version=? AND sc.unit>=0 AND sc.state='uncertain'
+                         AND NOT EXISTS (
+                             SELECT 1 FROM work w
+                             WHERE w.chapter=sc.chapter AND w.kind='script'
+                               AND w.version=sc.version AND w.unit=sc.unit AND w.state='uncertain'
+                         ) LIMIT 1''',
+                    (chapter, version),
+                ).fetchone():
+                    return 'uncertain'
+                if states - {'done'}:
+                    return 'failed' if 'failed' in states else 'pending'
+        if not is_original_translate and self.db.execute('''SELECT 1 FROM work WHERE chapter=? AND kind=? AND version=?
             AND state='uncertain' ''', (chapter, kind, version)).fetchone():
             return 'uncertain'
         row = self.db.execute('SELECT state FROM chapter_runs WHERE chapter=? AND kind=? AND version=?',
@@ -1991,8 +2452,8 @@ class Project:
         state = row[0] if row else 'pending'
         if state == 'done' and kind == 'audio' and not self.audio_current(chapter, version):
             return 'pending'
-        if state == 'done' and kind == 'translate' and any(
-            s.text.strip() and (s.translation is None or not s.translation.strip() or s.stale)
+        if state == 'done' and kind == 'translate' and not is_original_translate and any(
+            s.text.strip() and (s.translation is None or not s.translation.strip() or s.stale or s.source_copy)
             for s in self.spans(chapter, version)
         ):
             return 'pending'
@@ -2624,14 +3085,16 @@ class Project:
         index_version: int = 1,
         file_sha256: str | None = None,
         receipt_stale: bool = False,
+        voice_provenance: Mapping[str, Any] | None = None,
     ) -> None:
-        """Atomically commit audio fingerprint, waveform peaks, span cues, and optional staged file digest."""
+        """Atomically commit audio fingerprint, waveform peaks, span cues, staged digest, and optional voice provenance."""
         with self.script_transaction():
             self.db.execute(
                 'INSERT OR REPLACE INTO audio VALUES (?,?,?,?)',
                 (chapter, version, audio_fingerprint, 0 if receipt_stale else 1),
             )
             receipt_key = f'chapter_audio_receipt:{version}:{chapter}'
+            provenance_key = f'chapter_audio_provenance:{version}:{chapter}'
             if file_sha256 is not None:
                 if not is_valid_sha256(file_sha256):
                     raise ValueError('Mã băm SHA-256 của tệp âm thanh chương không hợp lệ.')
@@ -2642,12 +3105,24 @@ class Project:
                 }
                 if receipt_stale:
                     receipt_payload['stale'] = True
+                elif voice_provenance is not None:
+                    receipt_payload['commercial_attestation'] = dict(voice_provenance)
                 self.db.execute(
                     'INSERT OR REPLACE INTO settings VALUES (?,?)',
                     (receipt_key, json.dumps(receipt_payload)),
                 )
             else:
                 self.db.execute('DELETE FROM settings WHERE name=?', (receipt_key,))
+            if voice_provenance is not None and not receipt_stale:
+                self.db.execute(
+                    'INSERT OR REPLACE INTO settings VALUES (?,?)',
+                    (
+                        provenance_key,
+                        json.dumps(dict(voice_provenance), ensure_ascii=False, sort_keys=True, separators=(',', ':')),
+                    ),
+                )
+            else:
+                self.db.execute('DELETE FROM settings WHERE name=?', (provenance_key,))
             if table_exists(self.db, 'chapter_audio_index'):
                 self.db.execute(
                     'DELETE FROM chapter_audio_index WHERE chapter=? AND version=?',

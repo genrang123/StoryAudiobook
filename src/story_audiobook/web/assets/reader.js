@@ -362,6 +362,8 @@
     onRunContinue: null,
     onRepairSpeakers: null,
     onOpenCreate: null,
+    onSentenceMutated: null,
+    showToast: null,
   };
 
   const state = {
@@ -369,6 +371,8 @@
     chapterId: null,
     chapter: null,
     detail: null,
+    editionLanguage: "",
+    editionMode: "",
     readerRevision: "",
     translationState: "none",
     translatedCount: 0,
@@ -394,7 +398,406 @@
     resizeObserver: null,
     resizeScheduled: false,
     emptyView: null,
+    // Per-sentence inline edit & preview state
+    editingSpanId: null,
+    editingDraft: "",
+    savingSpanId: null,
+    cardErrors: new Map(),
+    previewSpanId: null,
+    previewStatus: "idle",
+    previewReqSeq: 0,
+    previewAbort: null,
+    previewAudioEl: null,
+    mainAudioBound: false,
   };
+
+  function getDetailEditionLanguage(detail) {
+    const raw = detail && detail.edition && typeof detail.edition.language === "string"
+      ? detail.edition.language.trim().toLowerCase()
+      : "";
+    return raw;
+  }
+
+  function getDetailEditionMode(detail) {
+    const raw = detail && detail.edition && typeof detail.edition.mode === "string"
+      ? detail.edition.mode.trim().toLowerCase()
+      : "";
+    return raw;
+  }
+
+  function isOriginalReadingMode() {
+    const m = String(state.editionMode || "").trim().toLowerCase();
+    return m === "original" || m === "read_original" || m === "source";
+  }
+
+  function isCardNeedsReview(card) {
+    if (!card || typeof card !== "object") return false;
+    return Boolean(
+      card.needs_review ||
+      card.manual_stale ||
+      card.stale_manual ||
+      card.review_required ||
+      card.review_state === "needs_review" ||
+      (card.edited && card.stale),
+    );
+  }
+
+  function isCardEdited(card) {
+    if (!card || typeof card !== "object") return false;
+    return Boolean(
+      card.edited ||
+      card.is_edited ||
+      card.is_manual ||
+      card.manual_edit ||
+      card.source === "manual",
+    );
+  }
+
+  function getCardGeneratedCandidate(card) {
+    if (!card || typeof card !== "object") return "";
+    const raw = card.generated_text ?? card.candidate_text ?? card.new_text ?? "";
+    return typeof raw === "string" ? raw.trim() : "";
+  }
+
+  function isCardEditable(card) {
+    if (!card || card.span_id === null || card.span_id === undefined) return false;
+    if (card.editable === false) return false;
+    return Boolean(state.editionLanguage || card.editable === true || isCardNeedsReview(card) || isCardEdited(card));
+  }
+
+  function ensurePreviewAudio() {
+    if (state.previewAudioEl) return state.previewAudioEl;
+    if (typeof document === "undefined") return null;
+    const audio = document.createElement("audio");
+    audio.className = "reader-preview-audio";
+    audio.preload = "none";
+    audio.hidden = true;
+    state.previewAudioEl = audio;
+    return audio;
+  }
+
+  function pauseMainPlayerForSentencePreview() {
+    if (typeof document === "undefined") return;
+    const mainAudio = document.getElementById("audio-player");
+    if (mainAudio && !mainAudio.paused && typeof mainAudio.pause === "function") {
+      try {
+        mainAudio.pause();
+      } catch (_err) {
+        // Ignore pause errors.
+      }
+    }
+  }
+
+  function bindMainAudioSentenceGuard() {
+    if (state.mainAudioBound || typeof document === "undefined") return;
+    const mainAudio = document.getElementById("audio-player");
+    if (!mainAudio || typeof mainAudio.addEventListener !== "function") return;
+    mainAudio.addEventListener("play", () => {
+      if (state.previewStatus !== "idle") {
+        stopSentencePreview();
+        renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+      }
+    });
+    state.mainAudioBound = true;
+  }
+
+  function stopSentencePreview() {
+    state.previewReqSeq += 1;
+    if (state.previewAbort) {
+      try {
+        state.previewAbort.abort();
+      } catch (_err) {
+        // Ignore abort errors.
+      }
+      state.previewAbort = null;
+    }
+    if (state.previewAudioEl) {
+      try {
+        if (typeof state.previewAudioEl.pause === "function") state.previewAudioEl.pause();
+        if (typeof state.previewAudioEl.removeAttribute === "function") {
+          state.previewAudioEl.removeAttribute("src");
+        } else {
+          state.previewAudioEl.src = "";
+        }
+        if (typeof state.previewAudioEl.load === "function") state.previewAudioEl.load();
+      } catch (_err) {
+        // Ignore audio reset errors.
+      }
+    }
+    state.previewSpanId = null;
+    state.previewStatus = "idle";
+  }
+
+  function updateCachedCard(spanId, updater) {
+    for (const entry of state.pages.values()) {
+      if (!entry || !Array.isArray(entry.cards)) continue;
+      for (let i = 0; i < entry.cards.length; i += 1) {
+        if (entry.cards[i] && entry.cards[i].span_id === spanId) {
+          entry.cards[i] = updater(entry.cards[i]);
+          return entry.cards[i];
+        }
+      }
+    }
+    return null;
+  }
+
+  async function mutateCardSentence(card, action, explicitText = undefined) {
+    if (!callbacks.apiRequest || !state.projectId || !state.chapterId || !card || card.span_id === null || card.span_id === undefined) {
+      return null;
+    }
+    if (state.savingSpanId !== null) return null;
+    const spanId = card.span_id;
+    const runNum = state.detail && Number.isInteger(state.detail.active_run_number) && state.detail.active_run_number > 0
+      ? state.detail.active_run_number
+      : 1;
+    const body = {
+      language: state.editionLanguage || (card && card.language) || "vi",
+      action,
+      expected_revision: (card && card.edit_revision) || state.readerRevision || "",
+      expected_run_number: runNum,
+    };
+    if (state.chapter && Number.isInteger(state.chapter.volume_id) && state.chapter.volume_id > 0) {
+      body.volume_id = state.chapter.volume_id;
+    }
+    if (action === "save") {
+      const nextText = String(explicitText !== undefined ? explicitText : state.editingDraft).trim();
+      if (!nextText) {
+        state.cardErrors.set(spanId, t("Nội dung câu không được để trống."));
+        renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+        return null;
+      }
+      body.text = nextText;
+    }
+
+    state.savingSpanId = spanId;
+    state.cardErrors.delete(spanId);
+    renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+
+    try {
+      const resp = await callbacks.apiRequest(
+        `/api/projects/${encodeURIComponent(state.projectId)}/chapters/${state.chapterId}/sentences/${encodeURIComponent(String(spanId))}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      );
+      state.savingSpanId = null;
+      if (state.editingSpanId === spanId) {
+        state.editingSpanId = null;
+        state.editingDraft = "";
+      }
+      if (resp && typeof resp.reader_revision === "string" && resp.reader_revision) {
+        state.readerRevision = resp.reader_revision;
+      }
+      const updatedObj = (resp && (resp.card || resp.sentence || resp.row)) || null;
+      const flatPatch = !updatedObj && resp && typeof resp === "object" ? resp : null;
+      updateCachedCard(spanId, (prev) => {
+        const next = Object.assign({}, prev, updatedObj || {});
+        if (flatPatch) {
+          if (typeof flatPatch.text === "string") next.text = flatPatch.text;
+          if (typeof flatPatch.edited === "boolean") {
+            next.edited = flatPatch.edited;
+            next.is_manual = flatPatch.edited;
+          }
+          if (typeof flatPatch.stale === "boolean") {
+            next.stale = flatPatch.stale;
+            next.needs_review = Boolean(next.edited && flatPatch.stale);
+            next.manual_stale = Boolean(next.edited && flatPatch.stale);
+          }
+          if (flatPatch.generated_text !== undefined) {
+            next.generated_text = flatPatch.generated_text;
+          }
+          if (typeof flatPatch.edit_revision === "string" && flatPatch.edit_revision) {
+            next.edit_revision = flatPatch.edit_revision;
+          }
+          if (typeof flatPatch.audio_stale === "boolean") {
+            next.audio_stale = flatPatch.audio_stale;
+          }
+        }
+        if (updatedObj && typeof updatedObj.translated_text === "string" && updatedObj.text === undefined) {
+          next.text = updatedObj.translated_text;
+        }
+        if (action === "save" && !flatPatch && (!updatedObj || (updatedObj.text === undefined && updatedObj.translated_text === undefined))) {
+          next.text = body.text;
+          next.edited = true;
+          next.is_manual = true;
+          next.stale = false;
+          next.needs_review = false;
+          next.manual_stale = false;
+          next.audio_stale = true;
+        } else if (action === "keep" && !flatPatch && (!updatedObj || updatedObj.needs_review === undefined)) {
+          next.stale = false;
+          next.needs_review = false;
+          next.manual_stale = false;
+          next.edited = true;
+        } else if (action === "generated" && !flatPatch && (!updatedObj || updatedObj.needs_review === undefined)) {
+          next.stale = false;
+          next.needs_review = false;
+          next.manual_stale = false;
+          next.edited = false;
+          next.is_manual = false;
+          const cand = getCardGeneratedCandidate(prev);
+          if (cand) next.text = cand;
+          next.audio_stale = true;
+        }
+        return next;
+      });
+      renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+      if (typeof callbacks.showToast === "function") {
+        const msg = action === "keep"
+          ? t("Đã giữ bản sửa tay cho câu này.")
+          : (action === "generated"
+            ? t("Đã áp dụng bản dịch mới cho câu này.")
+            : t("Đã lưu câu đã sửa. Chương được đánh dấu Cần tạo lại audio."));
+        callbacks.showToast(msg, "success");
+      }
+      if (typeof callbacks.onSentenceMutated === "function") {
+        callbacks.onSentenceMutated(resp);
+      }
+      return resp;
+    } catch (err) {
+      state.savingSpanId = null;
+      if (err && err.code === "stale_revision" && state.chapter) {
+        state.cardErrors.set(spanId, err.message || t("Nội dung chương vừa thay đổi. Đang đồng bộ lại trước khi lưu."));
+        await loadChapter({
+          projectId: state.projectId,
+          chapter: state.chapter,
+          detail: state.detail,
+          audioAvailable: state.audioAvailable,
+          timingAvailable: state.timingAvailable,
+          cues: Array.from(state.cuesBySpanId.values()),
+          preserveScroll: true,
+        });
+        return null;
+      }
+      state.cardErrors.set(spanId, (err && err.message) || t("Không thể cập nhật câu này."));
+      renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+      return null;
+    }
+  }
+
+  async function previewCardSentence(card) {
+    if (!callbacks.apiRequest || !state.projectId || !state.chapterId || !card || card.span_id === null || card.span_id === undefined) {
+      return;
+    }
+    const spanId = card.span_id;
+    if (state.previewSpanId === spanId && state.previewStatus !== "idle") {
+      stopSentencePreview();
+      renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+      return;
+    }
+    const textToHear = state.editingSpanId === spanId
+      ? String(state.editingDraft || "").trim()
+      : String(card.text || "").trim();
+    if (!textToHear) {
+      state.cardErrors.set(spanId, t("Chưa có nội dung để nghe thử câu này."));
+      renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+      return;
+    }
+
+    stopSentencePreview();
+    state.cardErrors.delete(spanId);
+    const reqSeq = ++state.previewReqSeq;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    state.previewAbort = ctrl;
+    state.previewSpanId = spanId;
+    state.previewStatus = "loading";
+    renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+
+    const runNum = state.detail && Number.isInteger(state.detail.active_run_number) && state.detail.active_run_number > 0
+      ? state.detail.active_run_number
+      : 1;
+    const body = {
+      language: state.editionLanguage || (card && card.language) || "vi",
+      text: textToHear,
+      expected_revision: (card && card.edit_revision) || state.readerRevision || "",
+      expected_run_number: runNum,
+    };
+    if (state.chapter && Number.isInteger(state.chapter.volume_id) && state.chapter.volume_id > 0) {
+      body.volume_id = state.chapter.volume_id;
+    }
+
+    let payload = null;
+    try {
+      payload = await callbacks.apiRequest(
+        `/api/projects/${encodeURIComponent(state.projectId)}/chapters/${state.chapterId}/sentences/${encodeURIComponent(String(spanId))}/preview`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: ctrl ? ctrl.signal : undefined,
+        },
+      );
+    } catch (err) {
+      if (reqSeq !== state.previewReqSeq) return;
+      state.previewAbort = null;
+      if (err && err.name === "AbortError") return;
+      state.previewSpanId = null;
+      state.previewStatus = "idle";
+      state.cardErrors.set(spanId, (err && err.message) || t("Không thể tạo âm thanh nghe thử cho câu này."));
+      renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+      return;
+    }
+
+    if (reqSeq !== state.previewReqSeq) return;
+    state.previewAbort = null;
+    const audioUrl = payload && typeof payload.audio_url === "string"
+      ? payload.audio_url
+      : (payload && typeof payload.url === "string" ? payload.url : "");
+    if (!audioUrl || !audioUrl.startsWith("/api/")) {
+      state.previewSpanId = null;
+      state.previewStatus = "idle";
+      state.cardErrors.set(spanId, t("Máy chủ cục bộ không trả về đường dẫn âm thanh nghe thử hợp lệ."));
+      renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+      return;
+    }
+
+    const audio = ensurePreviewAudio();
+    if (!audio) {
+      state.previewSpanId = null;
+      state.previewStatus = "idle";
+      state.cardErrors.set(spanId, t("Trình duyệt không hỗ trợ phần tử phát âm thanh cục bộ."));
+      renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+      return;
+    }
+    if (els.scroll && audio.parentNode !== els.scroll && typeof els.scroll.appendChild === "function") {
+      els.scroll.appendChild(audio);
+    }
+    pauseMainPlayerForSentencePreview();
+    bindMainAudioSentenceGuard();
+
+    audio.onended = () => {
+      if (reqSeq !== state.previewReqSeq) return;
+      state.previewSpanId = null;
+      state.previewStatus = "idle";
+      renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+    };
+    audio.onerror = () => {
+      if (reqSeq !== state.previewReqSeq) return;
+      state.previewSpanId = null;
+      state.previewStatus = "idle";
+      state.cardErrors.set(spanId, t("Không phát được âm thanh nghe thử của câu này."));
+      renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+    };
+
+    audio.src = audioUrl;
+    state.previewStatus = "playing";
+    renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+
+    try {
+      const playRes = typeof audio.play === "function" ? audio.play() : null;
+      if (playRes && typeof playRes.then === "function") {
+        await playRes;
+      }
+    } catch (err) {
+      if (reqSeq !== state.previewReqSeq) return;
+      if (err && err.name === "AbortError") return;
+      stopSentencePreview();
+      state.cardErrors.set(spanId, t("Trình duyệt không thể phát âm thanh nghe thử câu này."));
+      renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+    }
+  }
 
   function abortPending() {
     if (state.abortController) {
@@ -647,9 +1050,175 @@
     const body = document.createElement("p");
     body.className = "reader-card-text";
     body.textContent = card.text || "";
+    const textLang = (card && card.language) || state.editionLanguage || "";
+    if (textLang) {
+      body.setAttribute("lang", textLang);
+    }
 
     article.appendChild(head);
-    article.appendChild(body);
+    const spanId = card.span_id;
+    const isEditingThis = spanId !== null && spanId !== undefined && state.editingSpanId === spanId;
+    const isSavingThis = spanId !== null && spanId !== undefined && state.savingSpanId === spanId;
+    const needsReview = isCardNeedsReview(card);
+    const edited = isCardEdited(card);
+
+    if (isEditingThis) {
+      const editBox = document.createElement("div");
+      editBox.className = "reader-edit-box";
+      const textarea = document.createElement("textarea");
+      textarea.className = "reader-edit-textarea";
+      textarea.rows = 3;
+      textarea.value = state.editingDraft;
+      textarea.disabled = isSavingThis;
+      if (textLang) textarea.setAttribute("lang", textLang);
+      textarea.setAttribute("aria-label", t("Chỉnh sửa nội dung câu"));
+      textarea.addEventListener("input", () => {
+        state.editingDraft = textarea.value;
+      });
+      editBox.appendChild(textarea);
+
+      const editActions = document.createElement("div");
+      editActions.className = "reader-edit-actions";
+
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "reader-sentence-btn is-primary";
+      saveBtn.dataset.readerSentenceAction = "save";
+      saveBtn.disabled = isSavingThis;
+      saveBtn.textContent = isSavingThis ? t("Đang lưu…") : t("Lưu câu");
+      saveBtn.addEventListener("click", () => mutateCardSentence(card, "save", textarea.value));
+
+      const previewDraftBtn = document.createElement("button");
+      previewDraftBtn.type = "button";
+      previewDraftBtn.className = "reader-sentence-btn";
+      previewDraftBtn.dataset.readerSentenceAction = "preview";
+      previewDraftBtn.disabled = isSavingThis;
+      previewDraftBtn.textContent = state.previewSpanId === spanId && state.previewStatus !== "idle"
+        ? t("Dừng nghe câu")
+        : t("Nghe câu đã sửa");
+      previewDraftBtn.addEventListener("click", () => previewCardSentence(card));
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "reader-sentence-btn";
+      cancelBtn.dataset.readerSentenceAction = "cancel";
+      cancelBtn.disabled = isSavingThis;
+      cancelBtn.textContent = t("Hủy");
+      cancelBtn.addEventListener("click", () => {
+        state.editingSpanId = null;
+        state.editingDraft = "";
+        state.cardErrors.delete(spanId);
+        renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+      });
+
+      editActions.appendChild(saveBtn);
+      editActions.appendChild(previewDraftBtn);
+      editActions.appendChild(cancelBtn);
+      editBox.appendChild(editActions);
+      article.appendChild(editBox);
+    } else {
+      article.appendChild(body);
+    }
+
+    if (needsReview && !isEditingThis) {
+      const reviewBox = document.createElement("div");
+      reviewBox.className = "reader-review-box";
+      reviewBox.setAttribute("role", "status");
+      const note = document.createElement("p");
+      note.className = "reader-review-note";
+      note.textContent = t("Nguyên tác của câu này đã thay đổi sau lần sửa tay. Chọn giữ bản sửa hoặc nhận bản dịch mới.");
+      reviewBox.appendChild(note);
+      const candidate = getCardGeneratedCandidate(card);
+      if (candidate) {
+        const candP = document.createElement("p");
+        candP.className = "reader-review-candidate";
+        if (textLang) candP.setAttribute("lang", textLang);
+        candP.textContent = t("Bản dịch mới: {text}", { text: candidate });
+        reviewBox.appendChild(candP);
+      }
+      const reviewActions = document.createElement("div");
+      reviewActions.className = "reader-review-actions";
+
+      const keepBtn = document.createElement("button");
+      keepBtn.type = "button";
+      keepBtn.className = "reader-sentence-btn is-primary";
+      keepBtn.dataset.readerSentenceAction = "keep";
+      keepBtn.disabled = isSavingThis;
+      keepBtn.textContent = t("Giữ bản sửa");
+      keepBtn.addEventListener("click", () => mutateCardSentence(card, "keep"));
+
+      const acceptBtn = document.createElement("button");
+      acceptBtn.type = "button";
+      acceptBtn.className = "reader-sentence-btn";
+      acceptBtn.dataset.readerSentenceAction = "generated";
+      acceptBtn.disabled = isSavingThis;
+      acceptBtn.textContent = t("Nhận bản dịch mới");
+      acceptBtn.addEventListener("click", () => mutateCardSentence(card, "generated"));
+
+      reviewActions.appendChild(keepBtn);
+      reviewActions.appendChild(acceptBtn);
+      reviewBox.appendChild(reviewActions);
+      article.appendChild(reviewBox);
+    }
+
+    if (isCardEditable(card) && !isEditingThis) {
+      const footer = document.createElement("div");
+      footer.className = "reader-card-footer";
+      if (needsReview) {
+        const chip = document.createElement("span");
+        chip.className = "reader-status-chip is-review";
+        chip.textContent = t("Cần xem lại");
+        footer.appendChild(chip);
+      } else if (edited) {
+        const chip = document.createElement("span");
+        chip.className = "reader-status-chip is-edited";
+        chip.textContent = t("Đã sửa tay");
+        footer.appendChild(chip);
+      }
+      if (card.audio_stale || card.must_rebuild || card.needs_rebuild) {
+        const chip = document.createElement("span");
+        chip.className = "reader-status-chip is-rebuild";
+        chip.textContent = t("Cần tạo lại");
+        footer.appendChild(chip);
+      }
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "reader-sentence-btn";
+      editBtn.dataset.readerSentenceAction = "edit";
+      editBtn.disabled = isSavingThis;
+      editBtn.textContent = t("Sửa câu");
+      editBtn.addEventListener("click", () => {
+        state.editingSpanId = spanId;
+        state.editingDraft = card.text || "";
+        state.cardErrors.delete(spanId);
+        renderMountedWindow({ preserveScroll: true, forceRebuild: true });
+      });
+      footer.appendChild(editBtn);
+
+      const isPreviewingThis = state.previewSpanId === spanId && state.previewStatus !== "idle";
+      const previewBtn = document.createElement("button");
+      previewBtn.type = "button";
+      previewBtn.className = "reader-sentence-btn";
+      previewBtn.dataset.readerSentenceAction = "preview";
+      previewBtn.disabled = isSavingThis;
+      previewBtn.textContent = isPreviewingThis
+        ? (state.previewStatus === "loading" ? t("Đang tạo mẫu…") : t("Dừng nghe câu"))
+        : t("Nghe thử câu");
+      previewBtn.addEventListener("click", () => previewCardSentence(card));
+      footer.appendChild(previewBtn);
+
+      article.appendChild(footer);
+    }
+
+    const cardErr = spanId !== null && spanId !== undefined ? state.cardErrors.get(spanId) : "";
+    if (cardErr) {
+      const errP = document.createElement("p");
+      errP.className = "reader-card-error";
+      errP.setAttribute("role", "alert");
+      errP.textContent = cardErr;
+      article.appendChild(errP);
+    }
     return article;
   }
 
@@ -821,7 +1390,10 @@
         const revQuery = offset > 0 && state.readerRevision
           ? `&reader_revision=${encodeURIComponent(state.readerRevision)}`
           : "";
-        const url = `/api/projects/${encodeURIComponent(state.projectId)}/chapters/${state.chapterId}/reader?offset=${offset}&limit=${PAGE_SIZE}${revQuery}`;
+        const langQuery = state.editionLanguage
+          ? `&language=${encodeURIComponent(state.editionLanguage)}`
+          : "";
+        const url = `/api/projects/${encodeURIComponent(state.projectId)}/chapters/${state.chapterId}/reader?offset=${offset}&limit=${PAGE_SIZE}${revQuery}${langQuery}`;
         const data = await callbacks.apiRequest(url, { signal });
         if (seq !== state.loadSeq) return null;
         return cachePage(pageIdx, Array.isArray(data.cards) ? data.cards : [], pinnedPages);
@@ -1007,6 +1579,17 @@
       return;
     }
     if (state.emptyView.kind === "untranslated") {
+      if (isOriginalReadingMode()) {
+        renderEmptyBox({
+          title: t("Chưa sẵn sàng kịch bản nguyên tác"),
+          copy: t("Hoàn tất bước 1 (Phân tích) để chia câu và phân vai cho chương này ở chế độ đọc nguyên tác."),
+          actionLabel: t("Tạo sách nói"),
+          onAction: () => {
+            if (typeof callbacks.onRunContinue === "function") callbacks.onRunContinue();
+          },
+        });
+        return;
+      }
       const isPartial = state.translationState === "partial";
       const copy = isPartial
         ? t(
@@ -1122,6 +1705,9 @@
   async function loadChapter({ projectId, chapter, detail, audioAvailable = false, timingAvailable = false, cues = [], preserveScroll = false }) {
     const prevProjectId = state.projectId;
     const prevChapterId = state.chapterId;
+    const prevEditionLang = state.editionLanguage;
+    const nextEditionLang = getDetailEditionLanguage(detail);
+    const nextEditionMode = getDetailEditionMode(detail);
     const prevRevision = state.readerRevision;
     const prevTranslationState = state.translationState;
     const prevTotalCount = state.totalCount;
@@ -1136,10 +1722,18 @@
       projectId &&
       chapter &&
       prevProjectId === projectId &&
-      prevChapterId === chapter.id,
+      prevChapterId === chapter.id &&
+      prevEditionLang === nextEditionLang,
     );
 
     abortPending();
+    if (!isSameChapterReload) {
+      stopSentencePreview();
+      state.editingSpanId = null;
+      state.editingDraft = "";
+      state.savingSpanId = null;
+      state.cardErrors.clear();
+    }
     const seq = ++state.loadSeq;
     state.windowSeq += 1;
     state.cueSeq += 1;
@@ -1147,6 +1741,8 @@
     state.chapterId = chapter ? chapter.id : null;
     state.chapter = chapter || null;
     state.detail = detail || null;
+    state.editionLanguage = nextEditionLang;
+    state.editionMode = nextEditionMode;
     state.audioAvailable = Boolean(audioAvailable);
     if (isSameChapterReload && state.audioAvailable && prevAudioAvailable && !timingAvailable && (!cues || cues.length === 0)) {
       state.timingAvailable = prevTimingAvailable;
@@ -1192,12 +1788,21 @@
     if (!isSameChapterReload && els.emptyBox) els.emptyBox.hidden = true;
 
     try {
-      const url = `/api/projects/${encodeURIComponent(projectId)}/chapters/${chapter.id}/reader?offset=0&limit=${PAGE_SIZE}`;
+      const langQuery = state.editionLanguage
+        ? `&language=${encodeURIComponent(state.editionLanguage)}`
+        : "";
+      const url = `/api/projects/${encodeURIComponent(projectId)}/chapters/${chapter.id}/reader?offset=0&limit=${PAGE_SIZE}${langQuery}`;
       const data = await callbacks.apiRequest(url, { signal: controller ? controller.signal : undefined });
       if (seq !== state.loadSeq) return null;
 
+      if (typeof data.mode === "string" && data.mode.trim()) {
+        state.editionMode = data.mode.trim().toLowerCase();
+      }
+      if (typeof data.language === "string" && data.language.trim() && !state.editionLanguage) {
+        state.editionLanguage = data.language.trim().toLowerCase();
+      }
       const nextRevision = data.reader_revision || "";
-      const nextTranslationState = data.translation_state || "none";
+      const nextTranslationState = data.translation_state || (isOriginalReadingMode() && Array.isArray(data.cards) && data.cards.length > 0 ? "complete" : "none");
       const nextTranslatedCount = Number(data.translated_count || 0);
       const nextTotalCount = Number(data.total_count || 0);
       state.readerRevision = nextRevision;
@@ -1206,7 +1811,14 @@
       state.totalCount = nextTotalCount;
 
       const cards = Array.isArray(data.cards) ? data.cards : [];
-      if (state.translationState !== "complete" || cards.length === 0) {
+      const canDisplayCards = Boolean(
+        cards.length > 0 && (
+          state.translationState === "complete" ||
+          data.ready === true ||
+          isOriginalReadingMode()
+        ),
+      );
+      if (!canDisplayCards) {
         state.pages.clear();
         state.pageHeights.clear();
         state.avgCardHeight = DEFAULT_CARD_HEIGHT;
@@ -1216,6 +1828,10 @@
         state.emptyView = { kind: "untranslated" };
         renderCurrentEmptyView();
         return data;
+      }
+
+      if (state.translationState !== "complete") {
+        state.translationState = "complete";
       }
 
       state.emptyView = null;
@@ -1393,6 +2009,7 @@
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("studio:localechange", refreshLocale);
+    window.addEventListener("pagehide", stopSentencePreview);
   }
 
   window.StoryAudiobookAvatars = {

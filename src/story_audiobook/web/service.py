@@ -28,6 +28,36 @@ from uuid import uuid4
 import weakref
 
 from ..projects import legacy_runs, project_library, project_runs, volume_prescan
+from ..projects.editions import (
+    CANONICAL_EDITION_LANGUAGES,
+    DEFAULT_EDITION_LANGUAGE,
+    DEFAULT_PURPOSE,
+    SUPPORTED_PURPOSES,
+    edition_purpose,
+    edition_tts_engine_override,
+    engine_supports_language,
+    evaluate_commercial_policy,
+    is_original_language,
+    is_supported_edition,
+    known_tts_engines,
+    normalize_edition_language,
+    normalize_purpose,
+    normalize_source_language,
+    preferred_engines_for_language,
+    record_volume_source_language,
+    reliable_epub_source_language,
+    scope_source_summary,
+    selected_edition_language,
+    set_edition_purpose,
+    set_edition_tts_engine_override,
+    set_selected_edition_language,
+    source_language_for_volume,
+    volume_source_info,
+)
+from ..speech.commercial_voices import (
+    assess_commercial_engine,
+    engine_commercial_policy_summary,
+)
 from ..projects.audio_integrity import audio_content_digest, is_valid_sha256, matches_audio_digest
 from ..pipeline.backend import (
     Runner,
@@ -65,6 +95,8 @@ from ..speech.tts_installer import (
     install_tts_engine,
 )
 from ..pipeline.readiness import (
+    ComponentStatus,
+    ReadinessReport,
     build_tts_config_from_profile,
     chat_signature,
     ffmpeg_signature,
@@ -72,7 +104,15 @@ from ..pipeline.readiness import (
     tts_signature,
 )
 from ..pipeline.script_pipeline import DialogueNarratorSpeakerError
-from ..projects.store import Chapter, Project, Volume, is_recipe_fingerprint, language_code, table_columns
+from ..projects.store import (
+    Chapter,
+    Project,
+    Volume,
+    is_recipe_fingerprint,
+    language_code,
+    table_columns,
+    table_exists,
+)
 from ..chat.token_usage import UsageContext, record_usage, usage_rows, usage_totals
 from ..pipeline.workflow import (
     PHASE_IDS,
@@ -83,6 +123,7 @@ from ..pipeline.workflow import (
     assign_book_voices,
     included_chapters,
     merge_export,
+    needs_scene,
     synthesize_chapters,
     translate_book,
     voice_roles,
@@ -130,7 +171,6 @@ from .config import (
     default_machine_settings,
     evaluate_web_readiness,
     installed_tts,
-    resolve_tts_config,
     resolve_web_effective_tts,
     serialize_readiness,
     update_machine_settings,
@@ -720,6 +760,213 @@ def parse_optional_expected_run(body: dict[str, Any]) -> int | None:
     return _validate_optional_expected_run(body.get("expected_run_number"))
 
 
+def _validate_optional_expected_language(raw_lang: object) -> str | None:
+    if raw_lang is None:
+        return None
+    if not isinstance(raw_lang, str):
+        raise WebServiceError(
+            t("Mã ngôn ngữ kỳ vọng (expected_language) không hợp lệ."),
+            status=400,
+            code="invalid_expected_language",
+        )
+    cleaned = raw_lang.strip().lower().replace("_", "-")
+    if not cleaned:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        raise WebServiceError(
+            t("Mã ngôn ngữ kỳ vọng (expected_language) không hợp lệ."),
+            status=400,
+            code="invalid_expected_language",
+        )
+    if is_supported_edition(cleaned):
+        return normalize_edition_language(cleaned)
+    try:
+        return language_code(cleaned)
+    except ValueError as exc:
+        raise WebServiceError(
+            t("Mã ngôn ngữ kỳ vọng (expected_language) không hợp lệ."),
+            status=400,
+            code="invalid_expected_language",
+        ) from exc
+
+
+def parse_optional_expected_language(body: dict[str, Any]) -> str | None:
+    """Parse optional expected_language (or language fallback) from a JSON request body."""
+    has_exp = "expected_language" in body and body.get("expected_language") is not None
+    has_lang = "language" in body and body.get("language") is not None
+    exp_val = _validate_optional_expected_language(body.get("expected_language")) if has_exp else None
+    lang_val = _validate_optional_expected_language(body.get("language")) if has_lang else None
+    if exp_val is not None and lang_val is not None and exp_val != lang_val:
+        raise WebServiceError(
+            t("Mã ngôn ngữ kỳ vọng (expected_language) không khớp language trong yêu cầu."),
+            status=400,
+            code="invalid_expected_language",
+        )
+    return exp_val if exp_val is not None else lang_val
+
+
+_UNSET_EDITION_FIELD: object = object()
+
+
+def _parse_optional_expected_source(payload: Mapping[str, Any]) -> str | None:
+    if "expected_source_language" not in payload or payload.get("expected_source_language") is None:
+        return None
+    raw = payload.get("expected_source_language")
+    if not isinstance(raw, str):
+        raise WebServiceError(
+            t("Mã ngôn ngữ gốc kỳ vọng (expected_source_language) không hợp lệ."),
+            status=400,
+            code="invalid_expected_source_language",
+        )
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    try:
+        return normalize_source_language(cleaned)
+    except ValueError as exc:
+        raise WebServiceError(
+            t("Mã ngôn ngữ gốc kỳ vọng (expected_source_language) không hợp lệ."),
+            status=400,
+            code="invalid_expected_source_language",
+        ) from exc
+
+
+def _supported_tts_engines() -> tuple[str, ...]:
+    ordered: list[str] = list(TTS_ENGINES)
+    for eng in known_tts_engines():
+        if eng not in ordered:
+            ordered.append(eng)
+    return tuple(ordered)
+
+
+def _parse_optional_expected_tts_engine(payload: Mapping[str, Any]) -> str | None:
+    if "expected_tts_engine" not in payload or payload.get("expected_tts_engine") is None:
+        return None
+    raw = payload.get("expected_tts_engine")
+    if not isinstance(raw, str):
+        raise WebServiceError(
+            t("Tên bộ đọc kỳ vọng (expected_tts_engine) không hợp lệ."),
+            status=400,
+            code="invalid_expected_tts_engine",
+        )
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned == "auto":
+        return ""
+    if cleaned not in _supported_tts_engines():
+        raise WebServiceError(
+            t("Tên bộ đọc kỳ vọng (expected_tts_engine) không hợp lệ."),
+            status=400,
+            code="invalid_expected_tts_engine",
+        )
+    return cleaned
+
+
+def _engine_profile_paths_exist(engine: str, profile: Mapping[str, str]) -> bool:
+    python_str = str(profile.get("python", "") or "").strip()
+    model_str = str(profile.get("model", "") or "").strip()
+    hf_cache_str = str(profile.get("hf_cache", "") or "").strip()
+    if not python_str or not Path(python_str).expanduser().is_file():
+        return False
+    if not model_str or not Path(model_str).expanduser().is_dir():
+        return False
+    if engine == "vieneu" and (not hf_cache_str or not Path(hf_cache_str).expanduser().is_dir()):
+        return False
+    return True
+
+
+def _validate_optional_expected_purpose(raw_purpose: object) -> str | None:
+    if raw_purpose is None:
+        return None
+    if not isinstance(raw_purpose, str):
+        raise WebServiceError(
+            t("Mục đích sử dụng kỳ vọng phải là 'personal' hoặc 'commercial'."),
+            status=400,
+            code="invalid_purpose",
+        )
+    cleaned = raw_purpose.strip().lower()
+    if not cleaned:
+        return None
+    try:
+        return normalize_purpose(cleaned)
+    except ValueError as exc:
+        raise WebServiceError(
+            t("Mục đích sử dụng kỳ vọng phải là 'personal' hoặc 'commercial'."),
+            status=400,
+            code="invalid_purpose",
+        ) from exc
+
+
+def parse_optional_expected_purpose(body: dict[str, Any]) -> str | None:
+    """Parse optional expected_purpose (or purpose fallback) from a JSON request body."""
+    has_exp = "expected_purpose" in body and body.get("expected_purpose") is not None
+    has_purp = "purpose" in body and body.get("purpose") is not None
+    exp_val = _validate_optional_expected_purpose(body.get("expected_purpose")) if has_exp else None
+    purp_val = _validate_optional_expected_purpose(body.get("purpose")) if has_purp else None
+    if exp_val is not None and purp_val is not None and exp_val != purp_val:
+        raise WebServiceError(
+            t("Mục đích sử dụng kỳ vọng (expected_purpose) không khớp purpose trong yêu cầu."),
+            status=400,
+            code="invalid_purpose",
+        )
+    return exp_val if exp_val is not None else purp_val
+
+
+def _assert_expected_language(
+    project: Project,
+    expected_language: str,
+    *,
+    active_run_number: int,
+) -> str:
+    current = selected_edition_language(project)
+    if current != expected_language:
+        raise WebServiceError(
+            t(
+                "Tab này đang hiển thị bản ngôn ngữ '{expected_language}', nhưng dự án hiện đang chọn bản '{current_language}'. "
+                "Hãy tải lại trang để đồng bộ trước khi thao tác.",
+                expected_language=expected_language,
+                current_language=current,
+            ),
+            status=409,
+            code="stale_edition",
+            details={
+                "active_run_number": active_run_number,
+                "expected_language": expected_language,
+                "current_language": current,
+                "active_language": current,
+            },
+        )
+    return current
+
+
+def _assert_expected_purpose(
+    project: Project,
+    language: str,
+    expected_purpose: str,
+    *,
+    active_run_number: int,
+) -> str:
+    current = edition_purpose(project, language)
+    if current != expected_purpose:
+        raise WebServiceError(
+            t(
+                "Mục đích sử dụng của bản '{language}' đã đổi từ '{expected_purpose}' sang '{current_purpose}'. "
+                "Hãy tải lại trang để đồng bộ trước khi thao tác.",
+                language=language,
+                expected_purpose=expected_purpose,
+                current_purpose=current,
+            ),
+            status=409,
+            code="stale_edition",
+            details={
+                "active_run_number": active_run_number,
+                "language": language,
+                "expected_purpose": expected_purpose,
+                "current_purpose": current,
+            },
+        )
+    return current
+
+
 def normalize_expected_endpoint(expected_endpoint: object) -> str | None:
     """Normalize an optional expected AI endpoint for comparison against ChatConfig.base_url."""
     if expected_endpoint is None:
@@ -839,6 +1086,7 @@ class _UncertainRetryToken:
     work_keys: frozenset[tuple[int, str, str, int]]
     allow_voice_retry: bool
     created_at: float
+    target_language: str = DEFAULT_EDITION_LANGUAGE
 
 
 def _cancel_chat_client(client: object | None) -> None:
@@ -868,6 +1116,8 @@ class _ProjectJob:
     volume_id: int | None = None
     chapter_id: int | None = None
     run_number: int | None = None
+    target_language: str = DEFAULT_EDITION_LANGUAGE
+    purpose: str = DEFAULT_PURPOSE
     voice_strategy: str = "ai"
     tts_engine: str = ""
     progress_done: int = 0
@@ -960,6 +1210,8 @@ class _ProjectJob:
             "volume_id": self.volume_id,
             "chapter_id": self.chapter_id,
             "run_number": self.run_number,
+            "target_language": self.target_language,
+            "purpose": self.purpose,
             "voice_strategy": self.voice_strategy,
             "progress_done": self.progress_done,
             "progress_total": self.progress_total,
@@ -1167,6 +1419,10 @@ class WebService:
         self._voice_catalog_hint_cache: dict[
             tuple[str, str, tuple[tuple[str, int, int, int], ...], tuple[int, int, int] | None],
             tuple[bool, frozenset[str]],
+        ] = {}
+        self._commercial_engine_cache: dict[
+            tuple[str, str, str, str, str, tuple[tuple[str, int, int, int], ...]],
+            bool,
         ] = {}
         self._delete_drain_timeout_seconds = max(0.05, float(delete_drain_timeout))
         self.cleanup_pending_deletions()
@@ -2408,13 +2664,13 @@ class WebService:
                 with self._tts_config_lock:
                     return self._effective_engine()
             raise WebServiceError(
-                t("Thiếu tên bộ đọc TTS cần cài đặt ('vieneu', 'omnivoice' hoặc 'kokoro')."),
+                t("Thiếu tên bộ đọc TTS cần cài đặt ('vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic')."),
                 status=400,
                 code="invalid_engine",
             )
         if not isinstance(raw_engine, str):
             raise WebServiceError(
-                t("Tên bộ đọc TTS phải là chuỗi ký tự ('vieneu', 'omnivoice' hoặc 'kokoro')."),
+                t("Tên bộ đọc TTS phải là chuỗi ký tự ('vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic')."),
                 status=400,
                 code="invalid_engine",
             )
@@ -2424,13 +2680,13 @@ class WebService:
                 with self._tts_config_lock:
                     return self._effective_engine()
             raise WebServiceError(
-                t("Thiếu tên bộ đọc TTS cần cài đặt ('vieneu', 'omnivoice' hoặc 'kokoro')."),
+                t("Thiếu tên bộ đọc TTS cần cài đặt ('vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic')."),
                 status=400,
                 code="invalid_engine",
             )
         if cleaned not in TTS_ENGINES:
             raise WebServiceError(
-                t("Bộ đọc TTS không hợp lệ (chỉ chấp nhận 'vieneu', 'omnivoice' hoặc 'kokoro')."),
+                t("Bộ đọc TTS không hợp lệ (chỉ chấp nhận 'vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic')."),
                 status=400,
                 code="invalid_engine",
             )
@@ -2934,7 +3190,7 @@ class WebService:
                     persisted_job: dict[str, Any] | None = None
                     try:
                         with self._readonly_project(project_id, root) as project:
-                            target_lang = project.setting("target_language", TARGET) or TARGET
+                            target_lang = selected_edition_language(project)
                             volumes_count = len(project.volumes())
                             chapters = included_chapters(project.chapters(), None)
                             included_count = len(chapters)
@@ -3002,6 +3258,542 @@ class WebService:
         )
         return engine
 
+    def _edition_assigned_engines(self, project: Project, target_lang: str) -> list[str]:
+        engines: list[str] = []
+        supported = _supported_tts_engines()
+        if table_exists(project.db, "voices") and "engine" in table_columns(project.db, "voices"):
+            try:
+                rows = project.db.execute(
+                    "SELECT DISTINCT engine FROM voices WHERE version=? ORDER BY engine",
+                    (target_lang,),
+                ).fetchall()
+            except sqlite3.Error:
+                rows = []
+            for (raw_eng,) in rows:
+                eng = str(raw_eng or "").strip().lower()
+                if (
+                    eng in supported
+                    and engine_supports_language(eng, target_lang)
+                    and eng not in engines
+                ):
+                    engines.append(eng)
+        return engines
+
+    def _engine_has_catalog_voices_locked(
+        self,
+        engine: str,
+        profile: Mapping[str, str],
+        target_lang: str,
+        *,
+        cache_only: bool = False,
+    ) -> bool:
+        if not _engine_profile_paths_exist(engine, profile):
+            return False
+        try:
+            cfg = build_tts_config_from_profile(
+                engine, profile, omni_voice_dir=self.omni_voice_dir
+            )
+        except (ValueError, OSError):
+            return False
+        if cfg.engine == "omnivoice":
+            if cache_only:
+                return False
+            try:
+                entries = discover_voice_catalog(
+                    "omnivoice",
+                    voice_dir=cfg.voice_dir,
+                    language=target_lang,
+                )
+            except (ValueError, OSError):
+                return False
+            return bool(entries)
+
+        try:
+            model_stat_sig = _model_dir_stat_signature(cfg)
+        except OSError:
+            return False
+        id_key = (cfg.engine, str(cfg.model), model_stat_sig)
+        with self._lock:
+            cached_id = self._model_identity_cache.get(id_key)
+        if cached_id is None:
+            if cache_only:
+                return False
+            try:
+                identity = self._cached_model_identity(cfg, model_stat_sig=model_stat_sig)
+            except (ValueError, OSError):
+                return False
+        else:
+            identity = cached_id
+
+        cache_sig = _file_stat_signature(self.voice_cache_path)
+        hint_key = (identity, target_lang, model_stat_sig, cache_sig)
+        with self._lock:
+            cached_hint = self._voice_catalog_hint_cache.get(hint_key)
+        if cached_hint is not None:
+            loaded, base_ids = cached_hint
+            return bool(loaded and base_ids)
+        if cache_only:
+            return False
+
+        try:
+            voices = fast_voice_catalog(cfg, target_lang, cache_path=self.voice_cache_path)
+        except (ValueError, OSError):
+            voices = None
+        if voices is None:
+            result: tuple[bool, frozenset[str]] = (False, frozenset())
+        else:
+            result = (
+                True,
+                frozenset(v.id for v in voices if not v.base_voice_id and not v.emotion),
+            )
+        with self._lock:
+            if len(self._voice_catalog_hint_cache) >= 32:
+                self._voice_catalog_hint_cache.pop(
+                    next(iter(self._voice_catalog_hint_cache)), None
+                )
+            self._voice_catalog_hint_cache[hint_key] = result
+        return bool(result[0] and result[1])
+
+    def _cached_commercial_engine_eligible_locked(self, engine: str, cfg: TtsConfig) -> bool:
+        try:
+            model_stat_sig = _model_dir_stat_signature(cfg)
+        except OSError:
+            return False
+        cache_key = (
+            engine,
+            str(cfg.model),
+            str(cfg.python),
+            str(cfg.hf_cache or ""),
+            str(cfg.voice_dir or ""),
+            model_stat_sig,
+        )
+        with self._lock:
+            cached = self._commercial_engine_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        eligible = assess_commercial_engine(
+            engine,
+            config=cfg,
+            voice_dir=self.omni_voice_dir if engine == "omnivoice" else None,
+        ).eligible
+        with self._lock:
+            if len(self._commercial_engine_cache) >= 16:
+                self._commercial_engine_cache.pop(
+                    next(iter(self._commercial_engine_cache)), None
+                )
+            self._commercial_engine_cache[cache_key] = eligible
+        return eligible
+
+    def _engine_profile_locked(self, engine: str) -> dict[str, str]:
+        if engine in TTS_ENGINES:
+            return resolve_engine_tts_profile(self.machine, self._installed_tts_fn, engine)
+        # Dynamic shipped engine registered in tts_manifests.ENGINE_SPECS before TTS_ENGINES tuple includes it
+        detected = self._installed_tts_fn(engine) or {}
+        profile: dict[str, str] = {
+            "python": str(detected.get("python", "") or "").strip(),
+            "model": str(detected.get("model", "") or "").strip(),
+            "device": str(detected.get("device", "cpu") or "cpu").strip() or "cpu",
+            "hf_cache": "",
+        }
+        for field_name in ("python", "model", "device"):
+            prof_key = f"tts/profiles/{engine}/{field_name}"
+            if self.machine.contains(prof_key):
+                raw_val = str(self.machine.value(prof_key, "") or "").strip()
+                if raw_val:
+                    profile[field_name] = raw_val
+        if profile["device"] not in TTS_DEVICES:
+            profile["device"] = "cpu"
+        return profile
+
+    def _engine_edition_status_locked(
+        self,
+        engine: str,
+        target_lang: str,
+        *,
+        verify_commercial: bool = False,
+        probe_catalog_if_supported: bool = False,
+    ) -> dict[str, Any]:
+        profile = self._engine_profile_locked(engine)
+        configured = False
+        cfg: TtsConfig | None = None
+        if _engine_profile_paths_exist(engine, profile):
+            try:
+                cfg = build_tts_config_from_profile(
+                    engine, profile, omni_voice_dir=self.omni_voice_dir
+                )
+                configured = True
+            except ValueError:
+                configured = False
+        verified = False
+        if configured:
+            sig = tts_signature(
+                engine,
+                profile.get("python", "").strip(),
+                profile.get("model", "").strip(),
+                profile.get("device", "cpu"),
+                profile.get("hf_cache", "").strip(),
+            )
+            verified_sig = str(self.machine.value("readiness/tts_verified", "") or "")
+            verified = bool(verified_sig and verified_sig == sig)
+
+        lang_supported = engine_supports_language(engine, target_lang)
+        if not configured:
+            has_catalog = False
+        elif not lang_supported and engine == "kokoro":
+            has_catalog = self._engine_has_catalog_voices_locked(
+                engine, profile, target_lang, cache_only=False
+            )
+        elif probe_catalog_if_supported:
+            has_catalog = self._engine_has_catalog_voices_locked(
+                engine, profile, target_lang, cache_only=True
+            )
+        else:
+            has_catalog = False
+        compatible = lang_supported or (engine == "kokoro" and has_catalog)
+        comm_summary = engine_commercial_policy_summary(engine)
+        comm_supported = comm_summary.get("supports_commercial") is True
+        comm_eligible = False
+        if verify_commercial and configured and cfg is not None and comm_supported:
+            comm_eligible = self._cached_commercial_engine_eligible_locked(engine, cfg)
+        return {
+            "id": engine,
+            "engine": engine,
+            "profile": profile,
+            "configured": configured,
+            "verified": verified,
+            "has_catalog_voices": has_catalog,
+            "compatible": compatible,
+            "commercial_supported": comm_supported,
+            "commercial_eligible": comm_eligible,
+        }
+
+    def _effective_edition_engine_override_locked(
+        self,
+        project: Project | None,
+        target_lang: str,
+    ) -> tuple[str, dict[str, str]] | None:
+        if project is None:
+            return None
+        raw_override = edition_tts_engine_override(
+            project, target_lang, require_language_support=False
+        )
+        if not raw_override:
+            return None
+        profile = self._engine_profile_locked(raw_override)
+        if engine_supports_language(raw_override, target_lang) or (
+            raw_override == "kokoro"
+            and self._engine_has_catalog_voices_locked(raw_override, profile, target_lang)
+        ):
+            return raw_override, profile
+        return None
+
+    def _edition_tts_choices(
+        self,
+        target_lang: str,
+        *,
+        effective_engine: str,
+        current_override: str,
+        purpose: str = DEFAULT_PURPOSE,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Return compatible UI engine choices for *target_lang* and whether *effective_engine* is compatible."""
+        supported = _supported_tts_engines()
+        ordered_engines: list[str] = []
+        for eng in preferred_engines_for_language(target_lang, purpose=purpose):
+            if eng in supported and eng not in ordered_engines:
+                ordered_engines.append(eng)
+        for eng in supported:
+            if eng not in ordered_engines:
+                ordered_engines.append(eng)
+
+        choices: list[dict[str, Any]] = []
+        effective_compatible = engine_supports_language(effective_engine, target_lang)
+        verify_commercial = purpose == "commercial"
+        with self._tts_config_lock:
+            for eng in ordered_engines:
+                st = self._engine_edition_status_locked(
+                    eng,
+                    target_lang,
+                    verify_commercial=verify_commercial,
+                    probe_catalog_if_supported=(eng == effective_engine),
+                )
+                if eng == effective_engine:
+                    effective_compatible = bool(st["compatible"])
+                if not st["compatible"]:
+                    continue
+                choices.append(
+                    {
+                        "id": eng,
+                        "engine": eng,
+                        "configured": bool(st["configured"]),
+                        "verified": bool(st["verified"]),
+                        "compatible": True,
+                        "has_catalog_voices": bool(st["has_catalog_voices"]),
+                        "selected": eng == effective_engine,
+                        "is_override": eng == current_override,
+                        "commercial_supported": bool(st["commercial_supported"]),
+                        "commercial_eligible": bool(st["commercial_eligible"]),
+                    }
+                )
+        return choices, effective_compatible
+
+    def resolve_edition_tts(
+        self,
+        target_lang: str,
+        *,
+        project: Project | None = None,
+        purpose: str | None = None,
+    ) -> tuple[str, dict[str, str], bool]:
+        """Resolve effective (engine, profile, auto_detected) for one edition without mutating global settings."""
+        eff_purpose = (
+            purpose
+            if purpose in {"personal", "commercial"}
+            else (edition_purpose(project, target_lang) if project is not None else DEFAULT_PURPOSE)
+        )
+        supported = _supported_tts_engines()
+        with self._tts_config_lock:
+            override_hit = self._effective_edition_engine_override_locked(project, target_lang)
+            if override_hit is not None:
+                return override_hit[0], override_hit[1], False
+
+            global_engine, global_profile, global_auto = resolve_web_effective_tts(
+                self.machine,
+                self._installed_tts_fn,
+                omni_voice_dir=self.omni_voice_dir,
+            )
+            global_valid = False
+            try:
+                build_tts_config_from_profile(
+                    global_engine, global_profile, omni_voice_dir=self.omni_voice_dir
+                )
+                global_valid = True
+            except ValueError:
+                global_valid = False
+
+            global_lang_mismatch = (
+                global_engine != "kokoro"
+                and not engine_supports_language(global_engine, target_lang)
+                and not (
+                    global_engine != "vieneu"
+                    and self._engine_has_catalog_voices_locked(
+                        global_engine, global_profile, target_lang
+                    )
+                )
+            )
+            if eff_purpose == "commercial":
+                global_comm_ok = (
+                    global_valid
+                    and not global_lang_mismatch
+                    and self._engine_edition_status_locked(
+                        global_engine, target_lang, verify_commercial=True
+                    )["commercial_eligible"]
+                )
+                if not global_comm_ok:
+                    for cand in preferred_engines_for_language(target_lang, purpose="commercial"):
+                        if cand not in supported:
+                            continue
+                        st = self._engine_edition_status_locked(
+                            cand, target_lang, verify_commercial=True
+                        )
+                        if st["compatible"] and st["configured"] and st["commercial_eligible"]:
+                            has_saved = (
+                                self.machine.contains(f"tts/profiles/{cand}/python")
+                                or self.machine.contains(f"tts/profiles/{cand}/model")
+                            )
+                            return cand, dict(st["profile"]), not has_saved
+
+            if global_valid and not global_lang_mismatch:
+                return global_engine, global_profile, global_auto
+
+            candidates: list[str] = []
+            if project is not None:
+                for eng in self._edition_assigned_engines(project, target_lang):
+                    if eng not in candidates:
+                        candidates.append(eng)
+            for eng in preferred_engines_for_language(target_lang, purpose=eff_purpose):
+                if eng in supported and eng not in candidates:
+                    candidates.append(eng)
+
+            first_candidate: tuple[str, dict[str, str]] | None = None
+            for cand in candidates:
+                prof = self._engine_profile_locked(cand)
+                if first_candidate is None:
+                    first_candidate = (cand, prof)
+                try:
+                    build_tts_config_from_profile(
+                        cand, prof, omni_voice_dir=self.omni_voice_dir
+                    )
+                except ValueError:
+                    continue
+                has_saved = (
+                    self.machine.contains(f"tts/profiles/{cand}/python")
+                    or self.machine.contains(f"tts/profiles/{cand}/model")
+                )
+                return cand, prof, not has_saved
+
+            if global_lang_mismatch and first_candidate is not None:
+                return first_candidate[0], first_candidate[1], False
+            return global_engine, global_profile, global_auto
+
+    def resolve_edition_tts_config(
+        self,
+        target_lang: str,
+        *,
+        project: Project | None = None,
+        purpose: str | None = None,
+    ) -> TtsConfig:
+        """Build a validated TtsConfig for one edition, selecting a language-capable engine if global cannot speak it."""
+        engine, profile, _ = self.resolve_edition_tts(
+            target_lang, project=project, purpose=purpose
+        )
+        return build_tts_config_from_profile(
+            engine,
+            profile,
+            omni_voice_dir=self.omni_voice_dir,
+        )
+
+    def evaluate_edition_readiness(
+        self,
+        source: Any,
+        target_lang: str,
+        *,
+        project: Project | None = None,
+        purpose: str | None = None,
+    ) -> ReadinessReport:
+        """Compute readiness for an edition, substituting the edition-compatible TTS engine when global cannot speak it."""
+        base = evaluate_web_readiness(
+            source,
+            self.machine,
+            self._installed_tts_fn,
+            omni_voice_dir=self.omni_voice_dir,
+            which_fn=self._which_fn,
+        )
+        ed_engine, ed_profile, ed_auto = self.resolve_edition_tts(
+            target_lang, project=project, purpose=purpose
+        )
+        ed_lang_mismatch = (
+            ed_engine != "kokoro"
+            and not engine_supports_language(ed_engine, target_lang)
+        )
+        if ed_engine == base.tts_engine and not ed_lang_mismatch:
+            return base
+
+        python_str = ed_profile.get("python", "").strip()
+        model_str = ed_profile.get("model", "").strip()
+        hf_cache_str = ed_profile.get("hf_cache", "").strip()
+        tts_missing: list[str] = []
+        if not python_str or not Path(python_str).expanduser().is_file():
+            tts_missing.append("Python của bộ đọc")
+        if not model_str or not Path(model_str).expanduser().is_dir():
+            tts_missing.append("thư mục mô hình")
+        if ed_engine == "vieneu" and (not hf_cache_str or not Path(hf_cache_str).expanduser().is_dir()):
+            tts_missing.append("bộ nhớ đệm VieNeu")
+
+        valid_cfg = False
+        if not tts_missing:
+            try:
+                build_tts_config_from_profile(
+                    ed_engine, ed_profile, omni_voice_dir=self.omni_voice_dir
+                )
+                valid_cfg = True
+            except ValueError:
+                valid_cfg = False
+
+        if ed_lang_mismatch:
+            tts_status = ComponentStatus(
+                key="tts",
+                name="Bộ giọng đọc offline",
+                state="missing",
+                detail=(
+                    f"Bộ giọng {ed_engine} không hỗ trợ ngôn ngữ '{target_lang}'. "
+                    "Hãy cài đặt hoặc cấu hình bộ giọng phù hợp (ví dụ Kokoro cho en/zh)."
+                ),
+                action_hint="Mở Cài đặt → Giọng đọc offline để thiết lập bộ giọng cho ngôn ngữ này.",
+                settings_section="Giọng đọc offline",
+            )
+        elif tts_missing or not valid_cfg:
+            detail = (
+                f"Cần cài đặt hoặc cấu hình bộ giọng {ed_engine} cho ngôn ngữ '{target_lang}' "
+                f"(chưa tìm thấy {', '.join(tts_missing)})."
+                if tts_missing
+                else f"Cấu hình bộ giọng {ed_engine} chưa hợp lệ."
+            )
+            tts_status = ComponentStatus(
+                key="tts",
+                name="Bộ giọng đọc offline",
+                state="missing",
+                detail=detail,
+                action_hint="Mở Cài đặt → Giọng đọc offline để cài đặt hoặc chọn thư mục bộ giọng.",
+                settings_section="Giọng đọc offline",
+            )
+        else:
+            sig = tts_signature(
+                ed_engine,
+                python_str,
+                model_str,
+                ed_profile.get("device", "cpu"),
+                hf_cache_str,
+            )
+            verified_sig = str(self.machine.value("readiness/tts_verified", "") or "")
+            origin = "tự nhận diện trên máy" if ed_auto else "đã lưu"
+            if verified_sig and verified_sig == sig:
+                tts_status = ComponentStatus(
+                    key="tts",
+                    name="Bộ giọng đọc offline",
+                    state="verified",
+                    detail=f"Bộ giọng {ed_engine} đã kiểm tra hoạt động.",
+                    action_hint="",
+                    settings_section="Giọng đọc offline",
+                )
+            else:
+                tts_status = ComponentStatus(
+                    key="tts",
+                    name="Bộ giọng đọc offline",
+                    state="configured",
+                    detail=f"Đã tìm thấy cấu hình bộ giọng {ed_engine} ({origin}); chưa thử đọc.",
+                    action_hint="Bấm Kiểm tra bộ đọc trong Cài đặt để thử đọc mẫu.",
+                    settings_section="Giọng đọc offline",
+                )
+
+        return ReadinessReport(
+            ai=base.ai,
+            tts=tts_status,
+            ffmpeg=base.ffmpeg,
+            effective_tts=ed_profile,
+            tts_engine=ed_engine,
+            auto_detected_tts=ed_auto,
+        )
+
+    def _evaluate_edition_commercial_policy(
+        self,
+        project: Project,
+        *,
+        target_lang: str,
+        purpose: str,
+        engine: str,
+        volume_id: int | None,
+    ) -> dict[str, Any]:
+        eff_purpose = "commercial" if purpose == "commercial" else DEFAULT_PURPOSE
+        tts_cfg: TtsConfig | None = None
+        if eff_purpose == "commercial":
+            try:
+                tts_cfg = self.resolve_edition_tts_config(
+                    target_lang, project=project, purpose=eff_purpose
+                )
+            except (ValueError, OSError):
+                tts_cfg = None
+        assignments = project.voice_assignments(target_lang, engine)
+        voice_ids = sorted({entry[1] for entry in assignments.values() if entry[1]})
+        return evaluate_commercial_policy(
+            project,
+            language=target_lang,
+            purpose=eff_purpose,
+            engine=engine,
+            tts_config=tts_cfg,
+            volume_id=volume_id,
+            voice_ids=voice_ids or None,
+            omni_voice_dir=self.omni_voice_dir,
+        )
+
     def _get_secret(self, base_url: str) -> str:
         if self._get_secret_fn is not None:
             return self._get_secret_fn(base_url)
@@ -3056,7 +3848,7 @@ class WebService:
                 project,
                 scoped,
                 target_lang,
-                self._read_tts_catalog_snapshot(target_lang),
+                self._read_tts_catalog_snapshot(target_lang, project=project),
             )
         )
 
@@ -3111,14 +3903,15 @@ class WebService:
             self._model_identity_cache[cache_key] = identity
         return identity
 
-    def _read_tts_catalog_snapshot(self, target_lang: str) -> _TtsCatalogSnapshot:
+    def _read_tts_catalog_snapshot(
+        self,
+        target_lang: str,
+        *,
+        project: Project | None = None,
+    ) -> _TtsCatalogSnapshot:
         """Read-only TTS model identity and voice metadata without hashing weights or spawning TTS on every poll."""
         try:
-            tts_cfg = resolve_tts_config(
-                self.machine,
-                self._installed_tts_fn,
-                omni_voice_dir=self.omni_voice_dir,
-            )
+            tts_cfg = self.resolve_edition_tts_config(target_lang, project=project)
             model_stat_sig = _model_dir_stat_signature(tts_cfg)
             identity = self._cached_model_identity(tts_cfg, model_stat_sig=model_stat_sig)
         except (ValueError, OSError):
@@ -3197,12 +3990,14 @@ class WebService:
         voices_arg: set[str] | None = set(snapshot.base_voice_ids) if snapshot.catalog_loaded else None
         emotions_arg = snapshot.emotion_voices if snapshot.engine == "omnivoice" else None
         revisions_arg = snapshot.voice_revisions if snapshot.engine == "omnivoice" else None
-        reading_lang = _language_for_role(target_lang, project.setting("source_language", "en") or "en")
         expected: dict[int, str | None] = {}
+        fallback_source = project.setting("source_language", "en") or "en"
         for ch in chapters:
             stored_fp = audio_rows.get(ch.id)
             if not stored_fp or not is_recipe_fingerprint(stored_fp):
                 continue
+            ch_source = source_language_for_volume(project, ch.volume_id) or fallback_source
+            reading_lang = _language_for_role(target_lang, ch_source)
             expected[ch.id] = expected_chapter_audio_fingerprint(
                 project,
                 ch,
@@ -3223,12 +4018,17 @@ class WebService:
         target_lang: str,
     ) -> dict[int, str | None] | None:
         """Compute recipe expectation map for a single chapter (None when TTS config is unavailable)."""
-        snapshot = self._read_tts_catalog_snapshot(target_lang)
+        snapshot = self._read_tts_catalog_snapshot(target_lang, project=project)
         return self._compute_expected_audio_fingerprints(project, [chapter], target_lang, snapshot)
 
-    def _read_tts_catalog_hint(self, target_lang: str) -> tuple[str, bool, set[str]]:
+    def _read_tts_catalog_hint(
+        self,
+        target_lang: str,
+        *,
+        project: Project | None = None,
+    ) -> tuple[str, bool, set[str]]:
         """Read-only TTS model identity and cached base voice IDs without spawning TTS subprocesses."""
-        snapshot = self._read_tts_catalog_snapshot(target_lang)
+        snapshot = self._read_tts_catalog_snapshot(target_lang, project=project)
         return snapshot.identity, snapshot.catalog_loaded, set(snapshot.base_voice_ids)
 
     @staticmethod
@@ -3335,6 +4135,8 @@ class WebService:
             "volume_id": intent.get("volume_id"),
             "chapter_id": intent.get("chapter_id"),
             "run_number": active_run_number,
+            "target_language": str(intent.get("target_language") or intent.get("version") or DEFAULT_EDITION_LANGUAGE),
+            "purpose": str(intent.get("purpose") or DEFAULT_PURPOSE),
             "voice_strategy": str(intent.get("voice_strategy", "ai")),
             "progress_done": 0,
             "progress_total": 0,
@@ -3428,8 +4230,8 @@ class WebService:
                 with self._readonly_project(project_id, root) as project:
                     active_run_number = self._project_bound_run_number(project)
                     title = project_library.project_display_title(project)
-                    target_lang = project.setting("target_language", TARGET) or TARGET
-                    source_lang = project.setting("source_language", "")
+                    target_lang = selected_edition_language(project)
+                    current_purpose = edition_purpose(project, target_lang)
                     volumes = project.volumes()
                     all_chapters = project.chapters()
 
@@ -3439,14 +4241,24 @@ class WebService:
                         use_saved_volume=use_saved_volume,
                         volumes=volumes,
                     )
+                    scope_source = scope_source_summary(
+                        project, volumes, selected_volume, target_lang
+                    )
+                    source_lang = scope_source.source_language
 
                     effective_settings = self._effective_project_settings(project)
-                    readiness_report = evaluate_web_readiness(
+                    readiness_report = self.evaluate_edition_readiness(
                         effective_settings,
-                        self.machine,
-                        self._installed_tts_fn,
-                        omni_voice_dir=self.omni_voice_dir,
-                        which_fn=self._which_fn,
+                        target_lang,
+                        project=project,
+                        purpose=current_purpose,
+                    )
+                    commercial_policy = self._evaluate_edition_commercial_policy(
+                        project,
+                        target_lang=target_lang,
+                        purpose=current_purpose,
+                        engine=readiness_report.tts_engine,
+                        volume_id=selected_volume,
                     )
 
                     with self._lock:
@@ -3474,7 +4286,7 @@ class WebService:
                             active_run_number=active_run_number,
                         )
 
-                    tts_snapshot = self._read_tts_catalog_snapshot(target_lang)
+                    tts_snapshot = self._read_tts_catalog_snapshot(target_lang, project=project)
                     tts_identity = tts_snapshot.identity
                     catalog_loaded = tts_snapshot.catalog_loaded
                     base_voice_ids = set(tts_snapshot.base_voice_ids)
@@ -3506,6 +4318,10 @@ class WebService:
                             is not None
                             or c.id in valid_export_cids
                         )
+                        vol_src_info = scope_source.per_volume.get(
+                            vol.id, volume_source_info(project, vol.id)
+                        )
+                        vol_src = vol_src_info.language
                         volume_summaries.append(
                             {
                                 "id": vol.id,
@@ -3513,6 +4329,16 @@ class WebService:
                                 "chapter_count": len(vol_chapters),
                                 "included_count": len(vol_inc),
                                 "current_audio_count": vol_audio,
+                                "source_language": vol_src,
+                                "source_language_label": _language_label(vol_src) if vol_src else "",
+                                "source_confirmed": vol_src_info.confirmed,
+                                "source_confirmation_required": vol_src_info.needs_confirmation,
+                                "source_origin": vol_src_info.origin,
+                                "mode": (
+                                    "original"
+                                    if is_original_language(vol_src, target_lang)
+                                    else "translation"
+                                ),
                             }
                         )
 
@@ -3532,7 +4358,7 @@ class WebService:
                         resolved_merged = self._resolve_verified_audio_revision(
                             merged_path,
                             run_number=merged_run_number,
-                            base_fingerprint=merged_path.name,
+                            base_fingerprint=f"{target_lang}:{merged_path.name}",
                             persisted_digest=merged_digest,
                         )
                         if resolved_merged is None:
@@ -3542,7 +4368,7 @@ class WebService:
                     merged_query = (
                         f"?volume_id={selected_volume}" if selected_volume is not None else "?volume_id=all"
                     )
-                    merged_pin = f"&run={merged_run_number}&rev={merged_rev}"
+                    merged_pin = f"&language={target_lang}&run={merged_run_number}&rev={merged_rev}"
                     merged_scope_label = (
                         volume_titles.get(selected_volume, t("Tập {volume_id}", volume_id=selected_volume))
                         if selected_volume is not None
@@ -3570,7 +4396,7 @@ class WebService:
                             resolved_wb = self._resolve_verified_audio_revision(
                                 whole_book_path,
                                 run_number=merged_run_number,
-                                base_fingerprint=whole_book_path.name,
+                                base_fingerprint=f"{target_lang}:{whole_book_path.name}",
                                 persisted_digest=wb_digest,
                             )
                             if resolved_wb is None:
@@ -3579,9 +4405,10 @@ class WebService:
                                 _, whole_book_rev = resolved_wb
                     whole_book: dict[str, Any] | None = None
                     if whole_book_path is not None and whole_book_rev:
-                        whole_book_pin = f"&run={merged_run_number}&rev={whole_book_rev}"
+                        whole_book_pin = f"&language={target_lang}&run={merged_run_number}&rev={whole_book_rev}"
                         whole_book = {
                             "filename": whole_book_path.name,
+                            "language": target_lang,
                             "audio_revision": whole_book_rev,
                             "stream_url": f"/api/projects/{project_id}/audio/merged?volume_id=all{whole_book_pin}",
                             "download_url": (
@@ -3592,8 +4419,75 @@ class WebService:
                             ),
                             "scope_label": t("Toàn bộ truyện"),
                         }
+                    previous_export: dict[str, Any] | None = None
+                    if merged_path is None:
+                        from ..projects import edition_exports
+
+                        resolved_prev = edition_exports.resolve_previous_export(
+                            project,
+                            target_lang,
+                            selected_volume,
+                            volumes_count=len(volumes),
+                        )
+                        if resolved_prev is not None:
+                            try:
+                                self._ensure_media_path_within(project, resolved_prev.path)
+                            except WebServiceError:
+                                resolved_prev = None
+                        if resolved_prev is not None:
+                            prev_rev = self._make_previous_export_revision(
+                                merged_run_number,
+                                language=target_lang,
+                                scope=resolved_prev.receipt.scope,
+                                filename=resolved_prev.receipt.filename,
+                                file_size=resolved_prev.file_size,
+                                sha256=resolved_prev.sha256,
+                            )
+                            prev_pin = f"&language={target_lang}&run={merged_run_number}&rev={prev_rev}"
+                            prev_stream_url = (
+                                f"/api/projects/{project_id}/audio/merged/previous{merged_query}{prev_pin}"
+                            )
+                            prev_download_url = (
+                                f"/api/projects/{project_id}/audio/merged/previous{merged_query}&download=1{prev_pin}"
+                            )
+                            prev_timeline_url = (
+                                f"/api/projects/{project_id}/audio/merged/previous/timeline{merged_query}{prev_pin}"
+                            )
+                            prev_commercial = edition_exports.check_commercial_download_allowed(
+                                project,
+                                language=target_lang,
+                                artifact_kind="previous",
+                                scope=resolved_prev.receipt.scope,
+                                file_sha256=resolved_prev.sha256,
+                                receipt_payload=resolved_prev.receipt.raw_receipt,
+                                file_path=resolved_prev.path,
+                            )
+                            previous_export = {
+                                "available": True,
+                                "language": target_lang,
+                                "language_label": _language_label(target_lang),
+                                "scope": resolved_prev.receipt.scope,
+                                "volume_id": selected_volume,
+                                "scope_label": merged_scope_label,
+                                "filename": resolved_prev.receipt.filename,
+                                "audio_revision": prev_rev,
+                                "url": prev_stream_url,
+                                "stream_url": prev_stream_url,
+                                "download_url": prev_download_url,
+                                "timeline_url": prev_timeline_url,
+                                "sha256": resolved_prev.sha256,
+                                "archived_at": resolved_prev.receipt.archived_at,
+                                "reason": resolved_prev.receipt.reason,
+                                "stale": True,
+                                "must_rebuild": True,
+                                "commercial_eligible": prev_commercial.allowed,
+                                "commercial_reason": (
+                                    "" if prev_commercial.allowed else prev_commercial.message
+                                ),
+                            }
                     merged_audio: dict[str, Any] = {
                         "available": merged_path is not None,
+                        "language": target_lang,
                         "filename": merged_path.name if merged_path is not None else "",
                         "audio_revision": merged_rev,
                         "download_url": (
@@ -3614,6 +4508,7 @@ class WebService:
                         "scope_label": merged_scope_label,
                         "all_scope_available": whole_book is not None,
                         "whole_book": whole_book,
+                        "previous_export": previous_export,
                     }
 
                     chat_cfg = self._chat_config_for(project)
@@ -3635,6 +4530,8 @@ class WebService:
                         active_phase_skip_if_complete=active_phase_skip_if_complete,
                         busy_message=busy_message,
                         expected_audio_fingerprints=expected_audio_fingerprints,
+                        edition_purpose=current_purpose,
+                        commercial_policy=commercial_policy,
                     )
 
                     uncertain_by_chapter: dict[int, dict[str, Any]] = {}
@@ -3665,7 +4562,10 @@ class WebService:
                             for s in translatable
                             if isinstance(s.translation, str) and bool(s.translation.strip()) and not s.stale
                         )
-                        if included and plan.chapter_translated.get(ch.id, False):
+                        is_orig_ch = included and plan.chapter_is_original.get(ch.id, False)
+                        if is_orig_ch:
+                            translation_state = "original"
+                        elif included and plan.chapter_translated.get(ch.id, False):
                             translation_state = "complete"
                         elif included and translated_span_count > 0:
                             translation_state = "partial"
@@ -3705,7 +4605,7 @@ class WebService:
                             resolved_ch = self._resolve_verified_audio_revision(
                                 chapter_audio_path,
                                 run_number=merged_run_number,
-                                base_fingerprint=audio_fp,
+                                base_fingerprint=f"{target_lang}:{audio_fp}",
                                 persisted_digest=ch_digest,
                             )
                             if resolved_ch is None:
@@ -3755,7 +4655,11 @@ class WebService:
                                 "kind": u_item["kind"],
                             }
 
-                        pin = f"run={merged_run_number}&rev={audio_rev}" if audio_rev else f"run={merged_run_number}"
+                        pin = (
+                            f"language={target_lang}&run={merged_run_number}&rev={audio_rev}"
+                            if audio_rev
+                            else f"language={target_lang}&run={merged_run_number}"
+                        )
                         audio_url = (
                             f"/api/projects/{project_id}/chapters/{ch.id}/audio?{pin}"
                             if chapter_audio_path is not None
@@ -3786,7 +4690,11 @@ class WebService:
                                 "word_count": word_count,
                                 "duration_ms": duration_ms,
                                 "analyze_state": "done" if (included and plan.chapter_analyzed.get(ch.id)) else analyze_st,
-                                "translate_state": "done" if (included and plan.chapter_translated.get(ch.id)) else translate_st,
+                                "translate_state": (
+                                    "skipped"
+                                    if is_orig_ch
+                                    else ("done" if (included and plan.chapter_translated.get(ch.id)) else translate_st)
+                                ),
                                 "translation_state": translation_state,
                                 "translated_count": translated_span_count,
                                 "total_span_count": total_span_count,
@@ -3835,6 +4743,46 @@ class WebService:
                         "has_merged_audio": merged_path is not None,
                     }
 
+                    with self._tts_config_lock:
+                        override_pair = self._effective_edition_engine_override_locked(
+                            project, target_lang
+                        )
+                    current_engine_override = override_pair[0] if override_pair is not None else ""
+                    tts_engine_choices, tts_compatible = self._edition_tts_choices(
+                        target_lang,
+                        effective_engine=readiness_report.tts_engine,
+                        current_override=current_engine_override,
+                        purpose=current_purpose,
+                    )
+                    edition_info: dict[str, Any] = {
+                        "language": target_lang,
+                        "language_label": _language_label(target_lang),
+                        "purpose": current_purpose,
+                        "purposes": {
+                            lang: edition_purpose(project, lang)
+                            for lang in CANONICAL_EDITION_LANGUAGES
+                        },
+                        "source_language": source_lang,
+                        "source_language_label": _language_label(source_lang) if source_lang else "",
+                        "source_confirmed": scope_source.source_confirmed,
+                        "source_confirmation_required": scope_source.source_confirmation_required,
+                        "unconfirmed_volume_ids": list(scope_source.unconfirmed_volume_ids),
+                        "mixed_source_languages": scope_source.mixed_source_languages,
+                        "mode": scope_source.mode,
+                        "available_languages": list(CANONICAL_EDITION_LANGUAGES),
+                        "available_purposes": list(SUPPORTED_PURPOSES),
+                        "tts_engine": readiness_report.tts_engine,
+                        "tts_engine_override": current_engine_override,
+                        "tts_engine_choices": tts_engine_choices,
+                        "tts_compatible": tts_compatible,
+                        "rights": commercial_policy,
+                        "rights_state": str(commercial_policy.get("status") or ""),
+                        "rights_message": str(commercial_policy.get("message") or ""),
+                        "commercial_ready": bool(commercial_policy.get("commercial_ready", False)),
+                        "commercial_eligible": bool(commercial_policy.get("eligible", False)),
+                        "previous_export": previous_export,
+                    }
+
                     return {
                         "id": project_id,
                         "title": title,
@@ -3844,6 +4792,7 @@ class WebService:
                         "target_language_label": _language_label(target_lang),
                         "source_language": source_lang,
                         "source_language_label": _language_label(source_lang) if source_lang else "",
+                        "edition": edition_info,
                         "volumes": volume_summaries,
                         "selected_volume_id": selected_volume,
                         "phases": plan.phases,
@@ -3854,6 +4803,7 @@ class WebService:
                         "readiness": serialize_readiness(readiness_report),
                         "chapters": chapter_items,
                         "merged_audio": merged_audio,
+                        "previous_export": previous_export,
                         "audio_folder": audio_folder_info,
                         "job": job_dict,
                         "stats": {
@@ -3875,6 +4825,311 @@ class WebService:
                 status=400,
                 code="project_read_error",
             ) from exc
+
+    # ------------------------------------------------------------------
+    # Multilingual edition & per-volume source language updates
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _materialize_original_chapters(
+        project: Project,
+        chapters: Sequence[Chapter],
+        target_lang: str,
+        *,
+        skip_if_current_audio: bool = False,
+    ) -> int:
+        """Idempotently materialize exact original span text for analyzed original-language chapters (0 AI)."""
+        if not is_supported_edition(target_lang):
+            return 0
+        materialized = 0
+        for ch in chapters:
+            if not ch.included or not ch.text.strip():
+                continue
+            if not is_original_language(
+                source_language_for_volume(project, ch.volume_id),
+                target_lang,
+            ):
+                continue
+            if needs_scene(project, ch.id):
+                continue
+            if skip_if_current_audio:
+                cur_audio = project.db.execute(
+                    "SELECT 1 FROM audio WHERE chapter=? AND version=? AND current=1 LIMIT 1",
+                    (ch.id, target_lang),
+                ).fetchone()
+                if cur_audio is not None:
+                    continue
+            updated = project.materialize_original_translations(ch.id, target_lang)
+            materialized += updated
+            if project.status(ch.id, "translate", target_lang) != "done":
+                with project.script_transaction():
+                    project.db.execute(
+                        "INSERT OR REPLACE INTO chapter_runs VALUES (?,?,?,?)",
+                        (ch.id, "translate", target_lang, "done"),
+                    )
+        return materialized
+
+    @classmethod
+    def _materialize_original_scope(
+        cls,
+        project: Project,
+        target_lang: str,
+        *,
+        volume_id: int | None,
+        chapter_id: int | None,
+    ) -> int:
+        scoped = included_chapters(project.chapters(), volume_id)
+        targets = [c for c in scoped if c.id == chapter_id] if chapter_id is not None else scoped
+        return cls._materialize_original_chapters(project, targets, target_lang)
+
+    def update_project_edition(
+        self,
+        project_id: str,
+        *,
+        language: object,
+        purpose: object = None,
+        source_language: object = None,
+        source_confirmed: object = None,
+        tts_engine: object = _UNSET_EDITION_FIELD,
+        volume_id: int | None = None,
+        use_saved_volume: bool = True,
+        expected_run_number: int | None = None,
+        expected_language: str | None = None,
+        expected_purpose: str | None = None,
+        expected_source_language: str | None = None,
+        expected_tts_engine: str | None = None,
+    ) -> dict[str, Any]:
+        """Update selected edition language, per-edition purpose, per-edition TTS engine, and/or per-volume source language safely."""
+        try:
+            norm_lang = normalize_edition_language(language)
+        except ValueError as exc:
+            raise WebServiceError(
+                t(
+                    "Ngôn ngữ bản xuất bản không hợp lệ hoặc chưa hỗ trợ (chỉ hỗ trợ 'vi', 'en' hoặc 'zh')."
+                ),
+                status=400,
+                code="invalid_language",
+            ) from exc
+
+        norm_purpose: str | None = None
+        if purpose is not None:
+            try:
+                norm_purpose = normalize_purpose(purpose)
+            except ValueError as exc:
+                raise WebServiceError(
+                    t("Mục đích sử dụng phải là 'personal' hoặc 'commercial'."),
+                    status=400,
+                    code="invalid_purpose",
+                ) from exc
+
+        norm_source: str | None = None
+        if source_language is not None:
+            try:
+                norm_source = normalize_source_language(source_language)
+            except ValueError as exc:
+                raise WebServiceError(
+                    t("Ngôn ngữ gốc của tập không hợp lệ."),
+                    status=400,
+                    code="invalid_source_language",
+                ) from exc
+
+        if source_confirmed is not None and not isinstance(source_confirmed, bool):
+            raise WebServiceError(
+                t("Trạng thái xác nhận ngôn ngữ gốc (source_confirmed) phải là giá trị boolean."),
+                status=400,
+                code="invalid_source_confirmed",
+            )
+        if source_confirmed is False and norm_source is not None:
+            raise WebServiceError(
+                t("Không thể gửi source_confirmed=false cùng với mã ngôn ngữ gốc cụ thể."),
+                status=400,
+                code="invalid_source_confirmed",
+            )
+
+        update_tts_engine = tts_engine is not _UNSET_EDITION_FIELD
+        norm_tts_engine: str = ""
+        if update_tts_engine:
+            if tts_engine is None:
+                norm_tts_engine = ""
+            elif not isinstance(tts_engine, str):
+                raise WebServiceError(
+                    t("Bộ đọc TTS chỉ chấp nhận 'vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic'."),
+                    status=400,
+                    code="invalid_engine",
+                )
+            else:
+                cleaned_eng = tts_engine.strip().lower()
+                if not cleaned_eng or cleaned_eng == "auto":
+                    norm_tts_engine = ""
+                elif cleaned_eng not in _supported_tts_engines():
+                    raise WebServiceError(
+                        t("Bộ đọc TTS chỉ chấp nhận 'vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic'."),
+                        status=400,
+                        code="invalid_engine",
+                    )
+                else:
+                    with self._tts_config_lock:
+                        eng_status = self._engine_edition_status_locked(cleaned_eng, norm_lang)
+                    if not eng_status["compatible"]:
+                        raise WebServiceError(
+                            t(
+                                "Bộ đọc '{engine}' không hỗ trợ ngôn ngữ bản '{language}'.",
+                                engine=cleaned_eng,
+                                language=norm_lang,
+                            ),
+                            status=400,
+                            code="incompatible_tts_engine",
+                            details={"engine": cleaned_eng, "language": norm_lang},
+                        )
+                    norm_tts_engine = cleaned_eng
+
+        validated_run = _validate_optional_expected_run(expected_run_number)
+        validated_expected_lang = _validate_optional_expected_language(expected_language)
+        validated_expected_purpose = _validate_optional_expected_purpose(expected_purpose)
+        validated_expected_source = _parse_optional_expected_source(
+            {"expected_source_language": expected_source_language}
+            if expected_source_language is not None
+            else {}
+        )
+        validated_expected_tts = _parse_optional_expected_tts_engine(
+            {"expected_tts_engine": expected_tts_engine}
+            if expected_tts_engine is not None
+            else {}
+        )
+
+        root = self._resolve_project_root(project_id)
+        with self._exclusive_write(project_id):
+            project = self._open_writable_project(root)
+            try:
+                active_run_number = (
+                    _assert_expected_run(project, validated_run)
+                    if validated_run is not None
+                    else _writable_active_run_number(project)
+                )
+                current_lang = (
+                    _assert_expected_language(
+                        project,
+                        validated_expected_lang,
+                        active_run_number=active_run_number,
+                    )
+                    if validated_expected_lang is not None
+                    else selected_edition_language(project)
+                )
+                if validated_expected_purpose is not None:
+                    _assert_expected_purpose(
+                        project,
+                        current_lang,
+                        validated_expected_purpose,
+                        active_run_number=active_run_number,
+                    )
+                volumes = project.volumes()
+                valid_ids = {v.id for v in volumes}
+                if volume_id is not None and volume_id not in valid_ids:
+                    raise WebServiceError(
+                        t("Tập đã chọn không tồn tại trong dự án."),
+                        status=400,
+                        code="invalid_volume",
+                    )
+
+                if validated_expected_source is not None:
+                    check_vol = (
+                        volume_id
+                        if volume_id is not None
+                        else (volumes[0].id if len(volumes) == 1 else None)
+                    )
+                    actual_source = source_language_for_volume(project, check_vol)
+                    if actual_source != validated_expected_source:
+                        raise WebServiceError(
+                            t("Ngôn ngữ gốc của tập đã thay đổi ở tab khác. Hãy tải lại dự án trước khi thao tác."),
+                            status=409,
+                            code="stale_edition",
+                            details={
+                                "active_run_number": active_run_number,
+                                "actual_source_language": actual_source,
+                                "expected_source_language": validated_expected_source,
+                            },
+                        )
+
+                if validated_expected_tts is not None:
+                    with self._tts_config_lock:
+                        cur_override_pair = self._effective_edition_engine_override_locked(
+                            project, current_lang
+                        )
+                    cur_override = cur_override_pair[0] if cur_override_pair is not None else ""
+                    actual_eff_engine = self.resolve_edition_tts(current_lang, project=project)[0]
+                    matches_expected = (
+                        (validated_expected_tts == "" and cur_override == "")
+                        or (validated_expected_tts != "" and (
+                            cur_override == validated_expected_tts
+                            or actual_eff_engine == validated_expected_tts
+                        ))
+                    )
+                    if not matches_expected:
+                        raise WebServiceError(
+                            t("Bộ đọc TTS của bản này đã thay đổi ở tab khác. Hãy tải lại dự án trước khi thao tác."),
+                            status=409,
+                            code="stale_edition",
+                            details={
+                                "active_run_number": active_run_number,
+                                "actual_tts_engine": actual_eff_engine,
+                                "actual_tts_engine_override": cur_override,
+                                "expected_tts_engine": validated_expected_tts,
+                            },
+                        )
+
+                target_source_vol: int | None = None
+                if norm_source is not None:
+                    if volume_id is not None:
+                        target_source_vol = volume_id
+                    elif len(volumes) == 1:
+                        target_source_vol = volumes[0].id
+                    else:
+                        raise WebServiceError(
+                            t(
+                                "Dự án có nhiều tập; cần chỉ định mã tập (volume_id) khi cập nhật ngôn ngữ gốc."
+                            ),
+                            status=400,
+                            code="invalid_volume",
+                        )
+
+                with project.script_transaction():
+                    set_selected_edition_language(project, norm_lang)
+                    if norm_purpose is not None:
+                        set_edition_purpose(project, norm_lang, norm_purpose)
+                    if update_tts_engine:
+                        set_edition_tts_engine_override(
+                            project,
+                            norm_lang,
+                            norm_tts_engine,
+                            allow_catalog_override=True,
+                        )
+                    if target_source_vol is not None and norm_source is not None:
+                        record_volume_source_language(
+                            project,
+                            target_source_vol,
+                            norm_source,
+                            origin="manual",
+                        )
+                    if not project.setting("quick_import_state"):
+                        project.set_setting("quick_import_state", "ready")
+
+                self._materialize_original_chapters(
+                    project,
+                    project.chapters(),
+                    norm_lang,
+                    skip_if_current_audio=True,
+                )
+
+                with self._lock:
+                    self._invalidate_project_uncertain_tokens_locked(project_id)
+            finally:
+                project.close()
+
+        return self.get_project_detail(
+            project_id,
+            volume_id=volume_id,
+            use_saved_volume=use_saved_volume,
+        )
 
     # ------------------------------------------------------------------
     # Project creation & volume import
@@ -3906,6 +5161,12 @@ class WebService:
                 code="invalid_story_file",
             ) from exc
 
+        reliable_source = (
+            reliable_epub_source_language(raw_source)
+            if temp_path.suffix.lower() == ".epub"
+            else None
+        )
+
         project = project_library.create_named(self.library_dir, display_name)
         project_root = project.root
         project_id = project_root.name
@@ -3914,17 +5175,24 @@ class WebService:
             for key, value in defaults.quick_initial_settings().items():
                 if value and not project.setting(key):
                     project.set_setting(key, value)
-            project.append_volume(temp_path, drafts)
-            if raw_source and not project.setting("source_language"):
-                try:
-                    code = language_code(raw_source)
-                except ValueError:
-                    pass
-                else:
-                    project.set_setting("source_language", code)
+            volume_id = project.append_volume(temp_path, drafts)
+            if reliable_source is not None:
+                record_volume_source_language(
+                    project,
+                    volume_id,
+                    reliable_source,
+                    origin="epub_metadata",
+                )
+            else:
+                record_volume_source_language(
+                    project,
+                    volume_id,
+                    None,
+                    origin="unknown",
+                )
             if not project.setting("target_language"):
                 project.set_setting("target_language", TARGET)
-            if project.setting("target_language") == TARGET:
+            if is_supported_edition(selected_edition_language(project)):
                 project.set_setting("quick_import_state", "ready")
         except BaseException as exc:
             project.close()
@@ -3948,10 +5216,12 @@ class WebService:
         temp_path: Path,
         *,
         expected_run_number: int | None = None,
+        expected_language: str | None = None,
     ) -> dict[str, Any]:
         """Append a new EPUB/PDF volume to an existing local project."""
         sanitize_upload_filename(original_filename)
         validated_run = _validate_optional_expected_run(expected_run_number)
+        validated_lang = _validate_optional_expected_language(expected_language)
         root = self._resolve_project_root(project_id)
         try:
             if temp_path.suffix.lower() == ".epub":
@@ -3965,34 +5235,56 @@ class WebService:
                 code="invalid_story_file",
             ) from exc
 
+        reliable_source = (
+            reliable_epub_source_language(raw_source)
+            if temp_path.suffix.lower() == ".epub"
+            else None
+        )
+
         with self._exclusive_write(project_id):
             project = self._open_writable_project(root)
             try:
-                if validated_run is not None:
+                active_run_number = (
                     _assert_expected_run(project, validated_run)
+                    if validated_run is not None
+                    else _writable_active_run_number(project)
+                )
+                if validated_lang is not None:
+                    _assert_expected_language(
+                        project,
+                        validated_lang,
+                        active_run_number=active_run_number,
+                    )
                 first = not project.volumes()
                 volume_id = project.append_volume(
                     temp_path,
                     drafts,
                     select_quick_volume=not first,
                 )
-                if first:
-                    defaults = MachineDefaults(self.machine)
-                    with project.script_transaction():
+                with project.script_transaction():
+                    if first:
+                        defaults = MachineDefaults(self.machine)
                         for key, value in defaults.quick_initial_settings().items():
                             if value and not project.setting(key):
                                 project.set_setting(key, value)
-                        if raw_source and not project.setting("source_language"):
-                            try:
-                                code = language_code(raw_source)
-                            except ValueError:
-                                pass
-                            else:
-                                project.set_setting("source_language", code)
                         if not project.setting("target_language"):
                             project.set_setting("target_language", TARGET)
-                        if project.setting("target_language") == TARGET:
+                        if is_supported_edition(selected_edition_language(project)):
                             project.set_setting("quick_import_state", "ready")
+                    if reliable_source is not None:
+                        record_volume_source_language(
+                            project,
+                            volume_id,
+                            reliable_source,
+                            origin="epub_metadata",
+                        )
+                    else:
+                        record_volume_source_language(
+                            project,
+                            volume_id,
+                            None,
+                            origin="unknown",
+                        )
             except WebServiceError:
                 raise
             except (ValueError, sqlite3.Error, OSError) as exc:
@@ -4019,6 +5311,8 @@ class WebService:
         use_saved_volume: bool = True,
         expected_run_number: int | None = None,
         expected_model: str | None = None,
+        expected_language: str | None = None,
+        expected_purpose: str | None = None,
         scope_revision: str | None = None,
     ) -> dict[str, Any]:
         root = self._resolve_project_root(project_id)
@@ -4031,6 +5325,8 @@ class WebService:
                 code="invalid_endpoint",
             ) from exc
         normalized_model = normalize_expected_model(expected_model)
+        validated_lang = _validate_optional_expected_language(expected_language)
+        validated_purpose = _validate_optional_expected_purpose(expected_purpose)
 
         with self._exclusive_write(project_id):
             project = self._open_writable_project(root)
@@ -4040,6 +5336,25 @@ class WebService:
                     if expected_run_number is not None
                     else _writable_active_run_number(project)
                 )
+                target_lang = (
+                    _assert_expected_language(
+                        project,
+                        validated_lang,
+                        active_run_number=active_run_number,
+                    )
+                    if validated_lang is not None
+                    else selected_edition_language(project)
+                )
+                current_purpose = (
+                    _assert_expected_purpose(
+                        project,
+                        target_lang,
+                        validated_purpose,
+                        active_run_number=active_run_number,
+                    )
+                    if validated_purpose is not None
+                    else edition_purpose(project, target_lang)
+                )
                 selected_volume = resolve_selected_volume(
                     project,
                     volume_id,
@@ -4047,19 +5362,36 @@ class WebService:
                 )
 
                 if scope_revision is not None:
-                    target_lang = project.setting("target_language", TARGET) or TARGET
                     all_chapters = project.chapters()
                     eff_settings = self._effective_project_settings(project)
-                    readiness_report = evaluate_web_readiness(
+                    readiness_report = self.evaluate_edition_readiness(
                         eff_settings,
-                        self.machine,
-                        self._installed_tts_fn,
-                        omni_voice_dir=self.omni_voice_dir,
-                        which_fn=self._which_fn,
+                        target_lang,
+                        project=project,
+                        purpose=current_purpose,
                     )
-                    tts_identity, catalog_loaded, base_voice_ids = self._read_tts_catalog_hint(target_lang)
+                    commercial_policy = self._evaluate_edition_commercial_policy(
+                        project,
+                        target_lang=target_lang,
+                        purpose=current_purpose,
+                        engine=readiness_report.tts_engine,
+                        volume_id=selected_volume,
+                    )
+                    tts_snapshot = self._read_tts_catalog_snapshot(target_lang, project=project)
+                    tts_identity = tts_snapshot.identity
+                    catalog_loaded = tts_snapshot.catalog_loaded
+                    base_voice_ids = set(tts_snapshot.base_voice_ids)
+                    scoped_included = included_chapters(all_chapters, selected_volume)
+                    expected_audio_fingerprints = self._compute_expected_audio_fingerprints(
+                        project, scoped_included, target_lang, tts_snapshot
+                    )
                     merged_path = self._resolve_current_merged_audio(
-                        project, all_chapters, selected_volume, target_lang
+                        project,
+                        all_chapters,
+                        selected_volume,
+                        target_lang,
+                        expected_fingerprints=expected_audio_fingerprints,
+                        _fingerprints_supplied=True,
                     )
                     plan = evaluate_pipeline_plan(
                         project,
@@ -4075,6 +5407,9 @@ class WebService:
                         catalog_loaded=catalog_loaded,
                         catalog_base_voice_ids=base_voice_ids,
                         merged_audio_available=merged_path is not None,
+                        expected_audio_fingerprints=expected_audio_fingerprints,
+                        edition_purpose=current_purpose,
+                        commercial_policy=commercial_policy,
                     )
                     if plan.scope_revision != scope_revision:
                         raise WebServiceError(
@@ -4194,6 +5529,7 @@ class WebService:
         model: str,
         phase: str,
         items: list[dict[str, Any]],
+        target_language: str = DEFAULT_EDITION_LANGUAGE,
     ) -> str:
         work_keys = frozenset(
             (int(item["chapter_id"]), str(item["kind"]), str(item["version"]), int(item["unit"]))
@@ -4215,6 +5551,7 @@ class WebService:
             work_keys=work_keys,
             allow_voice_retry=allow_voice,
             created_at=monotonic(),
+            target_language=target_language,
         )
         with self._lock:
             self._invalidate_project_uncertain_tokens_locked(project_id)
@@ -4231,6 +5568,7 @@ class WebService:
         endpoint: str,
         model: str,
         items: list[dict[str, Any]],
+        target_language: str = DEFAULT_EDITION_LANGUAGE,
     ) -> tuple[set[tuple[int, str, str, int]], bool]:
         """Consume a one-use retry token immediately; verify frozen snapshot and exact uncertain units."""
         with self._lock:
@@ -4246,6 +5584,7 @@ class WebService:
         actual_sig = self._uncertain_items_signature(items)
         if (
             entry.active_run_number != active_run_number
+            or entry.target_language != target_language
             or entry.scope_revision != scope_revision
             or entry.endpoint != endpoint
             or entry.model != model
@@ -4260,6 +5599,7 @@ class WebService:
                 code="invalid_retry_token",
                 details={
                     "active_run_number": active_run_number,
+                    "target_language": target_language,
                     "scope_revision": scope_revision,
                     "endpoint": endpoint,
                     "model": model,
@@ -4276,6 +5616,8 @@ class WebService:
         volume_id: int | None = None,
         chapter_id: int | None = None,
         expected_run_number: int | None = None,
+        expected_language: str | None = None,
+        expected_purpose: str | None = None,
         scope_revision: str | None = None,
         expected_endpoint: str | None = None,
         expected_model: str | None = None,
@@ -4335,6 +5677,8 @@ class WebService:
                     code="invalid_chapter_scope",
                 )
         validated_expected_run = _validate_optional_expected_run(expected_run_number)
+        validated_expected_lang = _validate_optional_expected_language(expected_language)
+        validated_expected_purpose = _validate_optional_expected_purpose(expected_purpose)
         normalized_expected_endpoint = normalize_expected_endpoint(expected_endpoint)
         normalized_expected_model = normalize_expected_model(expected_model)
         clean_scope_rev = scope_revision.strip() if isinstance(scope_revision, str) and scope_revision.strip() else None
@@ -4361,13 +5705,39 @@ class WebService:
                 if validated_expected_run is not None
                 else _writable_active_run_number(owner)
             )
-            target_lang = owner.setting("target_language", TARGET) or TARGET
-            if target_lang != TARGET:
+            target_lang = (
+                _assert_expected_language(
+                    owner,
+                    validated_expected_lang,
+                    active_run_number=active_run_number,
+                )
+                if validated_expected_lang is not None
+                else selected_edition_language(owner)
+            )
+            if not is_supported_edition(target_lang):
+                unsupported_msg = (
+                    f"Web Studio currently supports Vietnamese (vi), English (en), and Chinese (zh) as target languages; '{target_lang}' is not supported yet."
+                    if current_locale() == "en"
+                    else t(
+                        "Studio web hiện chỉ hỗ trợ ngôn ngữ đích tiếng Việt (vi), tiếng Anh (en) và tiếng Trung (zh), chưa hỗ trợ '{target_lang}'.",
+                        target_lang=target_lang,
+                    )
+                )
                 raise WebServiceError(
-                    t("Studio web hiện chỉ hỗ trợ ngôn ngữ đích tiếng Việt (vi)."),
+                    unsupported_msg,
                     status=400,
                     code="unsupported_language",
                 )
+            current_purpose = (
+                _assert_expected_purpose(
+                    owner,
+                    target_lang,
+                    validated_expected_purpose,
+                    active_run_number=active_run_number,
+                )
+                if validated_expected_purpose is not None
+                else edition_purpose(owner, target_lang)
+            )
 
             volumes = owner.volumes()
             valid_volume_ids = {v.id for v in volumes}
@@ -4396,15 +5766,21 @@ class WebService:
                     )
 
             effective_settings = self._effective_project_settings(owner)
-            readiness_report = evaluate_web_readiness(
+            readiness_report = self.evaluate_edition_readiness(
                 effective_settings,
-                self.machine,
-                self._installed_tts_fn,
-                omni_voice_dir=self.omni_voice_dir,
-                which_fn=self._which_fn,
+                target_lang,
+                project=owner,
+                purpose=current_purpose,
+            )
+            commercial_policy = self._evaluate_edition_commercial_policy(
+                owner,
+                target_lang=target_lang,
+                purpose=current_purpose,
+                engine=readiness_report.tts_engine,
+                volume_id=volume_id,
             )
             cur_cfg = self._chat_config_for(owner)
-            tts_snapshot = self._read_tts_catalog_snapshot(target_lang)
+            tts_snapshot = self._read_tts_catalog_snapshot(target_lang, project=owner)
             tts_identity = tts_snapshot.identity
             catalog_loaded = tts_snapshot.catalog_loaded
             base_voice_ids = set(tts_snapshot.base_voice_ids)
@@ -4437,6 +5813,8 @@ class WebService:
                 merged_audio_available=merged_path is not None,
                 voice_strategy=clean_strategy,
                 expected_audio_fingerprints=expected_audio_fingerprints,
+                edition_purpose=current_purpose,
+                commercial_policy=commercial_policy,
             )
 
             if clean_scope_rev is not None and plan.scope_revision != clean_scope_rev:
@@ -4453,6 +5831,14 @@ class WebService:
 
             # Determine exact target chapters and phases to execute
             target_chapters = [target_chapter] if target_chapter is not None else scoped
+            target_all_original = all(plan.chapter_is_original.get(c.id, False) for c in target_chapters)
+            target_unconfirmed_vols = sorted(
+                {
+                    c.volume_id
+                    for c in target_chapters
+                    if volume_source_info(owner, c.volume_id).needs_confirmation
+                }
+            )
             ch_has_dialogue_issue = (
                 target_chapter.id in plan.dialogue_issues_by_chapter
                 if target_chapter is not None
@@ -4471,6 +5857,8 @@ class WebService:
                 if pid == "analyze":
                     return plan.chapter_analyzed.get(cid, False) and not ch_has_dialogue_issue
                 if pid == "translate":
+                    if plan.chapter_is_original.get(cid, False):
+                        return True
                     return (
                         plan.chapter_analyzed.get(cid, False)
                         and plan.chapter_translated.get(cid, False)
@@ -4493,13 +5881,21 @@ class WebService:
                     )
                 if pid == "synthesize_audio":
                     return (
-                        plan.chapter_translated.get(cid, False)
+                        plan.chapter_analyzed.get(cid, False)
+                        and plan.chapter_translated.get(cid, False)
                         and plan.chapter_audio_ready.get(cid, False)
                     )
                 return plan.phase_control("merge_export")["state"] == "done"
 
             if clean_mode == "single":
                 assert clean_phase is not None
+                if clean_phase == "translate" and target_all_original and rerun:
+                    raise WebServiceError(
+                        t("Bản ngôn ngữ này đang ở chế độ đọc nguyên tác nên không cần dịch."),
+                        status=409,
+                        code="original_language_no_translation",
+                        details={"phase": "translate", "language": target_lang, "mode": "original"},
+                    )
                 if not rerun and _is_phase_done_for_target(clean_phase) and not (
                     clean_phase == "analyze" and repair_speakers and ch_has_dialogue_issue
                 ):
@@ -4532,6 +5928,23 @@ class WebService:
                         self._write_busy_keys.discard(project_key)
                     detail = self.get_project_detail(project_id, volume_id=volume_id, use_saved_volume=False)
                     return 200, {**detail, "status": "already_complete", "phase": None}
+
+            # Unknown new volume must confirm source language before any costly work.
+            if target_unconfirmed_vols:
+                raise WebServiceError(
+                    t(
+                        "Chưa xác nhận ngôn ngữ gốc cho tập mới tải lên. "
+                        "Hãy chọn và xác nhận ngôn ngữ gốc trước khi chạy."
+                    ),
+                    status=409,
+                    code="source_language_required",
+                    details={
+                        "volume_ids": target_unconfirmed_vols,
+                        "unconfirmed_volume_ids": target_unconfirmed_vols,
+                        "target_language": target_lang,
+                        "active_run_number": active_run_number,
+                    },
+                )
 
             # Check dialogue SYS_NARRATOR blocker (unless explicitly repairing speakers or rerunning analyze)
             if ch_has_dialogue_issue and not ((repair_speakers or rerun) and "analyze" in phases_to_run):
@@ -4578,6 +5991,13 @@ class WebService:
                             details={"phase": clean_phase},
                         )
                 if clean_phase == "synthesize_audio":
+                    if not _is_phase_done_for_target("analyze"):
+                        raise WebServiceError(
+                            t("Cần hoàn tất bước 1. Phân tích trước khi tạo audio."),
+                            status=409,
+                            code="prerequisite_incomplete",
+                            details={"phase": clean_phase, "required_phase": "analyze"},
+                        )
                     if not _is_phase_done_for_target("translate"):
                         raise WebServiceError(
                             t("Cần hoàn tất bước 2. Dịch trước khi tạo audio."),
@@ -4608,6 +6028,32 @@ class WebService:
                             details={"phase": clean_phase, "required_phase": "synthesize_audio"},
                         )
 
+            # Commercial policy blocks audio/voice/export phases ONLY; analyze & translate stay independent.
+            if current_purpose == "commercial":
+                blocked_commercial = (
+                    ("assign_voices" in phases_to_run and commercial_policy.get("engine_eligible") is False)
+                    or ("synthesize_audio" in phases_to_run and commercial_policy.get("audio_allowed") is False)
+                    or ("merge_export" in phases_to_run and commercial_policy.get("export_allowed") is False)
+                )
+                if blocked_commercial:
+                    raise WebServiceError(
+                        str(
+                            commercial_policy.get("message")
+                            or t(
+                                "Bản Để bán yêu cầu bộ đọc và tất cả giọng trong MP3 đã được xác minh quyền thương mại. "
+                                "Bạn vẫn có thể Phân tích và Dịch trước."
+                            )
+                        ),
+                        status=409,
+                        code=str(commercial_policy.get("code") or "commercial_rights_unverified"),
+                        details={
+                            "purpose": "commercial",
+                            "language": target_lang,
+                            "engine": readiness_report.tts_engine,
+                            "rights": commercial_policy,
+                        },
+                    )
+
             assign_voices_needs_ai = False
             if "assign_voices" in phases_to_run and clean_strategy == "ai":
                 if "analyze" in phases_to_run or not is_series:
@@ -4630,7 +6076,7 @@ class WebService:
             # Determine minimal dependencies needed by phases_to_run
             need_ai = (
                 "analyze" in phases_to_run
-                or "translate" in phases_to_run
+                or ("translate" in phases_to_run and not target_all_original)
                 or assign_voices_needs_ai
             )
             need_tts = "assign_voices" in phases_to_run or "synthesize_audio" in phases_to_run
@@ -4662,6 +6108,10 @@ class WebService:
                 relevant_uncertain = [
                     item for item in relevant_uncertain if item.get("phase") != "assign_voices"
                 ]
+            if target_all_original:
+                relevant_uncertain = [
+                    item for item in relevant_uncertain if item.get("phase") != "translate"
+                ]
             retry_work_keys: set[tuple[int, str, str, int]] = set()
             allow_voice_retry = False
             ep_str = cur_cfg.base_url if cur_cfg is not None else ""
@@ -4676,6 +6126,7 @@ class WebService:
                         model=model_str,
                         phase=clean_phase or phases_to_run[0],
                         items=relevant_uncertain,
+                        target_language=target_lang,
                     )
                     raise WebServiceError(
                         t(
@@ -4690,6 +6141,8 @@ class WebService:
                             "items": relevant_uncertain,
                             "retry_token": token_str,
                             "active_run_number": active_run_number,
+                            "target_language": target_lang,
+                            "language": target_lang,
                             "scope_revision": plan.scope_revision,
                             "endpoint": ep_str,
                             "model": model_str,
@@ -4703,6 +6156,7 @@ class WebService:
                     endpoint=ep_str,
                     model=model_str,
                     items=relevant_uncertain,
+                    target_language=target_lang,
                 )
             elif clean_retry_token is not None:
                 self._consume_uncertain_token(
@@ -4713,6 +6167,7 @@ class WebService:
                     endpoint=ep_str,
                     model=model_str,
                     items=[],
+                    target_language=target_lang,
                 )
                 raise WebServiceError(
                     t("Mã xác nhận gửi lại (retry_token) không hợp lệ, đã được sử dụng hoặc đã hết hạn."),
@@ -4742,10 +6197,10 @@ class WebService:
             tts_cfg: TtsConfig | None = None
             if need_tts:
                 try:
-                    tts_cfg = resolve_tts_config(
-                        self.machine,
-                        self._installed_tts_fn,
-                        omni_voice_dir=self.omni_voice_dir,
+                    tts_cfg = self.resolve_edition_tts_config(
+                        target_lang,
+                        project=owner,
+                        purpose=current_purpose,
                     )
                 except ValueError as exc:
                     raise WebServiceError(
@@ -4803,6 +6258,9 @@ class WebService:
                             "endpoint": chat_cfg.base_url,
                             "model": chat_cfg.model,
                             "active_run_number": active_run_number,
+                            "target_language": target_lang,
+                            "language": target_lang,
+                            "purpose": current_purpose,
                             "scope_revision": plan.scope_revision,
                             "volume_id": volume_id,
                             "chapter_id": chapter_id,
@@ -4823,6 +6281,7 @@ class WebService:
             if len(volumes) > 1 and target_chapter is None:
                 owner.set_setting("quick_run_volume", "" if volume_id is None else str(volume_id))
 
+            scope_source = scope_source_summary(owner, volumes, volume_id, target_lang)
             now_iso = _utc_now_iso()
             job = _ProjectJob(
                 project_id=project_id,
@@ -4833,6 +6292,8 @@ class WebService:
                 volume_id=volume_id,
                 chapter_id=chapter_id,
                 run_number=active_run_number,
+                target_language=target_lang,
+                purpose=current_purpose,
                 voice_strategy=clean_strategy,
                 tts_engine=tts_cfg.engine if tts_cfg is not None else "",
                 progress_done=0,
@@ -4852,11 +6313,16 @@ class WebService:
                 "rerun": rerun,
                 "volume_id": volume_id,
                 "chapter_id": chapter_id,
+                "target_language": target_lang,
+                "version": target_lang,
+                "purpose": current_purpose,
+                "source_language": scope_source.source_language,
+                "edition_mode": scope_source.mode,
                 "voice_strategy": clean_strategy,
                 "repair_speakers": repair_speakers,
                 "endpoint": chat_cfg.base_url if chat_cfg is not None else "",
                 "model": chat_cfg.model if chat_cfg is not None else "",
-                "tts_engine": tts_cfg.engine if tts_cfg is not None else "",
+                "tts_engine": tts_cfg.engine if tts_cfg is not None else readiness_report.tts_engine,
             }
             owner.save_studio_job(
                 job_id=job.job_id,
@@ -4874,6 +6340,7 @@ class WebService:
                     root,
                     phases_to_run,
                     intent_snapshot,
+                    target_lang,
                     tts_cfg,
                     chat_cfg,
                     api_key_snapshot,
@@ -4911,6 +6378,7 @@ class WebService:
         root: Path,
         phases_to_run: list[str],
         intent_snapshot: dict[str, Any],
+        target_lang: str,
         tts_cfg: TtsConfig | None,
         chat_cfg: ChatConfig | None,
         api_key_snapshot: str,
@@ -5003,6 +6471,8 @@ class WebService:
                         "volume_id": volume_id,
                         "chapter_id": chapter_id,
                     }
+                    if _accepts_kwarg(self._analyze_fn, "version"):
+                        kwargs["version"] = target_lang
                     if repair_speakers and _accepts_kwarg(self._analyze_fn, "repair_speakers"):
                         kwargs["repair_speakers"] = True
                     if rerun:
@@ -5012,41 +6482,91 @@ class WebService:
                             kwargs["restart"] = True
                     self._analyze_fn(worker, chat, emit, is_paused, **kwargs)
                     remaining_work_retry = False
+                    self._materialize_original_scope(
+                        worker,
+                        target_lang,
+                        volume_id=volume_id,
+                        chapter_id=chapter_id,
+                    )
                     if chapter_id is not None:
                         with self._lock:
                             if chapter_id not in job.changed_chapter_ids:
                                 job.changed_chapter_ids.append(chapter_id)
 
                 elif pid == "translate":
-                    emit_localized(
-                        LocalizedText(
-                            "2. Dịch · Đang chạy lại dịch kịch bản tiếng Việt (giữ nguyên các đoạn đã sửa tay)…"
-                            if rerun
-                            else "2. Dịch · Đang dịch kịch bản tiếng Việt trên các phân đoạn đã lưu…"
-                        )
-                    )
-                    trans_kwargs: dict[str, Any] = {
-                        "retry_uncertain": remaining_work_retry,
-                        "volume_id": volume_id,
-                        "chapter_id": chapter_id,
-                    }
-                    if rerun:
-                        if _accepts_kwarg(self._translate_fn, "rerun"):
-                            trans_kwargs["rerun"] = True
-                        elif _accepts_kwarg(self._translate_fn, "restart"):
-                            trans_kwargs["restart"] = True
-                    self._translate_fn(
+                    self._materialize_original_scope(
                         worker,
-                        chat,
-                        emit,
-                        is_paused,
-                        **trans_kwargs,
+                        target_lang,
+                        volume_id=volume_id,
+                        chapter_id=chapter_id,
                     )
-                    remaining_work_retry = False
+                    worker_scoped = included_chapters(worker.chapters(), volume_id)
                     if chapter_id is not None:
-                        with self._lock:
-                            if chapter_id not in job.changed_chapter_ids:
-                                job.changed_chapter_ids.append(chapter_id)
+                        worker_targets = [c for c in worker_scoped if c.id == chapter_id]
+                    else:
+                        worker_targets = worker_scoped
+                    foreign_vols = sorted(
+                        {
+                            c.volume_id
+                            for c in worker_targets
+                            if not is_original_language(
+                                source_language_for_volume(worker, c.volume_id),
+                                target_lang,
+                            )
+                        }
+                    )
+                    all_target_vols = sorted({c.volume_id for c in worker_targets})
+                    if not foreign_vols:
+                        emit_localized(
+                            LocalizedText(
+                                "2. Dịch · Bỏ qua bước dịch vì đang đọc nguyên tác."
+                            )
+                        )
+                        remaining_work_retry = False
+                    else:
+                        emit_localized(
+                            LocalizedText(
+                                "2. Dịch · Đang chạy lại dịch kịch bản (giữ nguyên các đoạn đã sửa tay)…"
+                                if rerun
+                                else "2. Dịch · Đang dịch kịch bản trên các phân đoạn đã lưu…"
+                            )
+                        )
+                        is_mixed_volumes = (
+                            chapter_id is None
+                            and volume_id is None
+                            and len(foreign_vols) < len(all_target_vols)
+                        )
+                        vol_dispatch: list[int | None] = (
+                            [int(vid) for vid in foreign_vols] if is_mixed_volumes else [volume_id]
+                        )
+                        for dispatch_vol in vol_dispatch:
+                            if is_paused():
+                                paused_before_or_after = ("before", pid)
+                                raise PausedError(f"Đã tạm dừng trước bước {PHASE_LABELS[pid]}.")
+                            trans_kwargs: dict[str, Any] = {
+                                "retry_uncertain": remaining_work_retry,
+                                "volume_id": dispatch_vol,
+                                "chapter_id": chapter_id,
+                            }
+                            if _accepts_kwarg(self._translate_fn, "version"):
+                                trans_kwargs["version"] = target_lang
+                            if rerun:
+                                if _accepts_kwarg(self._translate_fn, "rerun"):
+                                    trans_kwargs["rerun"] = True
+                                elif _accepts_kwarg(self._translate_fn, "restart"):
+                                    trans_kwargs["restart"] = True
+                            self._translate_fn(
+                                worker,
+                                chat,
+                                emit,
+                                is_paused,
+                                **trans_kwargs,
+                            )
+                            remaining_work_retry = False
+                        if chapter_id is not None:
+                            with self._lock:
+                                if chapter_id not in job.changed_chapter_ids:
+                                    job.changed_chapter_ids.append(chapter_id)
 
                 elif pid == "assign_voices":
                     worker_is_series = len(worker.volumes()) > 1
@@ -5069,6 +6589,8 @@ class WebService:
                         "chapter_id": chapter_id,
                         "voice_cache_path": self.voice_cache_path,
                     }
+                    if _accepts_kwarg(self._assign_voices_fn, "version"):
+                        assign_kwargs["version"] = target_lang
                     if rerun and _accepts_kwarg(self._assign_voices_fn, "rerun"):
                         assign_kwargs["rerun"] = True
                     self._assign_voices_fn(
@@ -5083,6 +6605,12 @@ class WebService:
                 elif pid == "synthesize_audio":
                     if self._which_fn("ffmpeg") is None:
                         raise ValueError("Không tìm thấy FFmpeg trong PATH. Cài FFmpeg có libmp3lame.")
+                    self._materialize_original_scope(
+                        worker,
+                        target_lang,
+                        volume_id=volume_id,
+                        chapter_id=chapter_id,
+                    )
                     emit_localized(
                         LocalizedText(
                             "4. Tạo audio · Đang tạo lại MP3 từng chương trên máy…"
@@ -5101,6 +6629,8 @@ class WebService:
                         "volume_id": volume_id,
                         "chapter_id": chapter_id,
                     }
+                    if _accepts_kwarg(self._synthesize_fn, "version"):
+                        synth_kwargs["version"] = target_lang
                     if _accepts_kwarg(self._synthesize_fn, "on_chapter_done"):
                         synth_kwargs["on_chapter_done"] = on_chapter_done
                     if rerun:
@@ -5134,6 +6664,8 @@ class WebService:
                     merge_kwargs: dict[str, Any] = {
                         "volume_id": volume_id,
                     }
+                    if _accepts_kwarg(self._merge_fn, "version"):
+                        merge_kwargs["version"] = target_lang
                     if rerun:
                         if _accepts_kwarg(self._merge_fn, "rerun"):
                             merge_kwargs["rerun"] = True
@@ -5838,6 +7370,85 @@ class WebService:
     def _audio_identity_fingerprint(base_fingerprint: str, content_digest: str) -> str:
         return f"{base_fingerprint}:{content_digest}"
 
+    @classmethod
+    def _make_previous_export_revision(
+        cls,
+        active_run_number: int,
+        *,
+        language: str,
+        scope: str,
+        filename: str,
+        file_size: int,
+        sha256: str,
+    ) -> str:
+        fp = f"{language}:previous:{scope}:{filename}:{sha256}"
+        return cls._make_audio_revision(active_run_number, file_size, 0, fp)
+
+    @staticmethod
+    def _validate_optional_media_language(language: object) -> str | None:
+        if language is None:
+            return None
+        if not isinstance(language, str):
+            raise WebServiceError(
+                t("Mã ngôn ngữ âm thanh không hợp lệ."),
+                status=400,
+                code="invalid_language",
+            )
+        from ..projects import edition_exports
+
+        try:
+            return edition_exports.normalize_media_language(language)
+        except ValueError as exc:
+            raise WebServiceError(
+                t("Mã ngôn ngữ âm thanh không hợp lệ."),
+                status=400,
+                code="invalid_language",
+            ) from exc
+
+    @staticmethod
+    def _parse_receipt_mapping(raw: str) -> dict[str, Any] | None:
+        if not raw:
+            return None
+        try:
+            parsed: Any = json.loads(raw)
+        except ValueError:
+            return None
+        return dict(parsed) if is_dict(parsed) else None
+
+    @staticmethod
+    def _assert_commercial_download_allowed(
+        project: Project,
+        *,
+        language: str,
+        artifact_kind: str,
+        chapter_id: int | None = None,
+        scope: str | None = None,
+        file_sha256: str | None = None,
+        receipt_payload: Mapping[str, Any] | None = None,
+        file_handle: BinaryIO | None = None,
+        file_path: Path | None = None,
+    ) -> None:
+        from ..projects import edition_exports
+
+        decision = edition_exports.check_commercial_download_allowed(
+            project,
+            language=language,
+            artifact_kind=artifact_kind,
+            chapter_id=chapter_id,
+            scope=scope,
+            file_sha256=file_sha256,
+            receipt_payload=receipt_payload,
+            file_handle=file_handle,
+            file_path=file_path,
+        )
+        if not decision.allowed:
+            raise WebServiceError(
+                decision.message or t("Bản thu này không đủ điều kiện xuất thương mại."),
+                status=403,
+                code=decision.code or "commercial_export_blocked",
+                details=decision.details,
+            )
+
     def _resolve_verified_audio_revision(
         self,
         path: Path,
@@ -6063,21 +7674,101 @@ class WebService:
             handle.close()
             raise
 
+    def _open_verified_previous_audio_handle(
+        self,
+        *,
+        root: Path,
+        safe_path: Path,
+        project_run_number: int,
+        language: str,
+        scope: str,
+        logical_filename: str,
+        expected_file_size: int,
+        expected_file_mtime_ns: int,
+        expected_sha256: str,
+        expected_run_number: int | None,
+        expected_audio_revision: str | None,
+        resource: str,
+        extra_details: dict[str, Any] | None = None,
+    ) -> tuple[BinaryIO, os.stat_result, str, str]:
+        try:
+            handle: BinaryIO = safe_path.open("rb")
+        except OSError as exc:
+            raise WebServiceError(
+                t("Tệp bản xuất trước không còn tồn tại trên đĩa."),
+                status=404,
+                code="previous_export_not_available",
+            ) from exc
+
+        try:
+            f_stat = os.fstat(handle.fileno())
+            if (
+                not stat.S_ISREG(f_stat.st_mode)
+                or f_stat.st_size <= 0
+                or f_stat.st_size != expected_file_size
+                or f_stat.st_mtime_ns != expected_file_mtime_ns
+            ):
+                raise WebServiceError(
+                    t("Tệp bản xuất trước đã thay đổi hoặc không còn hợp lệ."),
+                    status=404,
+                    code="previous_export_not_available",
+                )
+            actual_rev = self._make_previous_export_revision(
+                project_run_number,
+                language=language,
+                scope=scope,
+                filename=logical_filename,
+                file_size=f_stat.st_size,
+                sha256=expected_sha256,
+            )
+            effective_fp = f"{language}:previous:{scope}:{logical_filename}:{expected_sha256}"
+            self._verify_opened_audio_unchanged(
+                root=root,
+                safe_path=safe_path,
+                f_stat=f_stat,
+                project_run_number=project_run_number,
+                fingerprint=effective_fp,
+                audio_revision=actual_rev,
+                expected_run_number=expected_run_number,
+                expected_audio_revision=expected_audio_revision,
+                resource=resource,
+                extra_details=extra_details,
+                handle=handle,
+                expected_sha256=expected_sha256,
+            )
+            if expected_audio_revision is not None and actual_rev != expected_audio_revision:
+                raise self._stale_audio_revision_error(
+                    expected_revision=expected_audio_revision,
+                    current_revision=actual_rev,
+                    active_run_number=project_run_number,
+                    resource=resource,
+                    extra_details=extra_details,
+                )
+            return handle, f_stat, actual_rev, expected_sha256
+        except BaseException:
+            handle.close()
+            raise
+
     @contextmanager
     def open_chapter_audio_stream(
         self,
         project_id: str,
         chapter_id: int,
         *,
+        language: str | None = None,
+        download: bool = False,
         expected_run_number: int | None = None,
         expected_audio_revision: str | None = None,
     ) -> Generator[OpenedAudioStream, None, None]:
-        """Resolve and atomically open chapter MP3 under a read lease, enforcing optional run/rev pins."""
+        """Resolve and atomically open chapter MP3 under a read lease, enforcing language/run/rev pins."""
         if chapter_id <= 0:
             raise WebServiceError(t("Mã chương không hợp lệ."), status=400, code="invalid_chapter")
+        validated_lang = self._validate_optional_media_language(language)
         validated_run, validated_rev = self._validate_media_pins(expected_run_number, expected_audio_revision)
         root = self._resolve_project_root(project_id)
-        extra_details = {"chapter_id": chapter_id}
+        extra_details: dict[str, Any] = {"chapter_id": chapter_id}
+        if validated_lang is not None:
+            extra_details["language"] = validated_lang
         with self._project_read_lease(root):
             active_run_number = self._assert_media_active_run(
                 root,
@@ -6096,14 +7787,19 @@ class WebService:
                         resource="chapter_audio",
                         extra_details=extra_details,
                     )
-                    target_lang = project.setting("target_language", TARGET) or TARGET
+                    effective_lang = (
+                        validated_lang
+                        if validated_lang is not None
+                        else (project.setting("target_language", TARGET) or TARGET)
+                    )
+                    extra_details["language"] = effective_lang
                     chapter = next((c for c in project.chapters() if c.id == chapter_id), None)
                     if chapter is None:
                         raise WebServiceError(t("Không tìm thấy chương."), status=404, code="chapter_not_found")
-                    path = project.audio_current_path(chapter.id, target_lang, allow_export=False)
+                    path = project.audio_current_path(chapter.id, effective_lang, allow_export=False)
                     if path is None:
                         has_merged = (
-                            project.audio_current_path(chapter.id, target_lang, allow_export=True)
+                            project.audio_current_path(chapter.id, effective_lang, allow_export=True)
                             is not None
                         )
                         raise WebServiceError(
@@ -6121,23 +7817,38 @@ class WebService:
                     safe_path = self._ensure_media_path_within(project, path)
                     audio_row = project.db.execute(
                         "SELECT fingerprint FROM audio WHERE chapter=? AND version=?",
-                        (chapter.id, target_lang),
+                        (chapter.id, effective_lang),
                     ).fetchone()
                     audio_fp = str(audio_row[0]) if audio_row else ""
-                    expected_sha256 = project.chapter_audio_digest(chapter.id, target_lang)
+                    expected_sha256 = project.chapter_audio_digest(chapter.id, effective_lang)
                     safe_title = _INVALID_FILENAME_CHARS_RE.sub("_", chapter.title).strip(" .")[:80]
-                    download_name = f"{chapter.id:04d}-{safe_title}.mp3" if safe_title else safe_path.name
-                    handle, f_stat, actual_rev, _ = self._open_verified_audio_handle(
+                    lang_part = "" if effective_lang == TARGET else f"-{effective_lang}"
+                    download_name = (
+                        f"{chapter.id:04d}{lang_part}-{safe_title}.mp3" if safe_title else safe_path.name
+                    )
+                    handle, f_stat, actual_rev, effective_digest = self._open_verified_audio_handle(
                         root=root,
                         safe_path=safe_path,
                         project_run_number=project_run_number,
-                        fingerprint=audio_fp,
+                        fingerprint=f"{effective_lang}:{audio_fp}",
                         expected_run_number=validated_run,
                         expected_audio_revision=validated_rev,
                         resource="chapter_audio",
                         extra_details=extra_details,
                         expected_sha256=expected_sha256,
                     )
+                    if download:
+                        raw_receipt = project.setting(f"chapter_audio_receipt:{effective_lang}:{chapter.id}")
+                        self._assert_commercial_download_allowed(
+                            project,
+                            language=effective_lang,
+                            artifact_kind="chapter",
+                            chapter_id=chapter.id,
+                            file_sha256=effective_digest,
+                            receipt_payload=self._parse_receipt_mapping(raw_receipt),
+                            file_handle=handle,
+                            file_path=safe_path,
+                        )
                 assert handle is not None
                 yield OpenedAudioStream(
                     path=safe_path,
@@ -6157,12 +7868,16 @@ class WebService:
         project_id: str,
         chapter_id: int,
         *,
+        language: str | None = None,
+        download: bool = False,
         expected_run_number: int | None = None,
         expected_audio_revision: str | None = None,
     ) -> tuple[Path, str]:
         with self.open_chapter_audio_stream(
             project_id,
             chapter_id,
+            language=language,
+            download=download,
             expected_run_number=expected_run_number,
             expected_audio_revision=expected_audio_revision,
         ) as stream:
@@ -6174,13 +7889,18 @@ class WebService:
         project_id: str,
         *,
         volume_id: int | None = None,
+        language: str | None = None,
+        download: bool = False,
         expected_run_number: int | None = None,
         expected_audio_revision: str | None = None,
     ) -> Generator[OpenedAudioStream, None, None]:
-        """Resolve and atomically open merged MP3 under a read lease, enforcing optional run/rev pins."""
+        """Resolve and atomically open merged MP3 under a read lease, enforcing language/run/rev pins."""
+        validated_lang = self._validate_optional_media_language(language)
         validated_run, validated_rev = self._validate_media_pins(expected_run_number, expected_audio_revision)
         root = self._resolve_project_root(project_id)
         extra_details: dict[str, Any] = {"volume_id": volume_id}
+        if validated_lang is not None:
+            extra_details["language"] = validated_lang
         with self._project_read_lease(root):
             active_run_number = self._assert_media_active_run(
                 root,
@@ -6199,12 +7919,17 @@ class WebService:
                         resource="merged_audio",
                         extra_details=extra_details,
                     )
-                    target_lang = project.setting("target_language", TARGET) or TARGET
+                    effective_lang = (
+                        validated_lang
+                        if validated_lang is not None
+                        else (project.setting("target_language", TARGET) or TARGET)
+                    )
+                    extra_details["language"] = effective_lang
                     volumes = project.volumes()
                     if volume_id is not None and volume_id not in {v.id for v in volumes}:
                         raise WebServiceError(t("Tập không tồn tại."), status=404, code="volume_not_found")
                     path = self._resolve_current_merged_audio(
-                        project, project.chapters(), volume_id, target_lang
+                        project, project.chapters(), volume_id, effective_lang
                     )
                     if path is None:
                         raise WebServiceError(
@@ -6214,22 +7939,35 @@ class WebService:
                         )
                     safe_path = self._ensure_media_path_within(project, path)
                     merged_scope = self._merged_scope_for_path(safe_path, volume_id)
-                    expected_sha256 = project.merged_export_digest(target_lang, merged_scope)
+                    expected_sha256 = project.merged_export_digest(effective_lang, merged_scope)
                     title = project_library.project_display_title(project)
                     safe_title = _INVALID_FILENAME_CHARS_RE.sub("_", title).strip(" .")[:80] or "sach-noi"
+                    lang_part = "" if effective_lang == TARGET else f"-{effective_lang}"
                     suffix = f"-tap-{volume_id:04d}" if volume_id is not None else "-toan-bo"
-                    download_name = f"{safe_title}{suffix}.mp3"
-                    handle, f_stat, actual_rev, _ = self._open_verified_audio_handle(
+                    download_name = f"{safe_title}{lang_part}{suffix}.mp3"
+                    handle, f_stat, actual_rev, effective_digest = self._open_verified_audio_handle(
                         root=root,
                         safe_path=safe_path,
                         project_run_number=project_run_number,
-                        fingerprint=safe_path.name,
+                        fingerprint=f"{effective_lang}:{safe_path.name}",
                         expected_run_number=validated_run,
                         expected_audio_revision=validated_rev,
                         resource="merged_audio",
                         extra_details=extra_details,
                         expected_sha256=expected_sha256,
                     )
+                    if download:
+                        raw_receipt = project.setting(f"audio_export:{effective_lang}:{merged_scope}")
+                        self._assert_commercial_download_allowed(
+                            project,
+                            language=effective_lang,
+                            artifact_kind="merged",
+                            scope=merged_scope,
+                            file_sha256=effective_digest,
+                            receipt_payload=self._parse_receipt_mapping(raw_receipt),
+                            file_handle=handle,
+                            file_path=safe_path,
+                        )
                 assert handle is not None
                 yield OpenedAudioStream(
                     path=safe_path,
@@ -6249,12 +7987,152 @@ class WebService:
         project_id: str,
         *,
         volume_id: int | None = None,
+        language: str | None = None,
+        download: bool = False,
         expected_run_number: int | None = None,
         expected_audio_revision: str | None = None,
     ) -> tuple[Path, str]:
         with self.open_merged_audio_stream(
             project_id,
             volume_id=volume_id,
+            language=language,
+            download=download,
+            expected_run_number=expected_run_number,
+            expected_audio_revision=expected_audio_revision,
+        ) as stream:
+            return stream.path, stream.download_name
+
+    @contextmanager
+    def open_previous_merged_audio_stream(
+        self,
+        project_id: str,
+        *,
+        volume_id: int | None = None,
+        language: str | None = None,
+        download: bool = False,
+        expected_run_number: int | None = None,
+        expected_audio_revision: str | None = None,
+    ) -> Generator[OpenedAudioStream, None, None]:
+        """Atomically open the retained previous merged MP3 (previous-only) with language/run/rev pins and rights gate."""
+        validated_lang = self._validate_optional_media_language(language)
+        validated_run, validated_rev = self._validate_media_pins(expected_run_number, expected_audio_revision)
+        root = self._resolve_project_root(project_id)
+        extra_details: dict[str, Any] = {"volume_id": volume_id}
+        if validated_lang is not None:
+            extra_details["language"] = validated_lang
+        with self._project_read_lease(root):
+            active_run_number = self._assert_media_active_run(
+                root,
+                expected_run_number=validated_run,
+                resource="previous_merged_audio",
+                extra_details=extra_details,
+            )
+            handle: BinaryIO | None = None
+            try:
+                with self._readonly_project(project_id, root) as project:
+                    project_run_number = self._assert_project_bound_run(
+                        root,
+                        project,
+                        active_run_number=active_run_number,
+                        expected_run_number=validated_run,
+                        resource="previous_merged_audio",
+                        extra_details=extra_details,
+                    )
+                    effective_lang = (
+                        validated_lang
+                        if validated_lang is not None
+                        else (project.setting("target_language", TARGET) or TARGET)
+                    )
+                    extra_details["language"] = effective_lang
+                    volumes = project.volumes()
+                    if volume_id is not None and volume_id not in {v.id for v in volumes}:
+                        raise WebServiceError(t("Tập không tồn tại."), status=404, code="volume_not_found")
+                    current_merged = self._resolve_current_merged_audio(
+                        project, project.chapters(), volume_id, effective_lang
+                    )
+                    if current_merged is not None:
+                        raise WebServiceError(
+                            t("Phạm vi này đã có bản xuất mới hiện hành; bản xuất trước không còn khả dụng."),
+                            status=404,
+                            code="previous_export_not_available",
+                            details=extra_details,
+                        )
+                    from ..projects import edition_exports
+
+                    resolved_prev = edition_exports.resolve_previous_export(
+                        project,
+                        effective_lang,
+                        volume_id,
+                        volumes_count=len(volumes),
+                    )
+                    if resolved_prev is None:
+                        raise WebServiceError(
+                            t("Chưa có bản xuất trước hợp lệ cho phạm vi này."),
+                            status=404,
+                            code="previous_export_not_available",
+                            details=extra_details,
+                        )
+                    safe_path = self._ensure_media_path_within(project, resolved_prev.path)
+                    title = project_library.project_display_title(project)
+                    safe_title = _INVALID_FILENAME_CHARS_RE.sub("_", title).strip(" .")[:80] or "sach-noi"
+                    lang_part = "" if effective_lang == TARGET else f"-{effective_lang}"
+                    suffix = f"-tap-{volume_id:04d}" if volume_id is not None else "-toan-bo"
+                    download_name = f"{safe_title}{lang_part}{suffix}-previous.mp3"
+                    handle, f_stat, actual_rev, effective_digest = self._open_verified_previous_audio_handle(
+                        root=root,
+                        safe_path=safe_path,
+                        project_run_number=project_run_number,
+                        language=effective_lang,
+                        scope=resolved_prev.receipt.scope,
+                        logical_filename=resolved_prev.receipt.filename,
+                        expected_file_size=resolved_prev.file_size,
+                        expected_file_mtime_ns=resolved_prev.file_mtime_ns,
+                        expected_sha256=resolved_prev.sha256,
+                        expected_run_number=validated_run,
+                        expected_audio_revision=validated_rev,
+                        resource="previous_merged_audio",
+                        extra_details=extra_details,
+                    )
+                    if download:
+                        self._assert_commercial_download_allowed(
+                            project,
+                            language=effective_lang,
+                            artifact_kind="previous",
+                            scope=resolved_prev.receipt.scope,
+                            file_sha256=effective_digest,
+                            receipt_payload=resolved_prev.receipt.raw_receipt,
+                            file_handle=handle,
+                            file_path=safe_path,
+                        )
+                assert handle is not None
+                yield OpenedAudioStream(
+                    path=safe_path,
+                    download_name=download_name,
+                    handle=handle,
+                    file_size=f_stat.st_size,
+                    file_mtime_ns=f_stat.st_mtime_ns,
+                    active_run_number=project_run_number,
+                    audio_revision=actual_rev,
+                )
+            finally:
+                if handle is not None:
+                    handle.close()
+
+    def resolve_previous_merged_audio(
+        self,
+        project_id: str,
+        *,
+        volume_id: int | None = None,
+        language: str | None = None,
+        download: bool = False,
+        expected_run_number: int | None = None,
+        expected_audio_revision: str | None = None,
+    ) -> tuple[Path, str]:
+        with self.open_previous_merged_audio_stream(
+            project_id,
+            volume_id=volume_id,
+            language=language,
+            download=download,
             expected_run_number=expected_run_number,
             expected_audio_revision=expected_audio_revision,
         ) as stream:
@@ -6416,6 +8294,22 @@ def parse_optional_media_pins(
         expected_rev = WebService._validate_optional_audio_revision(raw_revs[0])  # pyright: ignore[reportPrivateUsage]
 
     return expected_run, expected_rev
+
+
+def parse_optional_media_language(
+    query: Mapping[str, Sequence[str]],
+) -> str | None:
+    """Parse optional `language` media pinning query parameter strictly; omit for legacy compatibility."""
+    raw_langs = query.get("language")
+    if raw_langs is None:
+        return None
+    if len(raw_langs) != 1:
+        raise WebServiceError(
+            t("Mã ngôn ngữ âm thanh không hợp lệ."),
+            status=400,
+            code="invalid_language",
+        )
+    return WebService._validate_optional_media_language(raw_langs[0])  # pyright: ignore[reportPrivateUsage]
 
 
 @dataclass(frozen=True)

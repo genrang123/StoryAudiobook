@@ -1,15 +1,20 @@
 """Standalone offline TTS worker process communicating via JSON lines on stdin/stdout."""
 from __future__ import annotations
 
+import array
 import contextlib
+import ctypes
 import hashlib
 import importlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
 import stat
+import struct
+import subprocess
 import sys
 import tempfile
 import wave
@@ -27,6 +32,51 @@ _KOKORO_PREFIXES: dict[str, tuple[str, str]] = {
     "p": ("pt-BR", "Brazilian Portuguese"),
     "z": ("zh", "Mandarin Chinese"),
 }
+
+_ESPEAK_REQUIRED_DATA_FILES: tuple[str, ...] = (
+    "phondata",
+    "phontab",
+    "phonindex",
+    "intonations",
+)
+
+# Strictly built-in deterministic formant variants in espeak-ng-data/voices/!v/
+# (excludes MBROLA mb/* and any third-party/actor voices).
+_ESPEAK_VARIANTS: tuple[tuple[str, str], ...] = (
+    ("m1", "Male 1"),
+    ("m2", "Male 2"),
+    ("m3", "Male 3"),
+    ("f1", "Female 1"),
+    ("f2", "Female 2"),
+    ("f3", "Female 3"),
+    ("klatt", "Klatt 1"),
+    ("klatt2", "Klatt 2"),
+)
+
+_ESPEAK_LANGUAGE_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str, str, str], ...] = (
+    (
+        "en_dict",
+        ("lang", "gmw", "en-US"),
+        "en-us",
+        "espeak_en_us",
+        "eSpeak US",
+        "en-US",
+        "Deterministic eSpeak NG formant voice (robotic/synthetic sound; GPL-3.0-or-later, no voice actor).",
+    ),
+    (
+        "cmn_dict",
+        ("lang", "sit", "cmn"),
+        "cmn",
+        "espeak_cmn",
+        "eSpeak Mandarin",
+        "zh",
+        "Deterministic eSpeak NG Mandarin (cmn) formant voice (robotic/synthetic sound; GPL-3.0-or-later, Unihan/CC-CEDICT dict provenance, no voice actor).",
+    ),
+)
+
+_ESPEAK_CLI_TIMEOUT_SECONDS = 120.0
+_ESPEAK_AUDIO_OUTPUT_SYNCHRONOUS = 2
+_ESPEAK_CHARS_UTF8 = 1
 
 
 def _is_dict(value: object) -> TypeGuard[dict[Any, Any]]:
@@ -63,6 +113,36 @@ def _load_omni_presets() -> Any:
                 raise
             return module
     return importlib.import_module("omni_presets")
+
+
+def _load_supertonic_helpers() -> Any:
+    """Load sibling supertonic_spec.py whether imported as a package or run as a standalone script."""
+    if __package__:
+        return importlib.import_module(".supertonic_spec", __package__)
+    sibling = Path(__file__).resolve().with_name("supertonic_spec.py")
+    mod_name = "supertonic_spec"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", None)
+        if existing_file is None or Path(existing_file).resolve() == sibling:
+            return existing
+    if sibling.is_file():
+        spec = importlib.util.spec_from_file_location(mod_name, sibling)
+        if spec is not None and spec.loader is not None:
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(mod_name, None)
+                raise
+            return module
+    raise ModuleNotFoundError(f"supertonic_spec.py helper not found next to {__file__}")
+
+
+def discover_supertonic_voices(model_dir: Path) -> list[dict[str, str]]:
+    """Discover official stock English Supertonic 3 voices without loading ONNX weights."""
+    return list(_load_supertonic_helpers().discover_supertonic_voices(model_dir))
 
 
 def _read_varint(stream: Any) -> int | None:
@@ -293,6 +373,140 @@ def discover_kokoro_voices(model_dir: Path) -> list[dict[str, str]]:
     )
 
 
+def _espeak_data_complete(candidate: Path) -> bool:
+    if not candidate.is_dir():
+        return False
+    for name in _ESPEAK_REQUIRED_DATA_FILES:
+        file_path = candidate / name
+        try:
+            if not file_path.is_file() or file_path.stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def find_espeak_data_dir(model_dir: Path) -> Path | None:
+    """Locate a complete espeak-ng-data directory inside *model_dir*."""
+    resolved = Path(model_dir).expanduser().resolve()
+    if not resolved.is_dir():
+        return None
+    candidates = [
+        resolved / "espeak-ng-data",
+        resolved / "eSpeak NG" / "espeak-ng-data",
+    ]
+    if resolved.name == "espeak-ng-data":
+        candidates.append(resolved)
+    for candidate in candidates:
+        if _espeak_data_complete(candidate):
+            return candidate
+    return None
+
+
+def find_espeak_cli(model_dir: Path) -> Path | None:
+    """Locate a standalone espeak-ng CLI executable inside *model_dir*."""
+    resolved = Path(model_dir).expanduser().resolve()
+    if not resolved.is_dir():
+        return None
+    names = ("espeak-ng.exe", "espeak-ng") if os.name == "nt" else ("espeak-ng", "espeak-ng.exe")
+    for base in (resolved, resolved / "bin", resolved / "eSpeak NG", resolved / "eSpeak NG" / "bin"):
+        for name in names:
+            candidate = base / name
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def find_espeak_library(model_dir: Path) -> Path | None:
+    """Locate a local eSpeak NG shared library inside *model_dir* (fallback when CLI is absent)."""
+    resolved = Path(model_dir).expanduser().resolve()
+    if not resolved.is_dir():
+        return None
+    if os.name == "nt":
+        names = ("libespeak-ng.dll", "espeak-ng.dll")
+    elif sys.platform == "darwin":
+        names = ("libespeak-ng.dylib", "libespeak-ng.1.dylib")
+    else:
+        names = ("libespeak-ng.so", "libespeak-ng.so.1")
+    for base in (resolved, resolved / "bin", resolved / "lib", resolved / "eSpeak NG"):
+        for name in names:
+            candidate = base / name
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _discover_espeak_catalog(model_dir: Path) -> tuple[list[dict[str, str]], dict[str, str]]:
+    """Discover built-in non-actor formant US English and Mandarin voices from an eSpeak NG bundle."""
+    resolved = Path(model_dir).expanduser().resolve()
+    if not resolved.is_dir():
+        raise ValueError(f"eSpeak NG model directory does not exist: {resolved}")
+    if find_espeak_cli(resolved) is None and find_espeak_library(resolved) is None:
+        raise ValueError(
+            "Invalid eSpeak NG directory: expected espeak-ng executable (or libespeak-ng shared library)"
+        )
+    data_dir = find_espeak_data_dir(resolved)
+    if data_dir is None:
+        raise ValueError(
+            "Invalid eSpeak NG directory: missing complete espeak-ng-data (phondata, phontab, phonindex, intonations)"
+        )
+
+    voices: list[dict[str, str]] = []
+    voice_specs: dict[str, str] = {}
+    variant_dir = data_dir / "voices" / "!v"
+
+    for dict_name, lang_rel, espeak_lang, id_prefix, label_prefix, language, description in _ESPEAK_LANGUAGE_SPECS:
+        dict_path = data_dir / dict_name
+        lang_path = data_dir.joinpath(*lang_rel)
+        try:
+            has_dict = dict_path.is_file() and dict_path.stat().st_size > 0
+            has_lang = lang_path.is_file() and lang_path.stat().st_size > 0
+        except OSError:
+            has_dict = False
+            has_lang = False
+        if not (has_dict and has_lang):
+            continue
+
+        added_variant = False
+        for variant_code, variant_label in _ESPEAK_VARIANTS:
+            if not (variant_dir / variant_code).is_file():
+                continue
+            voice_id = f"{id_prefix}_{variant_code}"
+            voices.append(
+                {
+                    "id": voice_id,
+                    "label": f"{label_prefix} {variant_label} (Formant)",
+                    "language": language,
+                    "description": description,
+                }
+            )
+            voice_specs[voice_id] = f"{espeak_lang}+{variant_code}"
+            added_variant = True
+
+        if not added_variant:
+            voices.append(
+                {
+                    "id": id_prefix,
+                    "label": f"{label_prefix} Default (Formant)",
+                    "language": language,
+                    "description": description,
+                }
+            )
+            voice_specs[id_prefix] = espeak_lang
+
+    if not voices:
+        raise ValueError(
+            "eSpeak NG bundle is missing built-in US English (en_dict/en-US) and Mandarin (cmn_dict/cmn) language data"
+        )
+    return voices, voice_specs
+
+
+def discover_espeak_voices(model_dir: Path) -> list[dict[str, str]]:
+    """Discover built-in eSpeak NG US English and Mandarin formant voices without spawning processes."""
+    voices, _ = _discover_espeak_catalog(model_dir)
+    return voices
+
+
 def _existing_dir(value: Any, name: str) -> Path:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-empty directory path")
@@ -302,9 +516,18 @@ def _existing_dir(value: Any, name: str) -> Path:
     return path
 
 
+def _normalize_lang_parts(tag: str) -> list[str]:
+    parts = tag.strip().replace("_", "-").lower().split("-")
+    if parts and parts[0] == "cmn":
+        return ["zh"]
+    if len(parts) >= 2 and parts[0] == "zh" and parts[1] == "cmn":
+        return ["zh"]
+    return parts
+
+
 def _language_matches(voice_lang: str, requested_lang: str) -> bool:
-    v_parts = voice_lang.strip().replace("_", "-").lower().split("-")
-    r_parts = requested_lang.strip().replace("_", "-").lower().split("-")
+    v_parts = _normalize_lang_parts(voice_lang)
+    r_parts = _normalize_lang_parts(requested_lang)
     if not v_parts[0] or not r_parts[0] or v_parts[0] != r_parts[0]:
         return False
     if len(v_parts) == 1 or len(r_parts) == 1:
@@ -432,6 +655,122 @@ def _write_mono_wav(output: Path, samples: Any, sample_rate: int) -> None:
         raise
 
 
+def _write_mono_pcm16_wav(output: Path, pcm_bytes: bytes, sample_rate: int) -> None:
+    """Validate little-endian 16-bit mono PCM audio without requiring numpy and write WAV atomically."""
+    if sample_rate <= 0:
+        raise ValueError("TTS engine returned invalid sample_rate")
+    if len(pcm_bytes) < 2 or (len(pcm_bytes) % 2) != 0:
+        error = ValueError("TTS engine returned invalid mono audio samples")
+        setattr(error, "_tts_diagnostics", {
+            "problem": "empty" if not pcm_bytes else "shape",
+            "shape": [len(pcm_bytes) // 2],
+            "samples": len(pcm_bytes) // 2,
+            "sample_rate": int(sample_rate),
+            "nan_samples": 0,
+            "inf_samples": 0,
+        })
+        raise error
+
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    count = len(samples)
+    peak_pcm = max(abs(int(val)) for val in samples)
+    rms_pcm = math.sqrt(sum(int(val) * int(val) for val in samples) / count)
+    if peak_pcm < _MIN_AUDIBLE_PEAK_PCM or (
+        peak_pcm < _MIN_LOW_PEAK_PCM and rms_pcm < _MIN_LOW_PEAK_RMS_PCM
+    ):
+        error = ValueError("TTS engine returned silent or near-silent audio samples")
+        setattr(error, "_tts_diagnostics", {
+            "problem": "silent",
+            "shape": [count],
+            "samples": count,
+            "sample_rate": int(sample_rate),
+            "peak_pcm": peak_pcm,
+            "rms_pcm": round(rms_pcm, 4),
+            "nan_samples": 0,
+            "inf_samples": 0,
+        })
+        raise error
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tts-", suffix=".wav.tmp", dir=str(output.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with wave.open(str(tmp_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sample_rate))
+            wf.writeframes(pcm_bytes)
+        os.replace(tmp_path, output)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _parse_espeak_wav_stdout(raw: bytes) -> tuple[bytes, int]:
+    """Parse canonical or streaming RIFF/WAVE PCM16 output emitted by espeak-ng --stdout."""
+    if len(raw) < 44 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise RuntimeError("eSpeak NG did not emit a valid RIFF/WAVE stream")
+    pos = 12
+    total = len(raw)
+    channels = 0
+    sample_rate = 0
+    bits_per_sample = 0
+    audio_format = 0
+    pcm_bytes: bytes | None = None
+
+    while pos + 8 <= total:
+        chunk_id = raw[pos : pos + 4]
+        chunk_size = struct.unpack_from("<I", raw, pos + 4)[0]
+        data_start = pos + 8
+        if chunk_id == b"fmt ":
+            if chunk_size < 16 or data_start + 16 > total:
+                raise RuntimeError("eSpeak NG emitted a truncated WAV fmt chunk")
+            audio_format, channels, sample_rate, _, _, bits_per_sample = struct.unpack_from(
+                "<HHIIHH", raw, data_start
+            )
+            pos = data_start + chunk_size + (chunk_size & 1)
+        elif chunk_id == b"data":
+            # espeak-ng --stdout writes a streaming placeholder size (e.g. 0x7ffff000).
+            if chunk_size >= 0x7FFF0000 or data_start + chunk_size > total:
+                pcm_bytes = raw[data_start:]
+            else:
+                pcm_bytes = raw[data_start : data_start + chunk_size]
+            break
+        else:
+            if data_start + chunk_size > total:
+                break
+            pos = data_start + chunk_size + (chunk_size & 1)
+
+    if audio_format != 1 or channels != 1 or bits_per_sample != 16 or sample_rate <= 0:
+        raise RuntimeError(
+            f"Unsupported eSpeak NG WAV format (fmt={audio_format}, ch={channels}, bits={bits_per_sample}, sr={sample_rate})"
+        )
+    if pcm_bytes is None:
+        raise RuntimeError("eSpeak NG WAV stream is missing its PCM data chunk")
+    if len(pcm_bytes) % 2 != 0:
+        pcm_bytes = pcm_bytes[:-1]
+    return pcm_bytes, int(sample_rate)
+
+
+def _win32_short_path_bytes(path: Path) -> bytes:
+    """Return an ANSI-safe path encoding for C libraries on Windows when Unicode paths exist."""
+    text = str(path)
+    if os.name == "nt" and not text.isascii():
+        try:
+            buf_len = 32768
+            buf = ctypes.create_unicode_buffer(buf_len)
+            written = ctypes.windll.kernel32.GetShortPathNameW(text, buf, buf_len)
+            if 0 < written < buf_len and buf.value:
+                return buf.value.encode("utf-8")
+        except (AttributeError, OSError):
+            pass
+    return text.encode("utf-8")
+
+
 _WAV_FINGERPRINT_WINDOW = 4096
 _META_FINGERPRINT_MAX_BYTES = 262_144
 _OMNI_PROMPT_CACHE_LIMIT = 64
@@ -502,12 +841,21 @@ class Worker:
         self._omni_prompts: dict[str, Any] = {}
         self._omni_prompt_keys: dict[str, tuple[str, str, str]] = {}
         self._omni_root_sig: tuple[int, int, int] | None = None
+        self._espeak_mode: str | None = None
+        self._espeak_cli: Path | None = None
+        self._espeak_data_parent: Path | None = None
+        self._espeak_lib: Any = None
+        self._espeak_cb_ref: Any = None
+        self._espeak_pcm_chunks: list[bytes] = []
+        self._espeak_voice_specs: dict[str, str] = {}
+        self._supertonic_model_dir: Path | None = None
+        self._supertonic_styles: dict[str, Any] = {}
 
     def load(self, request: dict[str, Any]) -> dict[str, Any]:
         if self.model is not None:
             raise ValueError("A TTS model is already loaded in this worker")
         engine = request.get("engine")
-        if engine not in ("vieneu", "kokoro", "omnivoice"):
+        if engine not in ("vieneu", "kokoro", "omnivoice", "espeak", "supertonic"):
             raise ValueError(f"Unsupported TTS engine: {engine!r}")
         device = request.get("device", "cpu")
         if device not in ("cpu", "cuda"):
@@ -528,6 +876,10 @@ class Worker:
             self._load_vieneu(model_dir, device)
         elif engine == "kokoro":
             self._load_kokoro(model_dir, device)
+        elif engine == "espeak":
+            self._load_espeak(model_dir, device)
+        elif engine == "supertonic":
+            self._load_supertonic(model_dir, device)
         else:
             self._load_omnivoice(model_dir, device, request.get("voice_dir"))
 
@@ -751,6 +1103,133 @@ class Worker:
         self.model = model
         self.sample_rate = int(model.sampling_rate)
         self._reload_omni_catalog()
+
+    def _load_espeak(self, model_dir: Path, device: str) -> None:
+        if device != "cpu":
+            raise RuntimeError("eSpeak NG only supports CPU formant synthesis; CUDA is unsupported")
+        voices, voice_specs = _discover_espeak_catalog(model_dir)
+        data_dir = find_espeak_data_dir(model_dir)
+        assert data_dir is not None
+
+        cli = find_espeak_cli(model_dir)
+        if cli is not None:
+            # Running official espeak-ng CLI via subprocess keeps GPL-3.0 binary out-of-process.
+            # Using cwd=data_dir.parent with --path . avoids Windows ANSI argv issues on Unicode paths.
+            # Probe via --voices rather than --version (espeak-ng 1.52.0 Windows CLI crashes on --version).
+            probe_lang = "en-us" if any(v["language"] == "en-US" for v in voices) else "cmn"
+            creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
+            try:
+                probe = subprocess.run(
+                    [str(cli), "--path", ".", f"--voices={probe_lang}"],
+                    cwd=str(data_dir.parent),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    shell=False,
+                    timeout=15.0,
+                    creationflags=creationflags,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise RuntimeError(f"Failed to execute eSpeak NG CLI ({cli}): {exc}") from exc
+            if probe.returncode != 0:
+                detail = (probe.stderr or probe.stdout).decode("utf-8", errors="replace").strip()[-400:]
+                raise RuntimeError(
+                    f"eSpeak NG CLI probe failed with exit code {probe.returncode}"
+                    + (f": {detail}" if detail else "")
+                )
+
+            self.model = cli
+            self.sample_rate = 22050
+            self._voices = voices
+            self._voice_langs = {item["id"]: item["language"] for item in voices}
+            self._espeak_mode = "cli"
+            self._espeak_cli = cli
+            self._espeak_data_parent = data_dir.parent
+            self._espeak_voice_specs = voice_specs
+            return
+
+        lib_path = find_espeak_library(model_dir)
+        if lib_path is None:
+            raise ValueError(
+                "Invalid eSpeak NG directory: expected espeak-ng executable or libespeak-ng shared library"
+            )
+        try:
+            lib = ctypes.CDLL(str(lib_path))
+            lib.espeak_Initialize.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+            lib.espeak_Initialize.restype = ctypes.c_int
+            lib.espeak_SetVoiceByName.argtypes = [ctypes.c_char_p]
+            lib.espeak_SetVoiceByName.restype = ctypes.c_int
+            lib.espeak_Synth.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.c_uint,
+                ctypes.c_uint,
+                ctypes.POINTER(ctypes.c_uint),
+                ctypes.c_void_p,
+            ]
+            lib.espeak_Synth.restype = ctypes.c_int
+            cb_type = ctypes.CFUNCTYPE(
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_short),
+                ctypes.c_int,
+                ctypes.c_void_p,
+            )
+            lib.espeak_SetSynthCallback.argtypes = [cb_type]
+            lib.espeak_SetSynthCallback.restype = None
+            lib.espeak_Terminate.argtypes = []
+            lib.espeak_Terminate.restype = ctypes.c_int
+        except (OSError, AttributeError) as exc:
+            raise RuntimeError(f"Failed to load eSpeak NG shared library ({lib_path}): {exc}") from exc
+
+        sr = int(lib.espeak_Initialize(_ESPEAK_AUDIO_OUTPUT_SYNCHRONOUS, 0, _win32_short_path_bytes(data_dir), 0))
+        if sr <= 0:
+            raise RuntimeError(f"eSpeak NG library failed to initialize with data directory: {data_dir}")
+
+        chunks: list[bytes] = []
+
+        def _synth_cb(wav_ptr: Any, num_samples: int, _events: Any) -> int:
+            if wav_ptr and num_samples > 0:
+                chunks.append(ctypes.string_at(wav_ptr, num_samples * 2))
+            return 0
+
+        cb_ref = cb_type(_synth_cb)
+        lib.espeak_SetSynthCallback(cb_ref)
+
+        self.model = lib
+        self.sample_rate = sr
+        self._voices = voices
+        self._voice_langs = {item["id"]: item["language"] for item in voices}
+        self._espeak_mode = "dll"
+        self._espeak_lib = lib
+        self._espeak_cb_ref = cb_ref
+        self._espeak_pcm_chunks = chunks
+        self._espeak_voice_specs = voice_specs
+
+    def _load_supertonic(self, model_dir: Path, device: str) -> None:
+        if device != "cpu":
+            raise RuntimeError("Supertonic 3 (ONNX) only supports CPU inference; CUDA is unsupported")
+        st_mod = _load_supertonic_helpers()
+        voices = list(st_mod.discover_supertonic_voices(model_dir))
+        try:
+            TTS = importlib.import_module("supertonic").TTS
+        except ImportError as exc:
+            raise RuntimeError(
+                f"Cài gói supertonic (và onnxruntime) vào môi trường Python đã chọn: {exc}"
+            ) from exc
+
+        tts = TTS(
+            model="supertonic-3",
+            model_dir=str(model_dir),
+            auto_download=False,
+            intra_op_num_threads=max(1, min(4, os.cpu_count() or 1)),
+        )
+        self.model = tts
+        self.sample_rate = int(tts.sample_rate)
+        self._voices = voices
+        self._voice_langs = {item["id"]: item["language"] for item in voices}
+        self._supertonic_model_dir = model_dir
+        self._supertonic_styles = {}
 
     def _store_omni_prompt(self, voice_id: str, prompt: Any, cache_key: tuple[str, str, str]) -> None:
         self._omni_prompts.pop(voice_id, None)
@@ -1186,6 +1665,85 @@ class Worker:
                     if _is_silent_audio_error(exc):
                         setattr(exc, '_tts_diagnostics', {**getattr(exc, '_tts_diagnostics', {}), 'attempts': attempts})
                     raise
+        elif self.engine == "espeak":
+            espeak_voice = self._espeak_voice_specs[voice_id]
+            if self._espeak_mode == "cli":
+                assert self._espeak_cli is not None and self._espeak_data_parent is not None
+                creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
+                try:
+                    proc = subprocess.run(
+                        [
+                            str(self._espeak_cli),
+                            "--path",
+                            ".",
+                            "-b",
+                            "1",
+                            "-v",
+                            espeak_voice,
+                            "--stdout",
+                            "--stdin",
+                        ],
+                        cwd=str(self._espeak_data_parent),
+                        input=text.encode("utf-8"),
+                        capture_output=True,
+                        shell=False,
+                        timeout=_ESPEAK_CLI_TIMEOUT_SECONDS,
+                        creationflags=creationflags,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise RuntimeError(f"eSpeak NG synthesis subprocess failed: {exc}") from exc
+                if proc.returncode != 0:
+                    detail = proc.stderr.decode("utf-8", errors="replace").strip()[-400:]
+                    raise RuntimeError(
+                        f"eSpeak NG exited with code {proc.returncode}" + (f": {detail}" if detail else "")
+                    )
+                pcm_bytes, sr = _parse_espeak_wav_stdout(proc.stdout)
+                _write_mono_pcm16_wav(output, pcm_bytes, sr)
+                return {"output_path": str(output), "sample_rate": sr}
+            if self._espeak_mode == "dll" and self._espeak_lib is not None:
+                self._espeak_pcm_chunks.clear()
+                if int(self._espeak_lib.espeak_SetVoiceByName(espeak_voice.encode("utf-8"))) != 0:
+                    raise RuntimeError(f"eSpeak NG library rejected voice {espeak_voice!r}")
+                encoded = text.encode("utf-8")
+                rc = int(
+                    self._espeak_lib.espeak_Synth(
+                        encoded,
+                        len(encoded) + 1,
+                        0,
+                        0,
+                        0,
+                        _ESPEAK_CHARS_UTF8,
+                        None,
+                        None,
+                    )
+                )
+                if rc != 0:
+                    raise RuntimeError(f"eSpeak NG library synthesis failed with code {rc}")
+                pcm_bytes = b"".join(self._espeak_pcm_chunks)
+                self._espeak_pcm_chunks.clear()
+                _write_mono_pcm16_wav(output, pcm_bytes, self.sample_rate)
+                return {"output_path": str(output), "sample_rate": self.sample_rate}
+            raise RuntimeError("eSpeak NG worker state is uninitialized")
+        elif self.engine == "supertonic":
+            if self._supertonic_model_dir is None:
+                raise RuntimeError("Supertonic 3 worker state is uninitialized")
+            st_mod = _load_supertonic_helpers()
+            if voice_id not in st_mod.SUPERTONIC_STOCK_BY_ID:
+                raise ValueError(f"Unsupported or custom Supertonic voice_id {voice_id!r}")
+            if not _language_matches("en", language):
+                raise ValueError(
+                    f"Supertonic 3 in this application is restricted to English ('en'), got {language!r}"
+                )
+            style = self._supertonic_styles.get(voice_id)
+            if style is None:
+                style_path = st_mod.resolve_supertonic_style_path(self._supertonic_model_dir, voice_id)
+                style = self.model.get_voice_style_from_path(style_path)
+                self._supertonic_styles[voice_id] = style
+            text_processor = getattr(getattr(self.model, "model", None), "text_processor", None)
+            clean_text = st_mod.sanitize_supertonic_english_text(text, text_processor)
+            wav, _dur = self.model.synthesize(clean_text, voice_style=style, lang="en")
+            audio = wav
+            sr = self.sample_rate
         elif self._kokoro_mode == "sherpa":
             sid = self._kokoro_sids[voice_id]
             generated = self.model.generate(text, sid=sid, speed=1.0)
@@ -1232,6 +1790,13 @@ class Worker:
         if cmd == "create_voice":
             return self._create_omni_voice(request)
         if cmd == "close":
+            if self._espeak_lib is not None:
+                try:
+                    self._espeak_lib.espeak_Terminate()
+                except Exception:
+                    pass
+                self._espeak_lib = None
+                self._espeak_cb_ref = None
             return None
         raise ValueError(f"Unknown worker command: {cmd!r}")
 

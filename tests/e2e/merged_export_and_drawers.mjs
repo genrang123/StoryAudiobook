@@ -458,10 +458,10 @@ async function runLegacyTwoVolumeWholeBook() {
           dockDlAria: document.getElementById("player-download-link").getAttribute("aria-label") || "",
           selectedVolume: document.getElementById("volume-select").value,
         })`);
-        assert.equal(enLabels.playText, "Play merged MP3 (Entire book)");
-        assert.equal(enLabels.dlText, "Download merged MP3 (Entire book)");
-        assert.equal(enLabels.badgeText, "Merged MP3 · Entire book");
-        assert.equal(enLabels.dockDlAria, "Download merged MP3 (Entire book)");
+        assert.equal(enLabels.playText, "Play merged MP3 · Vietnamese (Entire book)");
+        assert.equal(enLabels.dlText, "Download merged MP3 · Vietnamese (Entire book)");
+        assert.equal(enLabels.badgeText, "Merged MP3 · Vietnamese · Entire book");
+        assert.equal(enLabels.dockDlAria, "Download merged MP3 · Vietnamese (Entire book)");
         assert.equal(enLabels.selectedVolume, otherVol);
 
         // 4) Stale pinned rev handling on download link: server returns 409, page stays intact, shows error toast, refreshes fresh link

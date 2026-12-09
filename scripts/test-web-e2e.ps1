@@ -165,7 +165,9 @@ $jsFiles = [System.Collections.Generic.List[string]]@(
     (Join-Path $RepoRoot "tests\e2e\omni_preset_check.mjs"),
     (Join-Path $RepoRoot "tests\e2e\omni_batch_check.mjs"),
     (Join-Path $RepoRoot "tests\e2e\settings_voice_preload_check.mjs"),
-    (Join-Path $RepoRoot "tests\e2e\settings_two_tab_run_pin_check.mjs")
+    (Join-Path $RepoRoot "tests\e2e\settings_two_tab_run_pin_check.mjs"),
+    (Join-Path $RepoRoot "tests\e2e\multilingual_workflow_check.mjs"),
+    (Join-Path $RepoRoot "tests\e2e\espeak_settings_check.mjs")
 )
 # Also include any additional web component scripts (e.g. sakuga-action.js, sakuga-choice-row.js)
 $componentsDir = Join-Path $RepoRoot "src\story_audiobook\web\assets\components"
@@ -203,6 +205,7 @@ $testTargets = @(
     "tests/test_omni_batch_ui.py",
     "tests/test_settings_voice_preload.py",
     "tests/test_studio_i18n_e2e.py",
+    "tests/test_multilingual_ui.py",
     "tests/test_sakuga_vfx.py",
     "tests/test_sakuga_visual_acceptance.py"
 )
@@ -216,7 +219,9 @@ if ($IncludeHttpRegression) {
         "tests/test_web_i18n.py",
         "tests/test_web_omni_presets.py",
         "tests/test_web_omni_preset_crud.py",
-        "tests/test_lazy_voice_catalog.py"
+        "tests/test_lazy_voice_catalog.py",
+        "tests/test_edition_exports_and_media.py",
+        "tests/test_espeak_tts.py"
     )
 }
 

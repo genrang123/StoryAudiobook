@@ -1006,10 +1006,10 @@ def test_legacy_non_vi_target_blocked_and_technical_diagnostics_preserved(tmp_pa
         project_folder="bo-legacy-en",
         with_translation=True,
     )
-    # Set legacy non-vi target language to verify pipeline contract stays strictly vi-only
+    # Set legacy unsupported target language to verify pipeline contract rejects unsupported editions
     proj = Project(lib_dir / project_id, create=False)
     try:
-        proj.set_setting("target_language", "en")
+        proj.set_setting("target_language", "ja")
     finally:
         proj.close()
 
@@ -1046,13 +1046,13 @@ def test_legacy_non_vi_target_blocked_and_technical_diagnostics_preserved(tmp_pa
     server = WebServer(svc, port=0)
     thread = _start_server(server)
     try:
-        # 1) Legacy non-vi project: UI locale 'en' does NOT enable English audiobook pipeline!
+        # 1) Legacy unsupported target language: UI locale 'en' does NOT enable unsupported pipeline!
         st, hdr, detail = _http_json(server, "GET", f"/api/projects/{project_id}", locale="en")
         assert st == 200
         assert hdr["content-language"] == "en"
         assert detail["supports_pipeline"] is False
-        assert detail["target_language"] == "en"
-        assert detail["target_language_label"] == "English"
+        assert detail["target_language"] == "ja"
+        assert detail["target_language_label"] == "Japanese"
         assert detail["phases"][0]["blockers"][0]["code"] == "unsupported_language"
         assert "Vietnamese (vi)" in detail["phases"][0]["blockers"][0]["message"]
 

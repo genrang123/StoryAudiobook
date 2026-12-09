@@ -9,17 +9,26 @@ from typing import Any
 
 from ..chat.chat_client import ChatClient
 from ..errors import PausedError
+from ..projects.commercial_provenance import (
+    assert_chapter_commercial_eligible,
+    assert_merged_commercial_eligible,
+    check_merged_commercial_eligibility,
+    is_commercial_project,
+    record_merged_commercial_manifest,
+)
 from ..projects.registry import SYSTEM_ROLES, SYSTEM_TO_ROLE
 from ..projects.store import (
     Chapter,
     Project,
     active_chapters_source,
     is_legacy_schema,
+    language_code,
     table_columns,
     table_exists,
 )
 from ..projects.volume_prescan import volume_characters
 from ..speech.audio import merge_chapters
+from ..speech.commercial_voices import CommercialVoiceError, filter_commercial_voices
 from ..speech.local_tts import (
     TtsConfig,
     TtsSession,
@@ -33,6 +42,7 @@ from .script_pipeline import (
     DialogueNarratorSpeakerError,
     audit_saved_scripts,
     is_dialogue_narrator_span,
+    is_original_chapter,
     repair_chapter_speakers,
     resolve_voice_role_readonly,
     validate_chapter,
@@ -102,7 +112,8 @@ def _open_tts_session(tts: TtsConfig, pause: Callable[[], bool]) -> Any:
     return tts_cls(tts)
 
 
-def requeue_stale_translations(project: Project) -> None:
+def requeue_stale_translations(project: Project, version: str = TARGET) -> None:
+    lang = language_code(version)
     with project.db:
         project.db.execute(
             """UPDATE chapter_runs SET state='pending'
@@ -112,7 +123,7 @@ def requeue_stale_translations(project: Project) -> None:
                    JOIN translations t ON t.span = s.id AND t.language = chapter_runs.version
                    WHERE s.chapter = chapter_runs.chapter AND t.stale = 1 AND t.edited IS NULL
                )""",
-            (TARGET,),
+            (lang,),
         )
 
 
@@ -136,7 +147,9 @@ def selected_chapters(
 
 def chapter_has_complete_translation(project: Project, chapter: Chapter, version: str = TARGET) -> bool:
     """Pure read-only check that spans cover the chapter and every translatable span has a fresh non-empty translation."""
-    spans = project.spans(chapter.id, version)
+    is_canonical_original = (version == 'original') or is_original_chapter(project, chapter, version)
+    lang = '' if is_canonical_original else language_code(version)
+    spans = project.spans(chapter.id, lang)
     if not spans:
         return False
     cursor = 0
@@ -147,7 +160,12 @@ def chapter_has_complete_translation(project: Project, chapter: Chapter, version
         cursor = span.end
         if span.text.strip():
             translatable += 1
-            if not isinstance(span.translation, str) or not span.translation.strip() or span.stale:
+            if not is_canonical_original and (
+                not isinstance(span.translation, str)
+                or not span.translation.strip()
+                or span.stale
+                or span.source_copy
+            ):
                 return False
     return cursor == len(chapter.text) and translatable > 0
 
@@ -256,28 +274,57 @@ def character_context_lines(project: Project, character_id: int, limit: int = 8)
 def uncertain_work(
     project: Project,
     chapters: list[Chapter],
-    kinds: tuple[tuple[str, str], ...] = (
-        ('prescan', ''),
-        ('script', TARGET),
-        ('script_translation', TARGET),
-        ('reconcile', TARGET),
-        ('speaker_repair', ''),
-        ('analyze', ''),
-        ('scene', ''),
-        ('translate', TARGET),
-        ('address', TARGET),
-    ),
+    kinds: tuple[tuple[str, str], ...] | None = None,
+    *,
+    version: str = TARGET,
 ) -> set[tuple[int, str, str, int]]:
+    if kinds is None:
+        lang = language_code(version)
+        kinds = (
+            ('prescan', ''),
+            ('script', lang),
+            ('script_translation', lang),
+            ('reconcile', lang),
+            ('speaker_repair', ''),
+            ('analyze', ''),
+            ('scene', ''),
+            ('translate', lang),
+            ('address', lang),
+        )
     keys: set[tuple[int, str, str, int]] = set()
     kinds_set = set(kinds)
+    check_script = any(k == 'script' for k, _ in kinds)
+    check_reconcile = any(k == 'reconcile' for k, _ in kinds)
     for chapter in chapters:
-        for kind, version in kinds:
+        if check_script:
             rows = project.db.execute(
-                '''SELECT unit FROM work WHERE chapter=? AND kind=?
-                   AND version=? AND state='uncertain' ''',
-                (chapter.id, kind, version),
+                "SELECT version, unit FROM work WHERE chapter=? AND kind='script' AND state='uncertain'",
+                (chapter.id,),
             ).fetchall()
-            keys.update((chapter.id, kind, version, int(unit)) for (unit,) in rows)
+            keys.update((chapter.id, 'script', str(row_ver), int(unit)) for row_ver, unit in rows)
+        if check_reconcile:
+            rows = project.db.execute(
+                "SELECT version, unit FROM work WHERE chapter=? AND kind='reconcile' AND state='uncertain'",
+                (chapter.id,),
+            ).fetchall()
+            keys.update((chapter.id, 'reconcile', str(row_ver), int(unit)) for row_ver, unit in rows)
+        for kind, ver in kinds:
+            if kind in {'script', 'reconcile'}:
+                continue
+            if kind in {'translate', 'address'}:
+                rows = project.db.execute(
+                    '''SELECT version, unit FROM work WHERE chapter=? AND kind=?
+                       AND (version=? OR version='') AND state='uncertain' ''',
+                    (chapter.id, kind, ver),
+                ).fetchall()
+                keys.update((chapter.id, kind, str(row_ver), int(unit)) for row_ver, unit in rows)
+            else:
+                rows = project.db.execute(
+                    '''SELECT unit FROM work WHERE chapter=? AND kind=?
+                       AND version=? AND state='uncertain' ''',
+                    (chapter.id, kind, ver),
+                ).fetchall()
+                keys.update((chapter.id, kind, ver, int(unit)) for (unit,) in rows)
     if table_exists(project.db, 'script_chunks'):
         for chapter in chapters:
             for row_ver, row_unit in project.db.execute(
@@ -287,10 +334,10 @@ def uncertain_work(
                 ver = str(row_ver)
                 u_int = int(row_unit)
                 if u_int == -1:
-                    if ('reconcile', ver) in kinds_set:
+                    if check_reconcile:
                         keys.add((chapter.id, 'reconcile', ver, 0))
                 elif u_int <= -2:
-                    if ('script', ver) in kinds_set:
+                    if check_script:
                         keys.add((chapter.id, 'script', ver, -2 - u_int))
                 elif ('script_translation', ver) in kinds_set:
                     if not project.db.execute(
@@ -375,19 +422,31 @@ def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def quick_export_name(project: Project) -> str:
-    return 'ban-dich-bo.vi.txt' if any(v.id > 1 for v in project.volumes()) else EXPORT_NAME
+def quick_export_name(project: Project, version: str = TARGET) -> str:
+    lang = language_code(version)
+    is_series = any(v.id > 1 for v in project.volumes())
+    if lang == TARGET:
+        return 'ban-dich-bo.vi.txt' if is_series else EXPORT_NAME
+    return f'ban-dich-bo.{lang}.txt' if is_series else f'ban-dich.{lang}.txt'
+
+
+def _export_digest_key(name: str, version: str) -> str:
+    lang = language_code(version)
+    if lang == TARGET:
+        return _EXPORT_KEY if name == EXPORT_NAME else 'series_export_sha256'
+    return f'series_export_sha256:{lang}' if name.startswith('ban-dich-bo.') else f'quick_export_sha256:{lang}'
 
 
 def _export_txt(project: Project, progress: Callable[[str], None], *, version: str = TARGET) -> None:
-    name = quick_export_name(project)
+    lang = language_code(version)
+    name = quick_export_name(project, lang)
     path = project.output_root / name
-    key = _EXPORT_KEY if name == EXPORT_NAME else 'series_export_sha256'
+    key = _export_digest_key(name, lang)
     recorded = project.setting(key)
     if path.is_file() and _digest(path) != recorded:
         progress(f'Giữ nguyên {name} vì tệp đã được sửa tay.')
         return
-    Runner(project).export_translation(version, path)
+    Runner(project).export_translation(lang, path)
     project.set_setting(key, _digest(path))
 
 
@@ -411,6 +470,7 @@ def analyze_book(
     repair_speakers: bool = False,
 ) -> None:
     """Phase 1: Prescan eligible volumes and analyze chapters without translating or casting voices."""
+    version = language_code(version)
     all_scope = included_chapters(project.chapters(), volume_id)
     if not all_scope:
         raise ValueError('Chưa có chương nào được chọn để phân tích.')
@@ -450,6 +510,20 @@ def analyze_book(
             target_volumes,
         ):
             uncertain_keys.add((int(row[0]), str(row[1]), str(row[2]), int(row[3])))
+        if table_exists(project.db, 'script_chunks'):
+            for ch_id, row_ver, row_unit in project.db.execute(
+                f'''SELECT sc.chapter, sc.version, sc.unit
+                    FROM script_chunks sc JOIN active_chapters c ON c.id=sc.chapter
+                    WHERE c.volume_id IN ({placeholders}) AND sc.state='uncertain' ''',
+                target_volumes,
+            ):
+                u_int = int(row_unit)
+                if u_int == -1:
+                    uncertain_keys.add((int(ch_id), 'reconcile', str(row_ver), 0))
+                elif u_int <= -2:
+                    uncertain_keys.add((int(ch_id), 'script', str(row_ver), -2 - u_int))
+                else:
+                    uncertain_keys.add((int(ch_id), 'script_translation', str(row_ver), u_int))
     if uncertain_keys and retry_uncertain is not True:
         if not isinstance(retry_uncertain, set) or any(k not in retry_uncertain for k in uncertain_keys):
             raise UncertainError('Yêu cầu phân tích trước có thể đã tính phí. Xác nhận trước khi gửi lại.')
@@ -508,8 +582,8 @@ def analyze_book(
                     (c.id,),
                 )
                 project.db.execute(
-                    'DELETE FROM script_chunks WHERE chapter=? AND version=? AND unit<0',
-                    (c.id, version),
+                    "DELETE FROM script_chunks WHERE chapter=? AND unit<0 AND state!='uncertain'",
+                    (c.id,),
                 )
 
     if not restart and not rerun:
@@ -574,6 +648,7 @@ def translate_book(
     rerun: bool = False,
 ) -> None:
     """Phase 2: Translate persisted Phase-1 spans while preserving span IDs, bounds, and valid translations."""
+    version = language_code(version)
     all_scope = included_chapters(project.chapters(), volume_id)
     if not all_scope:
         raise ValueError('Chưa có chương nào được chọn để dịch.')
@@ -587,7 +662,8 @@ def translate_book(
         ('translate', version),
         ('address', version),
     )
-    uncertain_keys = uncertain_work(project, chosen, translate_kinds)
+    foreign_chosen = [c for c in chosen if not is_original_chapter(project, c, version)]
+    uncertain_keys = uncertain_work(project, foreign_chosen, translate_kinds)
     if uncertain_keys and retry_uncertain is not True:
         if not isinstance(retry_uncertain, set) or any(k not in retry_uncertain for k in uncertain_keys):
             raise UncertainError('Yêu cầu dịch trước có thể đã tính phí. Xác nhận trước khi gửi lại.')
@@ -595,6 +671,11 @@ def translate_book(
         raise PausedError('Đã tạm dừng quá trình dịch.')
 
     if restart:
+        if foreign_chosen:
+            if chat is None:
+                raise ValueError('Sách còn phần chưa dịch; cần máy chủ AI đã cấu hình.')
+            if not project.has_consent(chat.config.base_url):
+                raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
         with project.db:
             for c in chosen:
                 project.db.execute(
@@ -602,24 +683,25 @@ def translate_book(
                     ('pending', c.id, 'translate', version),
                 )
                 project.db.execute(
-                    '''UPDATE translations SET stale=1
-                       WHERE language=? AND edited IS NULL
-                       AND span IN (SELECT id FROM spans WHERE chapter=?)''',
-                    (version, c.id),
-                )
-                project.db.execute(
-                    "UPDATE work SET state='pending', fingerprint='' "
-                    "WHERE chapter=? AND kind IN ('translate','script_translation') AND version=? AND state!='uncertain'",
-                    (c.id, version),
-                )
-                project.db.execute(
-                    'DELETE FROM script_chunks WHERE chapter=? AND version=? AND unit>=0',
-                    (c.id, version),
-                )
-                project.db.execute(
                     'UPDATE audio SET current=0 WHERE chapter=? AND version=?',
                     (c.id, version),
                 )
+                if not is_original_chapter(project, c, version):
+                    project.db.execute(
+                        '''UPDATE translations SET stale=1
+                           WHERE language=? AND edited IS NULL
+                           AND span IN (SELECT id FROM spans WHERE chapter=?)''',
+                        (version, c.id),
+                    )
+                    project.db.execute(
+                        "UPDATE work SET state='pending', fingerprint='' "
+                        "WHERE chapter=? AND kind IN ('translate','script_translation') AND version=? AND state!='uncertain'",
+                        (c.id, version),
+                    )
+                    project.db.execute(
+                        'DELETE FROM script_chunks WHERE chapter=? AND version=? AND unit>=0',
+                        (c.id, version),
+                    )
 
     staged_rerun = rerun and not restart
     pending_chapters = chosen if (restart or rerun) else [
@@ -629,26 +711,33 @@ def translate_book(
     ]
     if pending_chapters:
         # Check if any "pending" chapter actually already has complete fresh translations (e.g. legacy DB)
-        truly_needing_ai: list[Chapter] = []
+        to_process: list[Chapter] = []
         for c in pending_chapters:
-            if not restart and not rerun and chapter_has_complete_translation(project, c, version):
+            if (
+                not restart
+                and not rerun
+                and not is_original_chapter(project, c, version)
+                and chapter_has_complete_translation(project, c, version)
+            ):
                 with project.script_transaction():
                     project.db.execute(
                         'INSERT OR REPLACE INTO chapter_runs VALUES (?,?,?,?)',
                         (c.id, 'translate', version, 'done'),
                     )
             else:
-                truly_needing_ai.append(c)
-        if truly_needing_ai:
-            if chat is None:
-                raise ValueError('Sách còn phần chưa dịch; cần máy chủ AI đã cấu hình.')
-            if not project.has_consent(chat.config.base_url):
-                raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
+                to_process.append(c)
+        if to_process:
+            truly_needing_ai = [c for c in to_process if not is_original_chapter(project, c, version)]
+            if truly_needing_ai:
+                if chat is None:
+                    raise ValueError('Sách còn phần chưa dịch; cần máy chủ AI đã cấu hình.')
+                if not project.has_consent(chat.config.base_url):
+                    raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
             retry_arg: bool | set[tuple[int, str, str, int]] = (
                 uncertain_keys if retry_uncertain is True else retry_uncertain
             )
             Runner(project).translate_chapters(
-                truly_needing_ai,
+                to_process,
                 chat,
                 retry_arg,
                 pause,
@@ -685,6 +774,7 @@ def assign_book_voices(
     rerun: bool = False,
 ) -> list[Voice]:
     """Phase 3: Validate or assign real catalog voices for required roles in scope."""
+    version = 'original' if version == 'original' else language_code(version)
     if voice_strategy not in {'ai', 'local'}:
         raise ValueError("Chiến lược gán giọng phải là 'ai' hoặc 'local'.")
     if tts is None:
@@ -706,6 +796,17 @@ def assign_book_voices(
         if pause():
             raise PausedError('Đã tạm dừng phân vai giọng đọc.')
         save_cached_voices(voice_cache_path, tts, version, catalog)
+    commercial_mode = is_commercial_project(project, version=version)
+    if commercial_mode:
+        commercial_catalog, commercial_assessment = filter_commercial_voices(catalog, config=tts)
+        if not commercial_assessment.eligible or not commercial_catalog:
+            raise CommercialVoiceError(
+                commercial_assessment.reason
+                or 'Không có giọng đọc nào đủ điều kiện thương mại cho mô hình và ngôn ngữ hiện tại.',
+                code=commercial_assessment.status,
+                details=commercial_assessment.to_dict(),
+            )
+        catalog = commercial_catalog
     base_voice_ids = {v.id for v in catalog if not v.base_voice_id}
     if not base_voice_ids:
         raise ValueError('Chưa có giọng đọc cho ngôn ngữ này trong danh mục cục bộ.')
@@ -721,6 +822,13 @@ def assign_book_voices(
         and (assignments[role][0] != identity or assignments[role][1] not in base_voice_ids)
     ]
     if locked_invalid:
+        if commercial_mode:
+            raise CommercialVoiceError(
+                'Có vai đang khóa giọng không đủ điều kiện thương mại cho model hiện tại: '
+                + ', '.join(locked_invalid[:8]),
+                code='ineligible_locked_voices',
+                details={'roles': locked_invalid},
+            )
         raise ValueError(
             'Có vai đang khóa giọng không thuộc model hiện tại: ' + ', '.join(locked_invalid[:8])
         )
@@ -732,6 +840,13 @@ def assign_book_voices(
             and (assignments[role][0] != identity or assignments[role][1] not in base_voice_ids)
         ]
         if series_unavailable:
+            if commercial_mode:
+                raise CommercialVoiceError(
+                    'Giọng đã lưu của bộ truyện không đủ điều kiện thương mại trong model hiện tại. '
+                    'Hãy đổi sang giọng thương mại hợp lệ: ' + ', '.join(series_unavailable[:8]),
+                    code='ineligible_series_voices',
+                    details={'roles': series_unavailable},
+                )
             raise ValueError(
                 'Giọng đã lưu của bộ truyện không có trong model hiện tại. '
                 'Chọn lại model cũ hoặc đổi giọng thủ công: ' + ', '.join(series_unavailable[:8])
@@ -840,6 +955,7 @@ def synthesize_chapters(
     on_chapter_done: Callable[[int], None] | None = None,
 ) -> list[int]:
     """Phase 4: Synthesize per-chapter MP3s + timing cues + waveform peaks locally (0 AI, 0 secrets)."""
+    version = 'original' if version == 'original' else language_code(version)
     if tts is None:
         raise ValueError('Chọn model và runtime TTS trước.')
     chapters = selected_chapters(project, volume_id, chapter_id)
@@ -865,7 +981,9 @@ def synthesize_chapters(
         revisions = runner.voice_revisions(entries) if tts.engine == 'omnivoice' else {}
         if not catalog:
             if tts.engine == 'omnivoice':
-                raise ValueError('Chưa có giọng OmniVoice tiếng Việt. Tạo hoặc chọn giọng trước.')
+                if version == TARGET:
+                    raise ValueError('Chưa có giọng OmniVoice tiếng Việt. Tạo hoặc chọn giọng trước.')
+                raise ValueError(f'Chưa có giọng OmniVoice cho ngôn ngữ {version}. Tạo hoặc chọn giọng trước.')
             raise ValueError('Model này không có giọng cho ngôn ngữ đích.')
         invalid = [
             label
@@ -953,6 +1071,7 @@ def merge_export(
     expected_fingerprints: Mapping[int, str | None] | None = None,
 ) -> Path:
     """Phase 5: Merge per-chapter MP3s into final audiobook output (keep_chapter_files=True) and export TXT."""
+    version = 'original' if version == 'original' else language_code(version)
     chapters = included_chapters(project.chapters(), volume_id)
     if not chapters:
         raise ValueError('Chưa có chương nào được chọn để ghép audio.')
@@ -965,10 +1084,12 @@ def merge_export(
         'toan-bo.mp3' if volume_id is None else f'tap-{volume_id:04d}.mp3'
     )
     volumes_count = len(project.volumes())
+    commercial_mode = is_commercial_project(project, version=version)
 
     # Accept an already-valid current export (including legacy merged-only exports), verifying the receipt once.
     if not restart and not rerun:
         existing: Path | None = None
+        existing_scope: str | None = None
         if (
             project.scope_audio_export_path(
                 version,
@@ -980,6 +1101,7 @@ def merge_export(
             == output
         ):
             existing = output
+            existing_scope = expected_scope
         elif volume_id is None and volumes_count == 1:
             alt_scope = str(chapters[0].volume_id)
             alt_out = project.audio_path(chapters[0].id, version).with_name(f'tap-{chapters[0].volume_id:04d}.mp3')
@@ -994,6 +1116,7 @@ def merge_export(
                 == alt_out
             ):
                 existing = alt_out
+                existing_scope = alt_scope
         elif volume_id is not None and volumes_count == 1:
             alt_out = project.audio_path(chapters[0].id, version).with_name('toan-bo.mp3')
             if (
@@ -1007,14 +1130,47 @@ def merge_export(
                 == alt_out
             ):
                 existing = alt_out
+                existing_scope = 'all'
         if existing is not None and existing.is_file() and existing.stat().st_size > 0:
-            if export_txt and (volume_id is None or volumes_count == 1):
-                try:
-                    _export_txt(project, progress, version=version)
-                except ValueError:
-                    pass
-            progress(f'MP3 ghép đã có: {existing}')
-            return existing
+            reuse_existing = True
+            if commercial_mode:
+                assert existing_scope is not None
+                cached_check = check_merged_commercial_eligibility(
+                    project,
+                    version,
+                    existing_scope,
+                    file_path=existing,
+                    expected_chapters=chapter_ids,
+                    expected_fingerprints=expected_fingerprints,
+                    verify_file_digest=True,
+                    verify_constituent_chapters=True,
+                )
+                if not cached_check.eligible:
+                    has_all_own_chapters = all(
+                        project.audio_current_path(
+                            c.id,
+                            version,
+                            allow_export=False,
+                            expected_fingerprints=expected_fingerprints,
+                        )
+                        is not None
+                        for c in chapters
+                    )
+                    if not has_all_own_chapters:
+                        raise CommercialVoiceError(
+                            cached_check.reason,
+                            code=cached_check.code,
+                            details=cached_check.to_dict(),
+                        )
+                    reuse_existing = False
+            if reuse_existing:
+                if export_txt and version != 'original' and (volume_id is None or volumes_count == 1):
+                    try:
+                        _export_txt(project, progress, version=version)
+                    except ValueError:
+                        pass
+                progress(f'MP3 ghép đã có: {existing}')
+                return existing
 
     missing_audio = [
         c.title for c in chapters
@@ -1028,6 +1184,21 @@ def merge_export(
     if missing_audio:
         raise ValueError('Còn chương chưa có tệp MP3 riêng để ghép: ' + ', '.join(missing_audio[:8]))
 
+    if commercial_mode:
+        for ch in chapters:
+            ch_expected_fp = (
+                expected_fingerprints.get(ch.id)
+                if expected_fingerprints is not None and ch.id in expected_fingerprints
+                else None
+            )
+            assert_chapter_commercial_eligible(
+                project,
+                ch.id,
+                version,
+                expected_fingerprint=ch_expected_fp,
+                verify_file_digest=True,
+            )
+
     if pause():
         raise PausedError('Đã tạm dừng trước khi ghép MP3 các chương.')
 
@@ -1039,6 +1210,21 @@ def merge_export(
     else:
         effective_merge = raw_merge
 
+    from ..projects import edition_exports
+
+    alt_single_scope = (
+        (str(chapters[0].volume_id) if volume_id is None else 'all')
+        if volumes_count == 1
+        else None
+    )
+    edition_exports.archive_current_export_as_previous(
+        project, version, expected_scope, reason='before_merge'
+    )
+    if alt_single_scope is not None:
+        edition_exports.archive_current_export_as_previous(
+            project, version, alt_single_scope, reason='before_merge'
+        )
+
     merged = Runner(project).merge_audio(
         chapters,
         version,
@@ -1049,6 +1235,31 @@ def merge_export(
     )
     if pause():
         raise PausedError('Đã tạm dừng sau khi ghép MP3 các chương.')
-    if export_txt and (volume_id is None or volumes_count == 1):
+    edition_exports.commit_published_export(
+        project,
+        version,
+        expected_scope,
+        output_path=merged,
+        retire_scopes=(alt_single_scope,) if alt_single_scope is not None else (),
+    )
+    record_merged_commercial_manifest(
+        project,
+        chapters,
+        version,
+        volume_id,
+        file_path=merged,
+    )
+    if commercial_mode:
+        assert_merged_commercial_eligible(
+            project,
+            version,
+            expected_scope,
+            file_path=merged,
+            expected_chapters=chapter_ids,
+            expected_fingerprints=expected_fingerprints,
+            verify_file_digest=True,
+            verify_constituent_chapters=True,
+        )
+    if export_txt and version != 'original' and (volume_id is None or volumes_count == 1):
         _export_txt(project, progress, version=version)
     return merged

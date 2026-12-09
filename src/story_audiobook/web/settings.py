@@ -63,6 +63,15 @@ TTS_ENGINE_GUIDANCE: dict[str, str] = {
         "Chuẩn bị môi trường Python đã cài sherpa-onnx và bộ mô hình Kokoro ONNX "
         "có dữ liệu phát âm cho ngôn ngữ cần đọc."
     ),
+    "espeak": (
+        "Chuẩn bị thư mục eSpeak NG chứa tệp espeak-ng và dữ liệu espeak-ng-data "
+        "(chạy CPU ngoại tuyến cho tiếng Anh và tiếng Trung; không cần bộ nhớ đệm VieNeu)."
+    ),
+    "supertonic": (
+        "Chuẩn bị môi trường Python đã cài supertonic (onnxruntime) và thư mục mô hình "
+        "Supertonic 3 ONNX kèm 10 giọng preset gốc F1–F5, M1–M5 (chạy CPU ngoại tuyến cho tiếng Anh; "
+        "Open RAIL-M yêu cầu công bố nội dung do máy tạo và không có bảo đảm pháp lý từ bên thứ ba)."
+    ),
 }
 
 
@@ -479,7 +488,7 @@ def resolve_engine_tts_profile(
     """Merge installed defaults and saved machine settings for a single TTS engine."""
     if engine not in TTS_ENGINES:
         raise SettingsValidationError(
-            t("Bộ đọc TTS chỉ chấp nhận 'vieneu', 'omnivoice' hoặc 'kokoro'."),
+            t("Bộ đọc TTS chỉ chấp nhận 'vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic'."),
             field="tts.engine",
             code="invalid_engine",
         )
@@ -525,7 +534,7 @@ def validate_installed_tts_profile(
     """Validate and normalize the profile dictionary returned by install_tts_engine."""
     if engine not in TTS_ENGINES:
         raise SettingsValidationError(
-            t("Bộ đọc TTS chỉ chấp nhận 'vieneu', 'omnivoice' hoặc 'kokoro'."),
+            t("Bộ đọc TTS chỉ chấp nhận 'vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic'."),
             field="tts.engine",
             code="invalid_engine",
         )
@@ -661,7 +670,7 @@ def validate_tts_payload(
     )
     if engine not in TTS_ENGINES:
         raise SettingsValidationError(
-            t("Bộ đọc TTS chỉ chấp nhận 'vieneu', 'omnivoice' hoặc 'kokoro'."),
+            t("Bộ đọc TTS chỉ chấp nhận 'vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic'."),
             field="tts.engine",
         )
 
@@ -718,7 +727,7 @@ def validate_tts_probe_payload(
     engine = _clean_text(payload.get("engine"), field="tts.engine", label="Bộ đọc TTS", allow_empty=False)
     if engine not in TTS_ENGINES:
         raise SettingsValidationError(
-            t("Bộ đọc TTS chỉ chấp nhận 'vieneu', 'omnivoice' hoặc 'kokoro'."),
+            t("Bộ đọc TTS chỉ chấp nhận 'vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic'."),
             field="tts.engine",
         )
     profile = _validate_single_tts_profile(

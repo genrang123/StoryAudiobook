@@ -45,7 +45,10 @@ from .service import (
     WebService,
     WebServiceError,
     parse_optional_expected_ai,
+    parse_optional_expected_language,
+    parse_optional_expected_purpose,
     parse_optional_expected_run,
+    parse_optional_media_language,
     parse_optional_media_pins,
     sanitize_upload_filename,
 )
@@ -102,7 +105,9 @@ _MAX_JSON_BYTES = 1 * 1024 * 1024
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
 _CHAPTER_AUDIO_RE = re.compile(r"^/api/projects/([^/]+)/chapters/(\d+)/audio$")
+_PREVIOUS_MERGED_AUDIO_RE = re.compile(r"^/api/projects/([^/]+)/audio/merged/previous$")
 _PROJECT_SUB_RE = re.compile(r"^/api/projects/([^/]+)(?:/(volumes|consent|run|pause|job|audio/merged))?$")
+_PROJECT_EDITION_PATCH_RE = re.compile(r"^/api/projects/([^/]+)/edition$")
 _PROJECT_DELETE_RE = re.compile(r"^/api/projects/([^/]+)$")
 _OMNI_VOICE_ITEM_RE = re.compile(r"^/api/tts/omnivoice/voices/([^/]+)$")
 
@@ -231,6 +236,39 @@ def _parse_optional_header_expected_run(raw_header: str | None) -> int | None:
             code="invalid_expected_run",
         )
     return int(cleaned)
+
+
+def _parse_optional_query_expected_language(query: dict[str, list[str]]) -> str | None:
+    raw_values = query.get("expected_language")
+    if raw_values is None:
+        return None
+    if len(raw_values) != 1:
+        raise WebServiceError(
+            t("Mã ngôn ngữ kỳ vọng (expected_language) không hợp lệ."),
+            status=400,
+            code="invalid_expected_language",
+        )
+    cleaned = raw_values[0].strip()
+    if not cleaned:
+        raise WebServiceError(
+            t("Mã ngôn ngữ kỳ vọng (expected_language) không hợp lệ."),
+            status=400,
+            code="invalid_expected_language",
+        )
+    return parse_optional_expected_language({"expected_language": cleaned})
+
+
+def _parse_optional_header_expected_language(raw_header: str | None) -> str | None:
+    if raw_header is None:
+        return None
+    cleaned = raw_header.strip()
+    if not cleaned:
+        raise WebServiceError(
+            t("Mã ngôn ngữ kỳ vọng (expected_language) không hợp lệ."),
+            status=400,
+            code="invalid_expected_language",
+        )
+    return parse_optional_expected_language({"expected_language": cleaned})
 
 
 def _content_disposition_attachment(filename: str) -> str:
@@ -866,9 +904,36 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                 chapter_id = int(chapter_match.group(2))
                 download = query.get("download", ["0"])[0] in {"1", "true", "yes"}
                 expected_run, expected_rev = parse_optional_media_pins(query)
+                language = parse_optional_media_language(query)
                 with self.server.service.open_chapter_audio_stream(
                     project_id,
                     chapter_id,
+                    language=language,
+                    download=download,
+                    expected_run_number=expected_run,
+                    expected_audio_revision=expected_rev,
+                ) as stream:
+                    self._serve_audio_handle(
+                        stream.handle,
+                        stream.download_name,
+                        download=download,
+                        file_size=stream.file_size,
+                    )
+                return
+
+            prev_merged_match = _PREVIOUS_MERGED_AUDIO_RE.fullmatch(path)
+            if prev_merged_match is not None:
+                project_id = unquote(prev_merged_match.group(1))
+                vol_param = query.get("volume_id")
+                vol_id = _parse_optional_volume_id(vol_param[0])[0] if vol_param is not None else None
+                download = query.get("download", ["0"])[0] in {"1", "true", "yes"}
+                expected_run, expected_rev = parse_optional_media_pins(query)
+                language = parse_optional_media_language(query)
+                with self.server.service.open_previous_merged_audio_stream(
+                    project_id,
+                    volume_id=vol_id,
+                    language=language,
+                    download=download,
                     expected_run_number=expected_run,
                     expected_audio_revision=expected_rev,
                 ) as stream:
@@ -917,9 +982,12 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                     vol_id = _parse_optional_volume_id(vol_param[0])[0] if vol_param is not None else None
                     download = query.get("download", ["0"])[0] in {"1", "true", "yes"}
                     expected_run, expected_rev = parse_optional_media_pins(query)
+                    language = parse_optional_media_language(query)
                     with self.server.service.open_merged_audio_stream(
                         project_id,
                         volume_id=vol_id,
+                        language=language,
+                        download=download,
                         expected_run_number=expected_run,
                         expected_audio_revision=expected_rev,
                     ) as stream:
@@ -1090,11 +1158,29 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                         expected_run = (
                             query_expected_run if query_expected_run is not None else header_expected_run
                         )
+                        query_expected_lang = _parse_optional_query_expected_language(query)
+                        header_expected_lang = _parse_optional_header_expected_language(
+                            self.headers.get("X-Expected-Language")
+                        )
+                        if (
+                            query_expected_lang is not None
+                            and header_expected_lang is not None
+                            and query_expected_lang != header_expected_lang
+                        ):
+                            raise WebServiceError(
+                                t("Mã ngôn ngữ kỳ vọng (expected_language) không hợp lệ."),
+                                status=400,
+                                code="invalid_expected_language",
+                            )
+                        expected_lang = (
+                            query_expected_lang if query_expected_lang is not None else header_expected_lang
+                        )
                         detail = self.server.service.append_volume_from_upload(
                             project_id,
                             safe_filename,
                             temp_path,
                             expected_run_number=expected_run,
+                            expected_language=expected_lang,
                         )
                     finally:
                         self.server.service.cleanup_temp_upload(temp_path)
@@ -1109,6 +1195,8 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                     else:
                         vol_id, use_saved = None, True
                     expected_run = parse_optional_expected_run(body)
+                    expected_lang = parse_optional_expected_language(body)
+                    expected_purpose = parse_optional_expected_purpose(body)
                     raw_model = body.get("model") if "model" in body else body.get("expected_model")
                     expected_model = raw_model if isinstance(raw_model, str) else None
                     raw_scope_rev = (
@@ -1124,6 +1212,8 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                         use_saved_volume=use_saved,
                         expected_run_number=expected_run,
                         expected_model=expected_model,
+                        expected_language=expected_lang,
+                        expected_purpose=expected_purpose,
                         scope_revision=scope_rev,
                     )
                     self._send_json(HTTPStatus.OK, detail)
@@ -1148,6 +1238,8 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                             )
                         chapter_id = raw_ch
                     expected_run = parse_optional_expected_run(body)
+                    expected_lang = parse_optional_expected_language(body)
+                    expected_purpose = parse_optional_expected_purpose(body)
                     raw_scope_rev = (
                         body.get("scope_revision")
                         if "scope_revision" in body
@@ -1194,6 +1286,8 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                         volume_id=vol_id,
                         chapter_id=chapter_id,
                         expected_run_number=expected_run,
+                        expected_language=expected_lang,
+                        expected_purpose=expected_purpose,
                         scope_revision=scope_rev,
                         expected_endpoint=expected_endpoint,
                         expected_model=expected_model,
@@ -1258,7 +1352,8 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         omni_voice_match = _OMNI_VOICE_ITEM_RE.fullmatch(path)
-        if omni_voice_match is None and not is_studio_patch_path(path):
+        edition_match = _PROJECT_EDITION_PATCH_RE.fullmatch(path)
+        if omni_voice_match is None and edition_match is None and not is_studio_patch_path(path):
             self._send_error_json(
                 WebServiceError(
                     t("Phương thức HTTP không được hỗ trợ cho đường dẫn này."),
@@ -1280,6 +1375,73 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, payload)
                 return
             body = self._read_json_body()
+            if edition_match is not None:
+                project_id = unquote(edition_match.group(1))
+                if "expected_run_number" not in body or body.get("expected_run_number") is None:
+                    raise WebServiceError(
+                        t("Thiếu mã phiên bản hiện hành (expected_run_number). Hãy tải lại dự án trước khi thao tác."),
+                        status=400,
+                        code="missing_expected_run",
+                    )
+                expected_run = parse_optional_expected_run(body)
+                if "expected_language" not in body or body.get("expected_language") is None:
+                    raise WebServiceError(
+                        t("Thiếu mã ngôn ngữ kỳ vọng (expected_language). Hãy tải lại dự án trước khi thao tác."),
+                        status=400,
+                        code="missing_expected_language",
+                    )
+                raw_expected_lang = body.get("expected_language")
+                if not isinstance(raw_expected_lang, str) or not raw_expected_lang.strip():
+                    raise WebServiceError(
+                        t("Mã ngôn ngữ kỳ vọng (expected_language) không hợp lệ."),
+                        status=400,
+                        code="invalid_expected_language",
+                    )
+                expected_lang = parse_optional_expected_language({"expected_language": raw_expected_lang})
+                expected_purpose = (
+                    parse_optional_expected_purpose({"expected_purpose": body.get("expected_purpose")})
+                    if "expected_purpose" in body and body.get("expected_purpose") is not None
+                    else None
+                )
+                raw_expected_source = body.get("expected_source_language")
+                if raw_expected_source is not None and not isinstance(raw_expected_source, str):
+                    raise WebServiceError(
+                        t("Mã ngôn ngữ gốc kỳ vọng (expected_source_language) không hợp lệ."),
+                        status=400,
+                        code="invalid_expected_source_language",
+                    )
+                raw_expected_tts = body.get("expected_tts_engine")
+                if raw_expected_tts is not None and not isinstance(raw_expected_tts, str):
+                    raise WebServiceError(
+                        t("Tên bộ đọc kỳ vọng (expected_tts_engine) không hợp lệ."),
+                        status=400,
+                        code="invalid_expected_tts_engine",
+                    )
+                if "volume_id" in body:
+                    vol_id, use_saved = _parse_optional_volume_id(body.get("volume_id"))
+                else:
+                    vol_id, use_saved = None, True
+                edition_kwargs: dict[str, Any] = {
+                    "language": body.get("language"),
+                    "purpose": body.get("purpose") if "purpose" in body else None,
+                    "source_language": body.get("source_language") if "source_language" in body else None,
+                    "source_confirmed": body.get("source_confirmed") if "source_confirmed" in body else None,
+                    "volume_id": vol_id,
+                    "use_saved_volume": use_saved,
+                    "expected_run_number": expected_run,
+                    "expected_language": expected_lang,
+                    "expected_purpose": expected_purpose,
+                    "expected_source_language": raw_expected_source,
+                    "expected_tts_engine": raw_expected_tts,
+                }
+                if "tts_engine" in body:
+                    edition_kwargs["tts_engine"] = body.get("tts_engine")
+                detail = self.server.service.update_project_edition(
+                    project_id,
+                    **edition_kwargs,
+                )
+                self._send_json(HTTPStatus.OK, detail)
+                return
             studio_handled = dispatch_studio_patch(self.server.studio_controller, path, body)
             if studio_handled is not None:
                 self._send_json(studio_handled[0], studio_handled[1])

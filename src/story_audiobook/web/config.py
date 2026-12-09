@@ -36,7 +36,7 @@ TTS_RUNTIME_DIRNAME = ".tts-runtime"
 LEGACY_QSETTINGS_SUBKEY = r"Software\StoryAudiobook\StoryAudiobook"
 DISABLE_LEGACY_ENV = "STORY_AUDIOBOOK_DISABLE_LEGACY_MIGRATION"
 
-TTS_ENGINES: tuple[str, ...] = ("vieneu", "omnivoice", "kokoro")
+TTS_ENGINES: tuple[str, ...] = ("vieneu", "omnivoice", "kokoro", "espeak", "supertonic")
 TTS_DEVICES: tuple[str, ...] = ("cpu", "cuda")
 TTS_PROFILE_FIELDS: tuple[str, ...] = ("python", "model", "device", "hf_cache")
 
@@ -651,8 +651,17 @@ def installed_tts(engine: str, *, runtime_root: Path | None = None) -> dict[str,
     )
     python = next((p for p in python_candidates if p.is_file()), python_candidates[0])
     models = runtime / "models"
-    model: Path | None = models / ("OmniVoice" if engine == "omnivoice" else "Kokoro")
-    if engine == "vieneu":
+    if engine == "omnivoice":
+        model: Path | None = models / "OmniVoice"
+    elif engine == "espeak":
+        espeak_primary = models / "eSpeakNG"
+        espeak_alt = models / "eSpeak NG"
+        model = espeak_primary if espeak_primary.is_dir() else (espeak_alt if espeak_alt.is_dir() else espeak_primary)
+    elif engine == "supertonic":
+        st_primary = models / "Supertonic3"
+        st_alt = models / "supertonic-3"
+        model = st_primary if st_primary.is_dir() else (st_alt if st_alt.is_dir() else st_primary)
+    elif engine == "vieneu":
         repository = models / "models--pnnbao-ump--VieNeu-TTS-v3-Turbo"
         try:
             revision = (repository / "refs" / "main").read_text(encoding="utf-8").strip()
@@ -661,9 +670,16 @@ def installed_tts(engine: str, *, runtime_root: Path | None = None) -> dict[str,
         model = None
         if len(revision) == 40 and all(ch in "0123456789abcdef" for ch in revision):
             model = repository / "snapshots" / revision
+    else:
+        model = models / "Kokoro"
+    model_exists = model is not None and model.is_dir()
+    if engine == "espeak" and not python.is_file() and model_exists:
+        host_python = Path(sys.executable)
+        if host_python.is_file():
+            python = host_python
     return {
         "python": str(python) if python.is_file() else "",
-        "model": str(model) if model is not None and model.is_dir() else "",
+        "model": str(model) if model_exists and model is not None else "",
         "device": "cpu",
         "hf_cache": str(models) if engine == "vieneu" and models.is_dir() else "",
     }

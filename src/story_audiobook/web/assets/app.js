@@ -108,12 +108,24 @@
   const NORMAL_POLL_MS = 800;
   const PAUSE_FAST_POLL_MS = 200;
   const PAUSE_FAST_POLL_WINDOW_MS = 3500;
-  const TTS_INSTALL_ENGINES = ["vieneu", "kokoro", "omnivoice"];
+  const TTS_INSTALL_ENGINES = ["vieneu", "kokoro", "omnivoice", "espeak", "supertonic"];
+  const TTS_CPU_ONLY_ENGINES = new Set(["espeak", "supertonic"]);
   const TTS_ENGINE_LABELS = {
     vieneu: "VieNeu",
     kokoro: "Kokoro ONNX",
     omnivoice: "OmniVoice",
+    espeak: "eSpeak NG",
+    supertonic: "Supertonic 3",
   };
+  const SUPERTONIC_OPENRAIL_LICENSE_URL =
+    "https://huggingface.co/Supertone/supertonic-3/blob/3cadd1ee6394adea1bd021217a0e650ede09a323/LICENSE";
+
+  function isCpuOnlyTtsEngine(engine) {
+    const cleaned = typeof engine === "string" ? engine.trim().toLowerCase() : "";
+    return TTS_CPU_ONLY_ENGINES.has(cleaned);
+  }
+  const SOURCE_PRESET_CODES = new Set(["vi", "en", "zh", "ja", "ko"]);
+  const SOURCE_BCP47_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
   const TTS_INSTALL_POLL_MS = 700;
   const TTS_INSTALL_ACTIVE_STORAGE_KEY = "story_audiobook_tts_install_active";
   const SETTINGS_VALID_TABS = new Set(["ai", "tts", "overview"]);
@@ -259,6 +271,13 @@
     omniDeleteVoiceBusy: false,
     omniDeleteVoiceTarget: null,
     omniDeleteVoiceError: null,
+    // Multilingual edition & single-voice confirmation state
+    editionBusy: false,
+    editionReqSeq: 0,
+    editionSourceEditorOpen: false,
+    editionSourceScopeKey: "",
+    singleVoiceBusy: false,
+    pendingSingleVoice: null,
   };
 
   const dialogOpeners = new WeakMap();
@@ -300,6 +319,21 @@
     readerChapterInclusion: document.getElementById("reader-chapter-inclusion"),
     readerChapterExcludedPill: document.getElementById("reader-chapter-excluded-pill"),
     readerChapterInclusionBtn: document.getElementById("reader-chapter-inclusion-btn"),
+    editionBar: document.getElementById("edition-bar"),
+    editionLanguageSelect: document.getElementById("edition-language-select"),
+    editionPurposeSelect: document.getElementById("edition-purpose-select"),
+    editionModeBadge: document.getElementById("edition-mode-badge"),
+    editionRightsPill: document.getElementById("edition-rights-pill"),
+    editionRebuildPill: document.getElementById("edition-rebuild-pill"),
+    editionSourceBar: document.getElementById("edition-source-bar"),
+    editionSourceStatus: document.getElementById("edition-source-status"),
+    editionSourceEditToggle: document.getElementById("edition-source-edit-toggle"),
+    editionSourceControls: document.getElementById("edition-source-controls"),
+    editionSourceSelect: document.getElementById("edition-source-select"),
+    editionSourceCustomInput: document.getElementById("edition-source-custom-input"),
+    editionSourceConfirmWrap: document.getElementById("edition-source-confirm-wrap"),
+    editionSourceConfirmBtn: document.getElementById("edition-source-confirm-btn"),
+    editionRightsNote: document.getElementById("edition-rights-note"),
     outputToggleBtn: document.getElementById("output-toggle-btn"),
     runPickerWrap: document.getElementById("run-picker-wrap"),
     runSelect: document.getElementById("run-select"),
@@ -324,6 +358,14 @@
     downloadMergedLink: document.getElementById("download-merged-link"),
     playMergedAction: document.getElementById("play-merged-action"),
     playMergedBtn: document.getElementById("play-merged-btn"),
+    outputPreviousExport: document.getElementById("output-previous-export"),
+    previousExportBadge: document.getElementById("previous-export-badge"),
+    previousExportRebuildNote: document.getElementById("previous-export-rebuild-note"),
+    previousExportCaption: document.getElementById("previous-export-caption"),
+    playPreviousExportAction: document.getElementById("play-previous-export-action"),
+    playPreviousExportBtn: document.getElementById("play-previous-export-btn"),
+    downloadPreviousExportAction: document.getElementById("download-previous-export-action"),
+    downloadPreviousExportLink: document.getElementById("download-previous-export-link"),
     playerDownloadLink: document.getElementById("player-download-link"),
     jobStatusBox: document.getElementById("job-status-box"),
     jobStatusText: document.getElementById("job-status-text"),
@@ -333,6 +375,8 @@
     voicesHeading: document.getElementById("voices-heading"),
     sidebarOmniAddVoiceWrap: document.getElementById("sidebar-omni-add-voice-wrap"),
     sidebarOmniAddVoiceBtn: document.getElementById("sidebar-omni-add-voice-btn"),
+    sidebarEditionEngineRow: document.getElementById("sidebar-edition-engine-row"),
+    editionTtsEngineSelect: document.getElementById("edition-tts-engine-select"),
     sidebarTtsInstall: document.getElementById("sidebar-tts-install"),
     voicesEmpty: document.getElementById("voices-empty"),
     voiceList: document.getElementById("voice-list"),
@@ -386,6 +430,8 @@
     consentRun: document.getElementById("consent-run"),
     consentScopeLabel: document.getElementById("consent-scope-label"),
     consentScope: document.getElementById("consent-scope"),
+    consentEditionLabel: document.getElementById("consent-edition-label"),
+    consentEdition: document.getElementById("consent-edition"),
     consentPhaseLabel: document.getElementById("consent-phase-label"),
     consentPhase: document.getElementById("consent-phase"),
     consentEndpoint: document.getElementById("consent-endpoint"),
@@ -445,6 +491,7 @@
     settingsTtsEngine: document.getElementById("settings-tts-engine"),
     settingsProbeTtsBtn: document.getElementById("settings-probe-tts-btn"),
     settingsTtsGuidance: document.getElementById("settings-tts-guidance"),
+    settingsTtsLicenseNote: document.getElementById("settings-tts-license-note"),
     settingsProbeTtsResult: document.getElementById("settings-probe-tts-result"),
     settingsTtsInstall: document.getElementById("settings-tts-install"),
     settingsVoiceLibraryBlock: document.getElementById("settings-voice-library-block"),
@@ -564,6 +611,15 @@
     omniDeleteVoiceFeedback: document.getElementById("omni-delete-voice-feedback"),
     omniDeleteVoiceCancelBtn: document.getElementById("omni-delete-voice-cancel-btn"),
     omniDeleteVoiceConfirmBtn: document.getElementById("omni-delete-voice-confirm-btn"),
+    // Single-voice overwrite confirmation dialog
+    singleVoiceDialog: document.getElementById("single-voice-dialog"),
+    singleVoiceForm: document.getElementById("single-voice-form"),
+    singleVoiceDesc: document.getElementById("single-voice-desc"),
+    singleVoiceTargetName: document.getElementById("single-voice-target-name"),
+    singleVoiceTargetMeta: document.getElementById("single-voice-target-meta"),
+    singleVoiceError: document.getElementById("single-voice-error"),
+    singleVoiceCancelBtn: document.getElementById("single-voice-cancel-btn"),
+    singleVoiceConfirmBtn: document.getElementById("single-voice-confirm-btn"),
   };
 
   // ------------------------------------------------------------------
@@ -698,12 +754,265 @@
     return null;
   }
 
-  function buildVolumeQuery(volumeId) {
+  function buildVolumeQuery(volumeId, language = "") {
+    const parts = [];
     const validId = parsePositiveVolumeId(volumeId);
     if (validId !== null) {
-      return `?volume_id=${encodeURIComponent(String(validId))}`;
+      parts.push(`volume_id=${encodeURIComponent(String(validId))}`);
     }
-    return "";
+    const cleanLang = typeof language === "string" ? language.trim().toLowerCase() : "";
+    if (cleanLang) {
+      parts.push(`language=${encodeURIComponent(cleanLang)}`);
+    }
+    return parts.length > 0 ? `?${parts.join("&")}` : "";
+  }
+
+  function getDetailEdition(detail = state.projectDetail) {
+    return detail && detail.edition && typeof detail.edition === "object" ? detail.edition : null;
+  }
+
+  function getEditionLanguage(detail = state.projectDetail) {
+    const ed = getDetailEdition(detail);
+    if (!ed || typeof ed.language !== "string") return "";
+    return ed.language.trim().toLowerCase();
+  }
+
+  function getEditionLanguageLabel(code, fallback = "") {
+    const base = String(code || "").trim().toLowerCase().split("-")[0];
+    if (base === "vi") return t("Tiếng Việt");
+    if (base === "en") return t("Tiếng Anh (Mỹ)");
+    if (base === "zh") return t("Quan thoại (Giản thể)");
+    if (base === "ja") return t("Tiếng Nhật");
+    if (base === "ko") return t("Tiếng Hàn");
+    return fallback || code || "";
+  }
+
+  function getSourceLanguageLabel(code, fallback = "") {
+    const raw = String(code || "").trim();
+    const lower = raw.toLowerCase();
+    const base = lower.split("-")[0];
+    let friendly = "";
+    if (base === "vi") friendly = t("Tiếng Việt");
+    else if (base === "en") friendly = t("Tiếng Anh");
+    else if (base === "zh") friendly = t("Tiếng Trung");
+    else if (base === "ja") friendly = t("Tiếng Nhật");
+    else if (base === "ko") friendly = t("Tiếng Hàn");
+    if (friendly && raw.includes("-")) {
+      return `${friendly} (${raw})`;
+    }
+    if (friendly) return friendly;
+    if (fallback && String(fallback).trim()) return String(fallback).trim();
+    return raw || t("Chưa rõ");
+  }
+
+  function isValidSourceBcp47(raw) {
+    const cleaned = String(raw || "").trim();
+    if (!cleaned) return false;
+    const lower = cleaned.toLowerCase();
+    if (lower === "other" || lower === "unknown" || lower === "und") return false;
+    return SOURCE_BCP47_RE.test(cleaned);
+  }
+
+  function resolveSelectedSourceLanguageCode() {
+    const selVal = String((els.editionSourceSelect && els.editionSourceSelect.value) || "").trim();
+    if (!selVal) return "";
+    if (selVal === "other") {
+      const customVal = String((els.editionSourceCustomInput && els.editionSourceCustomInput.value) || "").trim();
+      return isValidSourceBcp47(customVal) ? customVal : "";
+    }
+    return isValidSourceBcp47(selVal) ? selVal : "";
+  }
+
+  function syncEditionSourceControlsState(detail = state.projectDetail) {
+    const edition = getDetailEdition(detail);
+    if (!detail || !edition) return;
+    const jobActive = Boolean(detail.job && detail.job.active);
+    const controlsDisabled = Boolean(jobActive || state.editionBusy || state.busyUpload);
+    const rawSrc = typeof edition.source_language === "string" ? edition.source_language.trim() : "";
+    const isUnknownSrc = !rawSrc || rawSrc.toLowerCase() === "unknown" || rawSrc.toLowerCase() === "und";
+    const confirmed = edition.source_confirmed !== false && !isUnknownSrc;
+    const selVal = String((els.editionSourceSelect && els.editionSourceSelect.value) || "").trim();
+    const isCustom = selVal === "other";
+    if (els.editionSourceCustomInput) {
+      els.editionSourceCustomInput.hidden = !isCustom;
+      els.editionSourceCustomInput.disabled = controlsDisabled;
+    }
+    const resolvedCode = resolveSelectedSourceLanguageCode();
+    if (els.editionSourceConfirmBtn) {
+      const sameConfirmed = Boolean(confirmed && resolvedCode && resolvedCode.toLowerCase() === rawSrc.toLowerCase());
+      els.editionSourceConfirmBtn.textContent = confirmed ? t("Cập nhật ngôn ngữ gốc") : t("Xác nhận ngôn ngữ gốc");
+      els.editionSourceConfirmBtn.disabled = controlsDisabled || !resolvedCode || sameConfirmed;
+    }
+  }
+
+  function isOriginalReadingEdition(edition) {
+    if (!edition || typeof edition !== "object") return false;
+    const mode = typeof edition.mode === "string" ? edition.mode.trim().toLowerCase() : "";
+    if (mode === "original" || mode === "read_original" || mode === "source") return true;
+    const src = typeof edition.source_language === "string" ? edition.source_language.trim().toLowerCase().split("-")[0] : "";
+    const tgt = typeof edition.language === "string" ? edition.language.trim().toLowerCase().split("-")[0] : "";
+    return Boolean(!mode && edition.source_confirmed && src && tgt && src === tgt);
+  }
+
+  function evaluateEditionRights(edition) {
+    const purpose = edition && String(edition.purpose || "").trim().toLowerCase() === "commercial"
+      ? "commercial"
+      : "personal";
+    if (purpose !== "commercial") {
+      return {
+        purpose: "personal",
+        status: "personal",
+        pillText: t("Cá nhân"),
+        tone: "personal",
+        noteText: "",
+      };
+    }
+    const rightsObj = edition && edition.rights && typeof edition.rights === "object" ? edition.rights : null;
+    const rawState = String(
+      (rightsObj && (rightsObj.status || rightsObj.state)) ||
+      (edition && edition.rights_state) ||
+      "",
+    ).trim().toLowerCase();
+    const blockedStates = new Set([
+      "unverified",
+      "blocked",
+      "ineligible",
+      "commercial_blocked",
+      "unknown_engine",
+      "blocked_non_commercial",
+      "unverified_voice_rights",
+      "unverified_assets",
+      "commercial_voice_ineligible",
+      "commercial_rights_unverified",
+    ]);
+    const explicitlyDenied = Boolean(
+      blockedStates.has(rawState) ||
+      (rightsObj && (
+        rightsObj.export_allowed === false ||
+        rightsObj.audio_allowed === false ||
+        rightsObj.engine_eligible === false ||
+        rightsObj.commercial_ready === false ||
+        rightsObj.eligible === false
+      )) ||
+      (edition && (
+        edition.commercial_ready === false ||
+        edition.commercial_eligible === false
+      )),
+    );
+    const explicitlyVerified = !explicitlyDenied && Boolean(
+      (rightsObj && rightsObj.commercial_ready === true) ||
+      (rightsObj && rightsObj.commercial_ready === undefined && rightsObj.eligible === true) ||
+      (edition && edition.commercial_ready === true) ||
+      (edition && edition.commercial_ready === undefined && edition.commercial_eligible === true) ||
+      (!rightsObj && (rawState === "verified" || rawState === "commercial_ready" || rawState === "eligible")),
+    );
+    const rawReason = String(
+      (rightsObj && (rightsObj.message || rightsObj.reason)) ||
+      (edition && (edition.rights_message || edition.commercial_reason)) ||
+      "",
+    ).trim();
+    const effectiveEngine = String(
+      (edition && (edition.tts_engine || edition.tts_engine_override)) || "",
+    ).trim().toLowerCase();
+    const supertonicDisclosure = effectiveEngine === "supertonic";
+    if (explicitlyVerified) {
+      return {
+        purpose: "commercial",
+        status: "verified",
+        pillText: t("Đủ quyền bán"),
+        tone: "verified",
+        noteText: rawReason,
+        supertonicDisclosure,
+      };
+    }
+    return {
+      purpose: "commercial",
+      status: "unverified",
+      pillText: t("Chưa xác minh quyền bán"),
+      tone: "unverified",
+      noteText: rawReason || t("Bản Để bán yêu cầu tất cả giọng trong MP3 đã được xác minh quyền thương mại. Bạn vẫn có thể dịch và biên tập trước."),
+      supertonicDisclosure,
+    };
+  }
+
+  function resolveEditionEngineChoices(edition) {
+    if (!edition || typeof edition !== "object") return [];
+    const seen = new Set();
+    const out = [];
+    const pushEngine = (rawId, meta = null) => {
+      const id = normalizeTtsEngine(rawId);
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      out.push({
+        id,
+        label: getTtsEngineLabel(id) || id,
+        configured: meta && typeof meta.configured === "boolean" ? meta.configured : undefined,
+        commercial_supported: meta && typeof meta.commercial_supported === "boolean" ? meta.commercial_supported : undefined,
+      });
+    };
+    if (Array.isArray(edition.tts_engine_choices) && edition.tts_engine_choices.length > 0) {
+      for (const item of edition.tts_engine_choices) {
+        if (!item || typeof item !== "object" || item.compatible === false) continue;
+        pushEngine(item.id || item.engine, item);
+      }
+    } else {
+      const lang = typeof edition.language === "string" ? edition.language.trim().toLowerCase().split("-")[0] : "vi";
+      const defaults = lang === "vi"
+        ? ["vieneu", "omnivoice"]
+        : (lang === "en" || lang === "zh" ? ["kokoro", "espeak", "omnivoice"] : ["omnivoice"]);
+      for (const engId of defaults) {
+        pushEngine(engId);
+      }
+      if (edition.tts_engine) pushEngine(edition.tts_engine);
+    }
+    if (edition.tts_engine_override) {
+      pushEngine(edition.tts_engine_override);
+    }
+    return out;
+  }
+
+  function detailNeedsRebuild(detail) {
+    if (!detail || typeof detail !== "object") return false;
+    const ed = getDetailEdition(detail);
+    if (ed && (ed.must_rebuild || ed.needs_rebuild || ed.export_stale || ed.audio_stale)) return true;
+    if (detail.must_rebuild || detail.needs_rebuild || detail.export_stale) return true;
+    if (detail.merged_audio && (detail.merged_audio.stale || detail.merged_audio.must_rebuild || detail.merged_audio.needs_rebuild)) {
+      return true;
+    }
+    if (Array.isArray(detail.chapters)) {
+      return detail.chapters.some((ch) => ch && ch.included !== false && (ch.audio_stale || ch.must_rebuild || ch.needs_rebuild));
+    }
+    return false;
+  }
+
+  function resolvePreviousExportDescriptor(detail) {
+    if (!detail || typeof detail !== "object") return null;
+    const ed = getDetailEdition(detail);
+    const raw = (ed && ed.previous_export && typeof ed.previous_export === "object")
+      ? ed.previous_export
+      : (detail.previous_export && typeof detail.previous_export === "object" ? detail.previous_export : null);
+    if (!raw) return null;
+    const streamUrl = raw.stream_url || raw.url || null;
+    const downloadUrl = raw.download_url || raw.url || null;
+    if (!streamUrl && !downloadUrl) return null;
+    const langCode = String(raw.language || (ed && ed.language) || "").trim().toLowerCase();
+    const langLabel = langCode ? getEditionLanguageLabel(langCode, raw.language_label || "") : "";
+    const scope = raw.scope || (detail.selected_volume_id === null ? "all" : String(detail.selected_volume_id));
+    const scopeLabel = raw.scope_label || (scope === "all" ? t("Toàn bộ truyện") : describeScope(detail, detail.selected_volume_id));
+    return {
+      streamUrl,
+      downloadUrl,
+      filename: raw.filename || "",
+      scope,
+      scopeLabel,
+      language: langCode,
+      languageLabel: langLabel,
+      label: raw.label || "",
+      audioRevision: raw.audio_revision || "",
+      commercialEligible: typeof raw.commercial_eligible === "boolean" ? raw.commercial_eligible : null,
+      commercialReason: String(raw.commercial_reason || "").trim(),
+      key: `prev-export:${detail.id}:${langCode || "default"}:${scope}:${raw.audio_revision || streamUrl || downloadUrl}`,
+    };
   }
 
   function formatTimeShort(isoString) {
@@ -2388,10 +2697,15 @@
     if (durStr) metaParts.push(durStr);
     const wordsStr = formatWordCount(ch.word_count);
     if (wordsStr) metaParts.push(wordsStr);
-    if (!durStr) {
+    if (ch.audio_stale || ch.must_rebuild || ch.needs_rebuild) {
+      metaParts.push(t("Cần tạo lại"));
+    } else if (!durStr) {
       if (ch.audio_ready) metaParts.push(t("MP3 sẵn sàng"));
       else if (ch.audio_merged_only) metaParts.push(t("Trong MP3 gộp"));
       else if (ch.translation_state === "complete") metaParts.push(t("Đã dịch"));
+    }
+    if (ch.needs_review || Number(ch.review_count || 0) > 0) {
+      metaParts.push(t("Cần xem lại"));
     }
     return metaParts.join(" · ");
   }
@@ -3001,7 +3315,8 @@
     const volTag = detail.selected_volume_id === null || detail.selected_volume_id === undefined
       ? "all"
       : String(detail.selected_volume_id);
-    return `${detail.id}:${runNum}:${volTag}`;
+    const langTag = getEditionLanguage(detail);
+    return langTag ? `${detail.id}:${runNum}:${volTag}:${langTag}` : `${detail.id}:${runNum}:${volTag}`;
   }
 
   function classifyPhaseVisualStatus(phase) {
@@ -3584,6 +3899,8 @@
           detail: hasValidPhases ? detail : null,
           chapter: hasValidPhases ? chapter : null,
           apiRequest,
+          showToast,
+          onSentenceMutated: handleSentenceMutated,
         });
       } catch (_err) {
         // Keep Studio orchestration resilient if translation view throws.
@@ -3601,6 +3918,8 @@
           apiRequest,
           showToast,
           ttsInstall: ttsInstallBridge,
+          onRequestSingleVoice: requestSingleVoiceAssignment,
+          onChangeEditionEngine: handleEditionEngineChange,
         });
       } catch (_err) {
         // Keep Studio orchestration resilient if voices view throws.
@@ -4050,11 +4369,331 @@
     }
   }
 
+  function renderEditionBar(detail) {
+    if (!els.editionBar) return;
+    const edition = getDetailEdition(detail);
+    if (!detail || !edition) {
+      els.editionBar.hidden = true;
+      return;
+    }
+
+    els.editionBar.hidden = false;
+    const jobActive = Boolean(detail.job && detail.job.active);
+    const controlsDisabled = Boolean(jobActive || state.editionBusy || state.busyUpload);
+    const activeLang = getEditionLanguage(detail) || "vi";
+    const activeLangLabel = getEditionLanguageLabel(activeLang, edition.language_label || "");
+
+    if (els.editionLanguageSelect) {
+      const rawAvail = Array.isArray(edition.available_languages) && edition.available_languages.length > 0
+        ? edition.available_languages
+        : ["vi", "en", "zh"];
+      const entries = [];
+      const seen = new Set();
+      for (const item of rawAvail) {
+        const code = typeof item === "string"
+          ? item.trim().toLowerCase()
+          : (item && typeof item.code === "string" ? item.code.trim().toLowerCase() : (item && typeof item.language === "string" ? item.language.trim().toLowerCase() : ""));
+        if (!code || seen.has(code)) continue;
+        seen.add(code);
+        const explicitLabel = item && typeof item === "object" && typeof item.label === "string" ? item.label.trim() : "";
+        entries.push({ code, label: getEditionLanguageLabel(code, explicitLabel) });
+      }
+      if (!seen.has(activeLang)) {
+        entries.unshift({ code: activeLang, label: activeLangLabel });
+      }
+      const nextSig = entries.map((e) => `${e.code}\u0000${e.label}`).join("\u0001");
+      if (els.editionLanguageSelect.dataset?.editionLangSig !== nextSig) {
+        els.editionLanguageSelect.textContent = "";
+        for (const entry of entries) {
+          const opt = document.createElement("option");
+          opt.value = entry.code;
+          opt.textContent = entry.label;
+          els.editionLanguageSelect.appendChild(opt);
+        }
+        if (els.editionLanguageSelect.dataset) {
+          els.editionLanguageSelect.dataset.editionLangSig = nextSig;
+        }
+        if (typeof els.editionLanguageSelect._syncOptionsIfNeeded === "function") {
+          els.editionLanguageSelect._syncOptionsIfNeeded();
+        }
+      }
+      if (els.editionLanguageSelect.value !== activeLang) {
+        els.editionLanguageSelect.value = activeLang;
+      }
+      els.editionLanguageSelect.disabled = controlsDisabled;
+    }
+
+    const purpose = String(edition.purpose || "personal").trim().toLowerCase() === "commercial" ? "commercial" : "personal";
+    if (els.editionPurposeSelect) {
+      if (els.editionPurposeSelect.value !== purpose) {
+        els.editionPurposeSelect.value = purpose;
+      }
+      els.editionPurposeSelect.disabled = controlsDisabled;
+    }
+
+    if (els.editionModeBadge) {
+      const originalMode = isOriginalReadingEdition(edition);
+      els.editionModeBadge.hidden = false;
+      els.editionModeBadge.textContent = originalMode
+        ? t("Đọc nguyên tác")
+        : t("Dịch sang {language}", { language: activeLangLabel });
+      els.editionModeBadge.title = originalMode
+        ? t("Giữ nguyên chính tả và chữ viết gốc; bỏ qua bước dịch.")
+        : t("Mặc định dịch sang tiếng Anh Mỹ hoặc Quan thoại chữ giản thể.");
+      els.editionModeBadge.className = `edition-chip is-mode ${originalMode ? "is-original" : "is-translate"}`;
+    }
+
+    const rights = evaluateEditionRights(edition);
+    if (els.editionRightsPill) {
+      const showRightsPill = rights.purpose === "commercial";
+      els.editionRightsPill.hidden = !showRightsPill;
+      els.editionRightsPill.textContent = showRightsPill ? rights.pillText : "";
+      els.editionRightsPill.className = `edition-chip is-rights is-${rights.tone}`;
+      els.editionRightsPill.dataset.rightsState = rights.status;
+    }
+
+    if (els.editionRightsNote) {
+      const showNote = Boolean(rights.noteText || rights.supertonicDisclosure);
+      els.editionRightsNote.hidden = !showNote;
+      els.editionRightsNote.textContent = "";
+      els.editionRightsNote.className = `edition-rights-note is-${rights.tone}`;
+      if (rights.noteText) {
+        const primarySpan = document.createElement("span");
+        primarySpan.textContent = rights.noteText;
+        els.editionRightsNote.appendChild(primarySpan);
+      }
+      if (rights.supertonicDisclosure) {
+        const discWrap = document.createElement("span");
+        discWrap.className = "edition-rights-disclosure";
+        if (rights.noteText) {
+          discWrap.textContent = ` ${t("Lưu ý Supertonic 3 (chỉ tiếng Anh · chỉ giọng mẫu đăng ký, không áp dụng cho mọi tệp thủ công hay Quan thoại): nhà phát hành phải công bố rõ bản đọc do máy tạo (OpenRAIL mục (e)).")} `;
+        } else {
+          discWrap.textContent = `${t("Lưu ý Supertonic 3 (chỉ tiếng Anh · chỉ giọng mẫu đăng ký, không áp dụng cho mọi tệp thủ công hay Quan thoại): nhà phát hành phải công bố rõ bản đọc do máy tạo (OpenRAIL mục (e)).")} `;
+        }
+        const link = document.createElement("a");
+        link.className = "inline-license-link";
+        link.href = SUPERTONIC_OPENRAIL_LICENSE_URL;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = t("Giấy phép OpenRAIL");
+        discWrap.appendChild(link);
+        els.editionRightsNote.appendChild(discWrap);
+      }
+    }
+
+    if (els.editionRebuildPill) {
+      const needsRebuild = detailNeedsRebuild(detail);
+      els.editionRebuildPill.hidden = !needsRebuild;
+      els.editionRebuildPill.textContent = t("Cần tạo lại");
+    }
+
+    if (els.editionSourceBar) {
+      const rawSrc = typeof edition.source_language === "string" ? edition.source_language.trim() : "";
+      const isUnknownSrc = !rawSrc || rawSrc.toLowerCase() === "unknown" || rawSrc.toLowerCase() === "und";
+      const confirmed = edition.source_confirmation_required !== true && edition.source_confirmed !== false && !isUnknownSrc;
+      const sourceScopeKey = `${detail.id || ""}:${detail.selected_volume_id ?? "all"}:${rawSrc}`;
+      if (state.editionSourceScopeKey !== sourceScopeKey) {
+        state.editionSourceScopeKey = sourceScopeKey;
+        state.editionSourceEditorOpen = false;
+      }
+      const controlsVisible = !confirmed || state.editionSourceEditorOpen;
+      els.editionSourceBar.hidden = false;
+      els.editionSourceBar.className = `edition-source-row ${confirmed ? "is-confirmed" : "is-unconfirmed"}${controlsVisible ? " is-editing" : ""}`;
+      if (els.editionSourceStatus) {
+        els.editionSourceStatus.textContent = confirmed
+          ? t("Ngôn ngữ gốc của tập: {language}", {
+              language: getSourceLanguageLabel(rawSrc, edition.source_language_label || ""),
+            })
+          : t("Chưa rõ ngôn ngữ gốc của tập này. Chọn và xác nhận trước khi chạy.");
+      }
+      if (els.editionSourceEditToggle) {
+        els.editionSourceEditToggle.hidden = !confirmed;
+        els.editionSourceEditToggle.disabled = controlsDisabled;
+        els.editionSourceEditToggle.textContent = state.editionSourceEditorOpen ? t("Đóng") : t("Đổi");
+        els.editionSourceEditToggle.setAttribute("aria-expanded", String(Boolean(state.editionSourceEditorOpen)));
+        els.editionSourceEditToggle.setAttribute(
+          "aria-label",
+          state.editionSourceEditorOpen ? t("Đóng tùy chọn ngôn ngữ gốc") : t("Đổi ngôn ngữ gốc của tập"),
+        );
+      }
+      if (els.editionSourceControls) {
+        els.editionSourceControls.hidden = !controlsVisible;
+      }
+      if (els.editionSourceSelect) {
+        const lowerSrc = rawSrc.toLowerCase();
+        const selectVal = isUnknownSrc ? "" : (SOURCE_PRESET_CODES.has(lowerSrc) ? lowerSrc : "other");
+        if (els.editionSourceSelect.dataset?.lastServerSource !== rawSrc) {
+          els.editionSourceSelect.value = selectVal;
+          if (els.editionSourceSelect.dataset) {
+            els.editionSourceSelect.dataset.lastServerSource = rawSrc;
+          }
+          if (els.editionSourceCustomInput) {
+            els.editionSourceCustomInput.value = selectVal === "other" ? rawSrc : "";
+          }
+        }
+        els.editionSourceSelect.disabled = controlsDisabled;
+      }
+      if (els.editionSourceConfirmWrap) {
+        els.editionSourceConfirmWrap.setAttribute("variant", confirmed ? "secondary" : "primary");
+      }
+      syncEditionSourceControlsState(detail);
+    }
+  }
+
+  async function patchProjectEdition(patchFields, { toastSuccess = "" } = {}) {
+    const detail = state.projectDetail;
+    const edition = getDetailEdition(detail);
+    if (!detail || !detail.id || !edition || state.editionBusy) return null;
+    if (detail.job && detail.job.active) {
+      showToast(t("Dự án đang chạy tác vụ nền. Hãy tạm dừng hoặc đợi hoàn tất trước khi đổi bản ngôn ngữ."), "error");
+      renderEditionBar(detail);
+      return null;
+    }
+
+    const targetProjectId = detail.id;
+    const targetVolumeId = detail.selected_volume_id === undefined ? null : detail.selected_volume_id;
+    const expectedRunNumber = Number.isInteger(detail.active_run_number) && detail.active_run_number > 0
+      ? detail.active_run_number
+      : 1;
+    const expectedLanguage = getEditionLanguage(detail) || "vi";
+    const nextLanguage = patchFields && typeof patchFields.language === "string" && patchFields.language.trim()
+      ? patchFields.language.trim().toLowerCase()
+      : expectedLanguage;
+    const reqSeq = ++state.editionReqSeq;
+
+    const body = {
+      language: nextLanguage,
+      expected_run_number: expectedRunNumber,
+      expected_language: expectedLanguage,
+    };
+    if (targetVolumeId !== null && targetVolumeId !== undefined) {
+      body.volume_id = targetVolumeId;
+    }
+    if (patchFields && patchFields.purpose !== undefined) {
+      body.purpose = patchFields.purpose;
+    }
+    if (patchFields && patchFields.source_language !== undefined) {
+      body.source_language = patchFields.source_language;
+    }
+    if (patchFields && patchFields.source_confirmed !== undefined) {
+      body.source_confirmed = Boolean(patchFields.source_confirmed);
+    }
+    if (patchFields && patchFields.tts_engine !== undefined) {
+      body.tts_engine = patchFields.tts_engine;
+      const curOverride = typeof edition.tts_engine_override === "string"
+        ? edition.tts_engine_override.trim().toLowerCase()
+        : "";
+      body.expected_tts_engine = curOverride || "auto";
+    }
+
+    state.editionBusy = true;
+    renderEditionBar(detail);
+    renderSidebarEditionEngineControl(detail);
+    try {
+      const updated = await apiRequest(`/api/projects/${encodeURIComponent(targetProjectId)}/edition`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (reqSeq !== state.editionReqSeq || state.selectedProjectId !== targetProjectId) {
+        return null;
+      }
+      state.editionBusy = false;
+      state.editionSourceEditorOpen = false;
+      state.projectDetail = updated;
+      state.selectedVolumeId = updated.selected_volume_id === undefined ? null : updated.selected_volume_id;
+      state.revealedChapterActionKey = "";
+      if (els.editionSourceSelect && els.editionSourceSelect.dataset) {
+        delete els.editionSourceSelect.dataset.lastServerSource;
+      }
+      renderProjectList();
+      renderVolumeAndChapters(updated);
+      const activeChapter = getSelectedChapter(updated);
+      renderReaderHeader(updated, activeChapter);
+      renderOutputPane(updated);
+
+      const reader = readerApi();
+      if (reader) {
+        await reader.loadChapter({
+          projectId: updated.id,
+          chapter: activeChapter,
+          detail: updated,
+          audioAvailable: Boolean(activeChapter && activeChapter.audio_ready && !activeChapter.audio_stale),
+          preserveScroll: false,
+        });
+      }
+      syncPlayerForChapter(updated, activeChapter, { autoplay: false, preferChapter: true });
+      loadVoices(updated.id, updated.selected_volume_id, { language: getEditionLanguage(updated) });
+
+      if (toastSuccess) {
+        showToast(toastSuccess, "success");
+      }
+      return updated;
+    } catch (err) {
+      if (reqSeq === state.editionReqSeq) {
+        state.editionBusy = false;
+        if (state.projectDetail) {
+          renderEditionBar(state.projectDetail);
+          renderSidebarEditionEngineControl(state.projectDetail);
+        }
+      }
+      if (err && (err.code === "stale_run" || err.code === "stale_language" || err.code === "stale_edition" || err.code === "stale_revision")) {
+        showToast(err.message || t("Bản ngôn ngữ hoặc phiên bản đã thay đổi. Đang đồng bộ lại…"), "error");
+        if (state.selectedProjectId === targetProjectId) {
+          await loadProject(targetProjectId, state.selectedVolumeId, { silent: true, background: true }).catch(() => {});
+        }
+        return null;
+      }
+      showToast((err && err.message) || t("Không thể cập nhật thiết lập bản ngôn ngữ."), "error");
+      return null;
+    }
+  }
+
+  async function handleEditionEngineChange(nextValue) {
+    const detail = state.projectDetail;
+    const edition = getDetailEdition(detail);
+    if (!detail || !edition || state.editionBusy) return null;
+    const cleaned = String(nextValue || "").trim().toLowerCase();
+    const desired = !cleaned || cleaned === "auto" ? "auto" : normalizeTtsEngine(cleaned);
+    if (!desired) return null;
+    const curOverride = typeof edition.tts_engine_override === "string"
+      ? edition.tts_engine_override.trim().toLowerCase()
+      : "";
+    const curValue = curOverride || "auto";
+    if (desired === curValue) return null;
+    const toastSuccess = desired === "auto"
+      ? t("Đã đặt bộ đọc bản này theo Tự động (cài đặt ứng dụng).")
+      : t("Đã chọn bộ đọc {engine} cho bản ngôn ngữ này.", { engine: getTtsEngineLabel(desired) || desired });
+    return patchProjectEdition({ tts_engine: desired }, { toastSuccess });
+  }
+
+  async function handleSentenceMutated(result) {
+    const detail = state.projectDetail;
+    if (!detail || !detail.id) return;
+    if (result && result.detail && result.detail.id === detail.id) {
+      state.projectDetail = result.detail;
+      renderVolumeAndChapters(result.detail);
+      const activeChapter = getSelectedChapter(result.detail);
+      renderReaderHeader(result.detail, activeChapter);
+      renderOutputPane(result.detail);
+      syncPlayerForChapter(result.detail, activeChapter, { autoplay: false });
+      return;
+    }
+    await loadProject(detail.id, state.selectedVolumeId, {
+      silent: true,
+      background: true,
+      preserveView: true,
+      skipAuxFetches: true,
+      language: getEditionLanguage(detail),
+    }).catch(() => {});
+  }
+
   function renderReaderHeader(detail, chapter, opts = {}) {
     if (!detail) {
       if (els.projectTitle) els.projectTitle.textContent = "Story Audiobook";
       renderReaderSubtitle(null, null);
       renderReaderChapterInclusion(null, null);
+      renderEditionBar(null);
       clearPhaseStripAndPanels();
       return;
     }
@@ -4073,6 +4712,7 @@
       renderReaderSubtitle(detail, null);
     }
     renderReaderChapterInclusion(detail, chapter);
+    renderEditionBar(detail);
 
     // Update 5-phase <sakuga-tabs> & selected external phase panel
     if (els.phaseStrip && els.phaseStripRow && Array.isArray(detail.phases) && detail.phases.length > 0) {
@@ -4185,6 +4825,21 @@
         advanceTabToPhaseId: null,
         blocker: null,
         mode: job.mode === "single" ? "single" : "continue",
+      };
+    }
+
+    const edition = getDetailEdition(detail);
+    if (edition && (edition.source_confirmed === false || edition.source_confirmation_required === true)) {
+      return {
+        kind: "blocked",
+        label: t("Bắt đầu"),
+        desc: t("Hãy xác nhận ngôn ngữ gốc của tập trước khi bắt đầu."),
+        disabled: true,
+        pauseMode: false,
+        targetPhase: null,
+        advanceTabToPhaseId: null,
+        blocker: { code: "source_language_unconfirmed", message: t("Hãy xác nhận ngôn ngữ gốc của tập trước khi bắt đầu.") },
+        mode: autoOn ? "continue" : "single",
       };
     }
 
@@ -4384,6 +5039,10 @@
   function resolveMergedAudioDescriptor(detail) {
     const merged = detail && detail.merged_audio;
     if (!merged || typeof merged !== "object") return null;
+    const ed = getDetailEdition(detail);
+    const edLang = ed ? getEditionLanguage(detail) : "";
+    const edLangLabel = edLang ? getEditionLanguageLabel(edLang, ed.language_label || "") : "";
+    const keyLangPart = edLang ? `:${edLang}` : "";
 
     if (merged.available && (merged.stream_url || merged.download_url)) {
       const scope = detail.selected_volume_id === null ? "all" : String(detail.selected_volume_id);
@@ -4394,12 +5053,14 @@
         isWholeBookFallback: false,
         scope,
         scopeLabel,
+        editionLanguage: edLang,
+        editionLanguageLabel: edLangLabel,
         filename: merged.filename || "",
         audioRevision: merged.audio_revision || "",
         streamUrl: merged.stream_url || null,
         downloadUrl: merged.download_url || null,
         timelineUrl: merged.timeline_url || null,
-        key: `merged:${detail.id}:${scope}`,
+        key: `merged:${detail.id}${keyLangPart}:${scope}`,
       };
     }
 
@@ -4420,16 +5081,97 @@
         isWholeBookFallback: true,
         scope: "all",
         scopeLabel,
+        editionLanguage: edLang,
+        editionLanguageLabel: edLangLabel,
         filename: wb.filename || "",
         audioRevision: wb.audio_revision || "",
         streamUrl: wb.stream_url || null,
         downloadUrl: wb.download_url || null,
         timelineUrl: wb.timeline_url || null,
-        key: `merged:${detail.id}:all`,
+        key: `merged:${detail.id}${keyLangPart}:all`,
       };
     }
 
     return null;
+  }
+
+  function renderPreviousExportBox(detail) {
+    if (!els.outputPreviousExport) return;
+    const prevDesc = resolvePreviousExportDescriptor(detail);
+    if (!detail || !prevDesc) {
+      els.outputPreviousExport.hidden = true;
+      if (els.playPreviousExportAction) els.playPreviousExportAction.hidden = true;
+      if (els.playPreviousExportBtn) els.playPreviousExportBtn.hidden = true;
+      if (els.downloadPreviousExportAction) els.downloadPreviousExportAction.hidden = true;
+      if (els.downloadPreviousExportLink) {
+        els.downloadPreviousExportLink.hidden = true;
+        if (typeof els.downloadPreviousExportLink.removeAttribute === "function") {
+          els.downloadPreviousExportLink.removeAttribute("href");
+          els.downloadPreviousExportLink.removeAttribute("download");
+        }
+      }
+      return;
+    }
+
+    const needsRebuild = detailNeedsRebuild(detail);
+    const ed = getDetailEdition(detail);
+    const isCommercial = Boolean(ed && String(ed.purpose || "").trim().toLowerCase() === "commercial");
+    const commercialDownloadBlocked = Boolean(isCommercial && prevDesc.commercialEligible === false);
+    els.outputPreviousExport.hidden = false;
+    if (els.previousExportBadge) {
+      els.previousExportBadge.textContent = prevDesc.languageLabel
+        ? t("Bản xuất trước · {language}", { language: prevDesc.languageLabel })
+        : t("Bản xuất trước");
+    }
+    if (els.previousExportRebuildNote) {
+      els.previousExportRebuildNote.hidden = !needsRebuild;
+      els.previousExportRebuildNote.textContent = t("Cần tạo lại");
+    }
+    if (els.previousExportCaption) {
+      const cap = commercialDownloadBlocked
+        ? (prevDesc.commercialReason || t("Bản xuất trước chưa được xác minh quyền thương mại nên không cho tải ở chế độ Để bán."))
+        : (needsRebuild
+          ? t("Nội dung hoặc giọng đã đổi — bản mới chỉ thay thế bản tải mặc định sau khi tạo và ghép lại.")
+          : (prevDesc.label || t("Giữ lại bản MP3 đã xuất gần nhất để nghe đối chiếu.")));
+      els.previousExportCaption.textContent = cap;
+      els.previousExportCaption.hidden = !cap;
+    }
+
+    const canListen = Boolean(prevDesc.streamUrl);
+    if (els.playPreviousExportBtn) {
+      els.playPreviousExportBtn.hidden = !canListen;
+      if (els.playPreviousExportAction) els.playPreviousExportAction.hidden = !canListen;
+      if (canListen) {
+        els.playPreviousExportBtn.textContent = prevDesc.languageLabel
+          ? t("Nghe bản xuất trước ({language})", { language: prevDesc.languageLabel })
+          : t("Nghe bản xuất trước");
+      }
+    }
+
+    const canDownload = Boolean(prevDesc.downloadUrl && !commercialDownloadBlocked);
+    if (els.downloadPreviousExportLink) {
+      els.downloadPreviousExportLink.hidden = !canDownload;
+      if (els.downloadPreviousExportAction) els.downloadPreviousExportAction.hidden = !canDownload;
+      if (canDownload) {
+        els.downloadPreviousExportLink.href = prevDesc.downloadUrl;
+        const dlLabel = prevDesc.languageLabel
+          ? t("Tải bản xuất trước ({language})", { language: prevDesc.languageLabel })
+          : t("Tải bản xuất trước");
+        els.downloadPreviousExportLink.textContent = dlLabel;
+        if (typeof els.downloadPreviousExportLink.setAttribute === "function") {
+          els.downloadPreviousExportLink.setAttribute("download", prevDesc.filename || "");
+          els.downloadPreviousExportLink.setAttribute("aria-label", dlLabel);
+          els.downloadPreviousExportLink.setAttribute("title", dlLabel);
+        }
+        if (els.downloadPreviousExportLink.dataset) {
+          els.downloadPreviousExportLink.dataset.editionLanguage = prevDesc.language || "";
+          els.downloadPreviousExportLink.dataset.previousExport = "1";
+        }
+      } else if (typeof els.downloadPreviousExportLink.removeAttribute === "function") {
+        els.downloadPreviousExportLink.removeAttribute("href");
+        els.downloadPreviousExportLink.removeAttribute("download");
+      }
+    }
   }
 
   function renderAudioFolderButton(detail) {
@@ -4509,9 +5251,11 @@
       }
       if (els.playMergedAction) els.playMergedAction.hidden = true;
       if (els.playMergedBtn) els.playMergedBtn.hidden = true;
+      renderPreviousExportBox(null);
       renderJobStatusBox(null, null, action);
       if (els.voicesHeading) els.voicesHeading.textContent = t("Giọng đọc");
       if (els.sidebarOmniAddVoiceWrap) els.sidebarOmniAddVoiceWrap.hidden = true;
+      if (els.sidebarEditionEngineRow) els.sidebarEditionEngineRow.hidden = true;
       if (els.voiceList) els.voiceList.textContent = "";
       if (els.voicesEmpty) {
         els.voicesEmpty.textContent = t("Chọn hoặc tạo dự án để xem danh sách giọng đọc.");
@@ -4522,7 +5266,15 @@
 
     const nextBlockerInfo = inspectNextPhaseBlocker(detail);
     const mergedDesc = resolveMergedAudioDescriptor(detail);
-    const showMergedDownload = Boolean(mergedDesc && mergedDesc.downloadUrl);
+    const editionObj = getDetailEdition(detail);
+    const isCommercialPurpose = Boolean(editionObj && String(editionObj.purpose || "").trim().toLowerCase() === "commercial");
+    const commercialExportBlocked = Boolean(
+      isCommercialPurpose && (
+        (editionObj && editionObj.rights && editionObj.rights.export_allowed === false) ||
+        (detail.merged_audio && detail.merged_audio.commercial_eligible === false)
+      ),
+    );
+    const showMergedDownload = Boolean(mergedDesc && mergedDesc.downloadUrl && !commercialExportBlocked);
     const showMergedListen = Boolean(
       mergedDesc &&
       mergedDesc.streamUrl &&
@@ -4533,22 +5285,24 @@
       els.downloadMergedLink.hidden = !showMergedDownload;
       if (els.downloadMergedAction) els.downloadMergedAction.hidden = !showMergedDownload;
       if (showMergedDownload) {
+        const langLabel = mergedDesc.editionLanguageLabel || "";
+        const dlText = langLabel
+          ? t("Tải MP3 gộp · {language} ({scope})", { language: langLabel, scope: mergedDesc.scopeLabel })
+          : t("Tải MP3 gộp ({scope})", { scope: mergedDesc.scopeLabel });
+        const dlAria = langLabel
+          ? t("Tải tệp MP3 gộp · {language} ({scope})", { language: langLabel, scope: mergedDesc.scopeLabel })
+          : t("Tải tệp MP3 gộp ({scope})", { scope: mergedDesc.scopeLabel });
         els.downloadMergedLink.href = mergedDesc.downloadUrl;
         if (typeof els.downloadMergedLink.setAttribute === "function") {
           els.downloadMergedLink.setAttribute("download", mergedDesc.filename || "");
-          els.downloadMergedLink.setAttribute(
-            "aria-label",
-            t("Tải tệp MP3 gộp ({scope})", { scope: mergedDesc.scopeLabel }),
-          );
-          els.downloadMergedLink.setAttribute(
-            "title",
-            t("Tải tệp MP3 gộp ({scope})", { scope: mergedDesc.scopeLabel }),
-          );
+          els.downloadMergedLink.setAttribute("aria-label", dlAria);
+          els.downloadMergedLink.setAttribute("title", dlAria);
         }
-        els.downloadMergedLink.textContent = t("Tải MP3 gộp ({scope})", { scope: mergedDesc.scopeLabel });
+        els.downloadMergedLink.textContent = dlText;
         if (els.downloadMergedLink.dataset) {
           els.downloadMergedLink.dataset.mergedScope = mergedDesc.scope;
           els.downloadMergedLink.dataset.audioRevision = mergedDesc.audioRevision;
+          els.downloadMergedLink.dataset.editionLanguage = mergedDesc.editionLanguage || "";
         }
       } else {
         if (typeof els.downloadMergedLink.removeAttribute === "function") {
@@ -4558,6 +5312,7 @@
         if (els.downloadMergedLink.dataset) {
           delete els.downloadMergedLink.dataset.mergedScope;
           delete els.downloadMergedLink.dataset.audioRevision;
+          delete els.downloadMergedLink.dataset.editionLanguage;
         }
       }
     }
@@ -4566,20 +5321,27 @@
       els.playMergedBtn.hidden = !showMergedListen;
       if (els.playMergedAction) els.playMergedAction.hidden = !showMergedListen;
       if (showMergedListen) {
-        els.playMergedBtn.textContent = t("Nghe MP3 gộp ({scope})", { scope: mergedDesc.scopeLabel });
+        const langLabel = mergedDesc.editionLanguageLabel || "";
+        els.playMergedBtn.textContent = langLabel
+          ? t("Nghe MP3 gộp · {language} ({scope})", { language: langLabel, scope: mergedDesc.scopeLabel })
+          : t("Nghe MP3 gộp ({scope})", { scope: mergedDesc.scopeLabel });
         if (els.playMergedBtn.dataset) {
           els.playMergedBtn.dataset.mergedScope = mergedDesc.scope;
           els.playMergedBtn.dataset.audioRevision = mergedDesc.audioRevision;
+          els.playMergedBtn.dataset.editionLanguage = mergedDesc.editionLanguage || "";
         }
       } else if (els.playMergedBtn.dataset) {
         delete els.playMergedBtn.dataset.mergedScope;
         delete els.playMergedBtn.dataset.audioRevision;
+        delete els.playMergedBtn.dataset.editionLanguage;
       }
     }
 
     if (els.outputMergedActions) {
       els.outputMergedActions.hidden = !(showMergedDownload || showMergedListen);
     }
+
+    renderPreviousExportBox(detail);
 
     // Compact Job / Blocker Status Box (strictly hidden at rest!)
     renderJobStatusBox(detail, nextBlockerInfo, action);
@@ -4591,6 +5353,51 @@
         ? t("Giọng đọc · {name}", { name: shortName })
         : t("Giọng đọc");
     }
+    renderSidebarEditionEngineControl(detail);
+  }
+
+  function renderSidebarEditionEngineControl(detail) {
+    if (!els.sidebarEditionEngineRow || !els.editionTtsEngineSelect) return;
+    const edition = getDetailEdition(detail);
+    if (!detail || !edition) {
+      els.sidebarEditionEngineRow.hidden = true;
+      return;
+    }
+    const choices = resolveEditionEngineChoices(edition);
+    if (choices.length === 0) {
+      els.sidebarEditionEngineRow.hidden = true;
+      return;
+    }
+    const override = typeof edition.tts_engine_override === "string"
+      ? edition.tts_engine_override.trim().toLowerCase()
+      : "";
+    const effective = normalizeTtsEngine(edition.tts_engine || "");
+    const effectiveLabel = effective ? (getTtsEngineLabel(effective) || effective) : "";
+    const autoLabel = !override && effectiveLabel
+      ? t("Tự động ({engine})", { engine: effectiveLabel })
+      : t("Tự động (theo ứng dụng)");
+    const desiredVal = override && choices.some((c) => c.id === override) ? override : "auto";
+    const sig = `${autoLabel}\u0001${choices.map((c) => `${c.id}\u0000${c.label}`).join("\u0001")}`;
+    const select = els.editionTtsEngineSelect;
+    if (select.dataset?.editionEngineSig !== sig) {
+      select.textContent = "";
+      const autoOpt = document.createElement("option");
+      autoOpt.value = "auto";
+      autoOpt.textContent = autoLabel;
+      select.appendChild(autoOpt);
+      for (const ch of choices) {
+        const opt = document.createElement("option");
+        opt.value = ch.id;
+        opt.textContent = ch.label;
+        select.appendChild(opt);
+      }
+      if (select.dataset) select.dataset.editionEngineSig = sig;
+    }
+    if (select.value !== desiredVal) {
+      select.value = desiredVal;
+    }
+    select.disabled = Boolean(state.editionBusy || (detail.job && detail.job.active));
+    els.sidebarEditionEngineRow.hidden = false;
   }
 
   function renderJobStatusBox(detail, nextBlockerInfo, primaryAction = null) {
@@ -4891,6 +5698,7 @@
   // ------------------------------------------------------------------
 
   function buildMergedPlayerTrack(detail, mergedDesc) {
+    const langLabel = mergedDesc.editionLanguageLabel || "";
     return {
       kind: "merged",
       key: mergedDesc.key,
@@ -4899,13 +5707,52 @@
       scope: mergedDesc.scope,
       scopeLabel: mergedDesc.scopeLabel,
       isWholeBookFallback: mergedDesc.isWholeBookFallback,
+      isPreviousExport: false,
+      editionLanguage: mergedDesc.editionLanguage || "",
+      editionLanguageLabel: langLabel,
       filename: mergedDesc.filename || "",
-      title: t("MP3 gộp · {scope}", { scope: mergedDesc.scopeLabel }),
+      title: langLabel
+        ? t("MP3 gộp · {language} · {scope}", { language: langLabel, scope: mergedDesc.scopeLabel })
+        : t("MP3 gộp · {scope}", { scope: mergedDesc.scopeLabel }),
       audioUrl: mergedDesc.streamUrl,
       downloadUrl: mergedDesc.downloadUrl,
       timelineUrl: mergedDesc.timelineUrl,
       audioRevision: mergedDesc.audioRevision || "",
     };
+  }
+
+  function buildPreviousExportPlayerTrack(detail, prevDesc) {
+    const langLabel = prevDesc.languageLabel || "";
+    return {
+      kind: "merged",
+      key: prevDesc.key,
+      projectId: detail.id,
+      chapterId: null,
+      scope: prevDesc.scope,
+      scopeLabel: prevDesc.scopeLabel,
+      isWholeBookFallback: prevDesc.scope === "all",
+      isPreviousExport: true,
+      editionLanguage: prevDesc.language || "",
+      editionLanguageLabel: langLabel,
+      filename: prevDesc.filename || "",
+      title: langLabel
+        ? t("Bản xuất trước · {language}", { language: langLabel })
+        : t("Bản xuất trước"),
+      audioUrl: prevDesc.streamUrl,
+      downloadUrl: prevDesc.downloadUrl,
+      timelineUrl: null,
+      audioRevision: prevDesc.audioRevision || "",
+    };
+  }
+
+  function playPreviousExportAudio(detail) {
+    const prevDesc = resolvePreviousExportDescriptor(detail);
+    const player = playerApi();
+    if (!player || !prevDesc || !prevDesc.streamUrl) {
+      showToast(t("Chưa có bản xuất trước khả dụng cho phạm vi này."), "error");
+      return;
+    }
+    player.loadTrack(buildPreviousExportPlayerTrack(detail, prevDesc), { autoplay: true });
   }
 
   function syncPlayerForChapter(detail, chapter, { autoplay = false, preferChapter = false } = {}) {
@@ -4915,14 +5762,32 @@
       player.clearTrack();
       return;
     }
+    const ed = getDetailEdition(detail);
+    const edLang = ed ? getEditionLanguage(detail) : "";
+    const edLangLabel = edLang ? getEditionLanguageLabel(edLang, ed.language_label || "") : "";
     const mergedDesc = resolveMergedAudioDescriptor(detail);
+    const prevDesc = resolvePreviousExportDescriptor(detail);
     const curTrack = player.getState().track;
+    const keepingActivePrevious = Boolean(
+      !preferChapter &&
+      prevDesc &&
+      prevDesc.streamUrl &&
+      curTrack &&
+      curTrack.isPreviousExport &&
+      curTrack.projectId === detail.id &&
+      curTrack.key === prevDesc.key,
+    );
+    if (keepingActivePrevious) {
+      player.loadTrack(buildPreviousExportPlayerTrack(detail, prevDesc), { autoplay });
+      return;
+    }
     const keepingActiveMerged = Boolean(
       !preferChapter &&
       mergedDesc &&
       mergedDesc.streamUrl &&
       curTrack &&
       curTrack.kind === "merged" &&
+      !curTrack.isPreviousExport &&
       curTrack.projectId === detail.id &&
       curTrack.key === mergedDesc.key,
     );
@@ -4931,14 +5796,18 @@
       return;
     }
     if (chapter.audio_ready && chapter.audio_url && !chapter.audio_stale) {
+      const key = edLang ? `${detail.id}:${edLang}:${chapter.id}` : `${detail.id}:${chapter.id}`;
       player.loadTrack(
         {
           kind: "chapter",
-          key: `${detail.id}:${chapter.id}`,
+          key,
           projectId: detail.id,
           chapterId: chapter.id,
           title: chapter.title,
-          filename: "",
+          editionLanguage: edLang,
+          editionLanguageLabel: edLangLabel,
+          isPreviousExport: false,
+          filename: chapter.filename || "",
           audioUrl: chapter.audio_url,
           downloadUrl: chapter.download_url,
           timelineUrl: chapter.timeline_url,
@@ -5407,10 +6276,11 @@
     renderProjectList();
   }
 
-  async function loadVoices(projectId, volumeId, { seq } = {}) {
+  async function loadVoices(projectId, volumeId, { seq, language = "" } = {}) {
     const vSeq = ++state.voicesSeq;
     const fetchEpoch = state.ttsInstallMutationEpoch;
-    const query = buildVolumeQuery(volumeId);
+    const lang = language || (state.projectDetail && state.projectDetail.id === projectId ? getEditionLanguage(state.projectDetail) : "");
+    const query = buildVolumeQuery(volumeId, lang);
     try {
       const data = await apiRequest(`/api/projects/${encodeURIComponent(projectId)}/voices${query}`);
       if (vSeq !== state.voicesSeq || (seq !== undefined && seq !== state.loadRequestSeq)) return null;
@@ -5473,7 +6343,10 @@
 
     let detail;
     try {
-      const query = buildVolumeQuery(requestedVolumeId);
+      const reqLang = typeof opts.language === "string"
+        ? opts.language
+        : (prevDetailBeforeFetch && prevDetailBeforeFetch.id === projectId ? getEditionLanguage(prevDetailBeforeFetch) : "");
+      const query = buildVolumeQuery(requestedVolumeId, reqLang);
       detail = await apiRequest(`/api/projects/${encodeURIComponent(projectId)}${query}`);
     } catch (err) {
       if (reqId === state.loadRequestSeq) {
@@ -5574,7 +6447,7 @@
 
     // Load voices & runs cleanly in parallel (skipped on lightweight intermediate unit polls)
     if (!opts.skipAuxFetches) {
-      loadVoices(detail.id, detail.selected_volume_id, { seq: reqId });
+      loadVoices(detail.id, detail.selected_volume_id, { seq: reqId, language: getEditionLanguage(detail) });
       loadRuns(detail.id, { seq: reqId });
     }
 
@@ -5768,6 +6641,21 @@
       els.consentScope.textContent = showScope ? describeScope(op.volumes || [], op.volumeId) : "";
     }
 
+    const showEdition = Boolean(op.language);
+    if (els.consentEditionLabel) els.consentEditionLabel.hidden = !showEdition;
+    if (els.consentEdition) {
+      els.consentEdition.hidden = !showEdition;
+      if (showEdition) {
+        const langLabel = getEditionLanguageLabel(op.language);
+        const modeText = op.editionMode === "original" || op.editionMode === "read_original"
+          ? t("Đọc nguyên tác")
+          : t("Dịch");
+        els.consentEdition.textContent = `${langLabel} · ${modeText}`;
+      } else {
+        els.consentEdition.textContent = "";
+      }
+    }
+
     const shortPhase = op.phase ? getLocalizedPhaseShortLabel(op.phase) : "";
     let phaseLabel;
     if (op.mode === "single" && op.phase) {
@@ -5876,6 +6764,16 @@
     const retryToken = opts.retryToken || null;
     const title = opts.title || (detail && detail.title) || projectId;
     const volumes = opts.volumes || (detail && detail.volumes) || [];
+    const detailEdition = getDetailEdition(detail);
+    const editionLanguage = opts.language !== undefined
+      ? opts.language
+      : (detailEdition ? getEditionLanguage(detail) : "");
+    const editionPurpose = opts.purpose !== undefined
+      ? opts.purpose
+      : (detailEdition && detailEdition.purpose ? String(detailEdition.purpose) : "");
+    const editionMode = opts.editionMode !== undefined
+      ? opts.editionMode
+      : (detailEdition && detailEdition.mode ? String(detailEdition.mode) : "");
 
     const singleNeedsAi = mode === "single" && (
       phase === "analyze" ||
@@ -5929,6 +6827,9 @@
         repairSpeakers,
         rerun,
         fromPrimaryAction,
+        language: editionLanguage,
+        purpose: editionPurpose,
+        editionMode,
         dataNotice: detail.consent.data_notice || "",
         costNotice: detail.consent.cost_notice || "",
       });
@@ -5940,6 +6841,14 @@
       volume_id: volumeId,
       voice_strategy: voiceStrategy,
     };
+    if (editionLanguage) {
+      body.language = editionLanguage;
+      body.expected_language = editionLanguage;
+    }
+    if (editionPurpose) {
+      body.purpose = editionPurpose;
+      body.expected_purpose = editionPurpose;
+    }
     if (phase) body.phase = phase;
     if (chapterId !== null) body.chapter_id = chapterId;
     if (Number.isInteger(runNumber) && runNumber > 0) body.expected_run_number = runNumber;
@@ -6033,6 +6942,9 @@
           repairSpeakers,
           rerun,
           fromPrimaryAction,
+          language: d.language || editionLanguage,
+          purpose: d.purpose || editionPurpose,
+          editionMode: d.edition_mode || editionMode,
           dataNotice: d.data_notice || "",
           costNotice: d.cost_notice || "",
         });
@@ -6057,6 +6969,9 @@
           repairSpeakers,
           rerun,
           fromPrimaryAction,
+          language: d.language || editionLanguage,
+          purpose: d.purpose || editionPurpose,
+          editionMode: d.edition_mode || editionMode,
           retryToken: d.retry_token || "",
           items: d.items || [],
           reason: err.message,
@@ -6070,7 +6985,7 @@
         return;
       }
 
-      if (err && (err.code === "stale_ai_config" || err.code === "stale_run" || err.code === "stale_revision")) {
+      if (err && (err.code === "stale_ai_config" || err.code === "stale_run" || err.code === "stale_revision" || err.code === "stale_language" || err.code === "stale_edition")) {
         showToast(err.message, "error");
         if (state.selectedProjectId === projectId) {
           await loadProject(projectId, state.selectedVolumeId, { silent: true, background: true }).catch(() => {});
@@ -6124,6 +7039,8 @@
     const body = { volume_id: detail.selected_volume_id };
     if (runNumber !== null) body.expected_run_number = runNumber;
     if (jobId) body.job_id = jobId;
+    const pauseLang = getEditionLanguage(detail);
+    if (pauseLang) body.language = pauseLang;
     try {
       const updated = await apiRequest(`/api/projects/${encodeURIComponent(projectId)}/pause`, {
         method: "POST",
@@ -6316,6 +7233,10 @@
   }
 
   function getTtsEngineLabel(engine) {
+    const cleaned = typeof engine === "string" ? engine.trim().toLowerCase() : "";
+    if (cleaned && Object.hasOwn(TTS_ENGINE_LABELS, cleaned)) {
+      return TTS_ENGINE_LABELS[cleaned];
+    }
     const norm = normalizeTtsEngine(engine);
     return norm ? (TTS_ENGINE_LABELS[norm] || norm) : "";
   }
@@ -6471,8 +7392,9 @@
   }
 
   function resolvePreferredInstallDevice(engine, explicitDevice = null) {
-    if (explicitDevice === "cpu" || explicitDevice === "cuda") return explicitDevice;
     const norm = normalizeTtsEngine(engine);
+    if (isCpuOnlyTtsEngine(norm)) return "cpu";
+    if (explicitDevice === "cpu" || explicitDevice === "cuda") return explicitDevice;
     if (!norm) return null;
     if (isSettingsPageVisible() && state.settingsTtsEngine === norm && els.settingsTtsDevice) {
       return els.settingsTtsDevice.value === "cuda" ? "cuda" : "cpu";
@@ -7449,7 +8371,11 @@
       compact: false,
       ttsReady,
       ttsError: ttsReady === false && ttsComp ? (ttsComp.detail || "") : "",
-      deviceProvider: () => (els.settingsTtsDevice && els.settingsTtsDevice.value === "cuda" ? "cuda" : "cpu"),
+      deviceProvider: () => (
+        isCpuOnlyTtsEngine(engine)
+          ? "cpu"
+          : (els.settingsTtsDevice && els.settingsTtsDevice.value === "cuda" ? "cuda" : "cpu")
+      ),
       focusFallback: () => safeFocus(els.settingsProbeTtsBtn || els.settingsTtsEngine),
     });
   }
@@ -7522,11 +8448,20 @@
       els.voiceDialogSelect.disabled = true;
       return;
     }
+    const ed = getDetailEdition(state.projectDetail);
+    const isCommercial = Boolean(ed && String(ed.purpose || "").trim().toLowerCase() === "commercial");
     els.voiceDialogSelect.disabled = false;
     for (const v of catalog) {
       const opt = document.createElement("option");
       opt.value = v.id;
-      opt.textContent = v.label ? `${v.label} (${v.id})` : v.id;
+      const baseLabel = v.label ? `${v.label} (${v.id})` : v.id;
+      const unverifiedCommercial = isCommercial && (v.commercial_eligible === false || v.rights_status === "unverified" || v.rights_status === "blocked");
+      opt.textContent = unverifiedCommercial
+        ? t("{label} · Chưa xác minh quyền bán", { label: baseLabel })
+        : baseLabel;
+      if (unverifiedCommercial) {
+        opt.disabled = true;
+      }
       els.voiceDialogSelect.appendChild(opt);
     }
     if (currentVoiceId && catalog.some((v) => v.id === currentVoiceId)) {
@@ -7664,13 +8599,16 @@
     syncVoiceDialogOmniRow(state.voicesData);
     try {
       const fetchEpoch = state.ttsInstallMutationEpoch;
+      const refreshBody = {
+        expected_run_number: detail.active_run_number || 1,
+        volume_id: targetVolumeId,
+      };
+      const refreshLang = getEditionLanguage(detail);
+      if (refreshLang) refreshBody.language = refreshLang;
       const updated = await apiRequest(`/api/projects/${encodeURIComponent(targetProjectId)}/voices/catalog/refresh`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          expected_run_number: detail.active_run_number || 1,
-          volume_id: targetVolumeId,
-        }),
+        body: JSON.stringify(refreshBody),
       });
       if (updated && updated.tts_install && typeof updated.tts_install === "object") {
         ingestTtsInstallPayload(updated.tts_install, {
@@ -7737,17 +8675,20 @@
     setButtonDisabled(els.voiceDialogSaveBtn, true);
     syncVoiceDialogOmniRow(state.voicesData);
     try {
+      const assignBody = {
+        role: targetRoleKey,
+        voice_id: voiceId,
+        locked: lockedValue,
+        expected_run_number: detail.active_run_number || 1,
+        voice_revision: (state.voicesData && state.voicesData.voice_revision) || undefined,
+        volume_id: targetVolumeId,
+      };
+      const assignLang = getEditionLanguage(detail);
+      if (assignLang) assignBody.language = assignLang;
       const resp = await apiRequest(`/api/projects/${encodeURIComponent(targetProjectId)}/voices/assign`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          role: targetRoleKey,
-          voice_id: voiceId,
-          locked: lockedValue,
-          expected_run_number: detail.active_run_number || 1,
-          voice_revision: (state.voicesData && state.voicesData.voice_revision) || undefined,
-          volume_id: targetVolumeId,
-        }),
+        body: JSON.stringify(assignBody),
       });
       // Commit persisted state immediately without waiting for any animation.
       if (resp && resp.voices && isViewingScope(targetProjectId, targetVolumeId)) {
@@ -7800,6 +8741,170 @@
         setButtonDisabled(els.voiceDialogSaveBtn, false);
         syncVoiceDialogOmniRow(state.voicesData);
       }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Single Eligible Voice Assignment & Overwrite Confirmation
+  // ------------------------------------------------------------------
+
+  function setSingleVoiceError(message) {
+    if (!els.singleVoiceError) return;
+    if (!message) {
+      els.singleVoiceError.hidden = true;
+      els.singleVoiceError.textContent = "";
+      return;
+    }
+    els.singleVoiceError.textContent = message;
+    els.singleVoiceError.hidden = false;
+  }
+
+  function setSingleVoiceBusy(busy) {
+    state.singleVoiceBusy = Boolean(busy);
+    setButtonDisabled(els.singleVoiceConfirmBtn, state.singleVoiceBusy);
+    setButtonDisabled(els.singleVoiceCancelBtn, state.singleVoiceBusy);
+  }
+
+  function closeSingleVoiceDialog({ restoreFocus = true } = {}) {
+    state.pendingSingleVoice = null;
+    setSingleVoiceBusy(false);
+    setSingleVoiceError("");
+    closeModalAndRestoreFocus(els.singleVoiceDialog, { restoreFocus });
+  }
+
+  function openSingleVoiceDialog(payload, opener = null) {
+    if (!payload || !payload.voiceId || !els.singleVoiceDialog) return;
+    state.pendingSingleVoice = Object.assign({}, payload);
+    setSingleVoiceBusy(false);
+    setSingleVoiceError("");
+    const voiceLabel = payload.voiceLabel || payload.voiceId;
+    const langLabel = payload.language ? getEditionLanguageLabel(payload.language) : "";
+    const overwriteCount = Number(payload.assignedCount || 0);
+    if (els.singleVoiceDesc) {
+      els.singleVoiceDesc.textContent = overwriteCount > 0
+        ? t("Hiện có {count} vai đã được gán giọng. Xác nhận sẽ thay thế tất cả giọng đã gán trong bản này bằng một giọng duy nhất.", { count: overwriteCount })
+        : t("Áp dụng giọng đã chọn cho tất cả vai trong bản ngôn ngữ hiện tại. Các giọng đã gán trước đó sẽ được thay thế sau khi bạn xác nhận.");
+    }
+    if (els.singleVoiceTargetName) {
+      els.singleVoiceTargetName.textContent = voiceLabel;
+    }
+    if (els.singleVoiceTargetMeta) {
+      const parts = [];
+      if (langLabel) parts.push(langLabel);
+      if (overwriteCount > 0) parts.push(t("Ghi đè {count} vai", { count: overwriteCount }));
+      els.singleVoiceTargetMeta.textContent = parts.join(" · ");
+      els.singleVoiceTargetMeta.hidden = parts.length === 0;
+    }
+    openModalWithReturnFocus(els.singleVoiceDialog, { opener });
+  }
+
+  async function submitSingleVoiceRequest({ projectId, volumeId, runNumber, language, voiceId, voiceLabel, confirm, voiceRevision }) {
+    const body = {
+      voice_id: voiceId,
+      confirm: Boolean(confirm),
+      expected_run_number: runNumber || 1,
+      volume_id: volumeId === undefined ? null : volumeId,
+    };
+    if (language) {
+      body.language = language;
+      body.expected_language = language;
+    }
+    if (voiceRevision) {
+      body.expected_voice_revision = voiceRevision;
+    }
+    const resp = await apiRequest(`/api/projects/${encodeURIComponent(projectId)}/voices/single`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const nextVoices = resp && resp.voices ? resp.voices : (resp && Array.isArray(resp.roles) ? resp : null);
+    if (nextVoices && isViewingScope(projectId, volumeId)) {
+      state.voicesData = nextVoices;
+      renderVoicesList(nextVoices);
+    }
+    if (resp && resp.detail && isViewingScope(projectId, volumeId)) {
+      state.projectDetail = resp.detail;
+      renderVolumeAndChapters(resp.detail);
+      renderReaderHeader(resp.detail, getSelectedChapter(resp.detail));
+      renderOutputPane(resp.detail);
+    } else if (isViewingScope(projectId, volumeId)) {
+      loadProject(projectId, volumeId, { silent: true, background: true, language }).catch(() => {});
+    }
+    showToast(t("Đã áp dụng giọng «{voice}» cho cả cuốn.", { voice: voiceLabel || voiceId }), "success");
+    return resp;
+  }
+
+  async function requestSingleVoiceAssignment(opts = {}) {
+    const detail = state.projectDetail;
+    const voicesData = state.voicesData;
+    if (!detail || !detail.id || !opts || !opts.voiceId) return null;
+    if (detail.job && detail.job.active) {
+      showToast(t("Dự án đang chạy tác vụ nền. Hãy tạm dừng hoặc đợi hoàn tất trước khi đổi giọng."), "error");
+      return null;
+    }
+    const scopedRoles = voicesData && Array.isArray(voicesData.roles)
+      ? voicesData.roles.filter((r) => r && r.in_scope !== false)
+      : [];
+    const assignedCount = Number.isInteger(opts.assignedCount)
+      ? opts.assignedCount
+      : scopedRoles.filter((r) => r.assigned).length;
+    const payload = {
+      projectId: detail.id,
+      volumeId: detail.selected_volume_id === undefined ? null : detail.selected_volume_id,
+      runNumber: detail.active_run_number || 1,
+      language: opts.language || getEditionLanguage(detail) || "vi",
+      voiceId: String(opts.voiceId),
+      voiceLabel: String(opts.voiceLabel || opts.voiceId),
+      assignedCount,
+      voiceRevision: (voicesData && voicesData.voice_revision) || "",
+    };
+
+    if (assignedCount > 0 || opts.requireConfirm) {
+      openSingleVoiceDialog(payload, opts.opener || null);
+      return null;
+    }
+
+    try {
+      return await submitSingleVoiceRequest(Object.assign({}, payload, { confirm: false }));
+    } catch (err) {
+      if (err && (err.code === "confirmation_required" || err.code === "overwrite_confirmation_required")) {
+        const d = err.details || {};
+        const rawOverwritten = Number.isInteger(d.overwritten_count)
+          ? d.overwritten_count
+          : (Number.isInteger(d.assigned_count) ? d.assigned_count : Math.max(1, assignedCount));
+        openSingleVoiceDialog(
+          Object.assign({}, payload, {
+            assignedCount: rawOverwritten,
+          }),
+          opts.opener || null,
+        );
+        return null;
+      }
+      showToast((err && err.message) || t("Không thể áp dụng một giọng cho cả cuốn."), "error");
+      return null;
+    }
+  }
+
+  async function handleSingleVoiceConfirmSubmit(event) {
+    if (event && typeof event.preventDefault === "function") event.preventDefault();
+    const pending = state.pendingSingleVoice;
+    if (!pending || state.singleVoiceBusy) return;
+    setSingleVoiceBusy(true);
+    setSingleVoiceError("");
+    try {
+      await submitSingleVoiceRequest(Object.assign({}, pending, { confirm: true }));
+      closeSingleVoiceDialog({ restoreFocus: true });
+    } catch (err) {
+      if (err && (err.code === "stale_run" || err.code === "stale_language" || err.code === "stale_edition" || err.code === "stale_revision")) {
+        closeSingleVoiceDialog({ restoreFocus: true });
+        showToast(err.message || t("Bản ngôn ngữ hoặc phiên bản đã thay đổi. Đang đồng bộ lại…"), "error");
+        if (state.selectedProjectId === pending.projectId) {
+          loadProject(pending.projectId, state.selectedVolumeId, { silent: true, background: true }).catch(() => {});
+        }
+        return;
+      }
+      setSingleVoiceBusy(false);
+      setSingleVoiceError((err && err.message) || t("Không thể áp dụng một giọng cho cả cuốn."));
     }
   }
 
@@ -7872,7 +8977,14 @@
       seen.add(id);
       const label = String(item.label || "").trim() || id;
       const language = String(item.language || "").trim();
-      out.push({ id, label, language });
+      const entry = { id, label, language };
+      if (typeof item.commercial_eligible === "boolean") {
+        entry.commercial_eligible = item.commercial_eligible;
+      }
+      if (typeof item.rights_status === "string" && item.rights_status.trim()) {
+        entry.rights_status = item.rights_status.trim();
+      }
+      out.push(entry);
     }
     return out;
   }
@@ -10588,6 +11700,25 @@
     bucket[fieldName] = value;
   }
 
+  function resolveTtsEngineGuidance(data, engine) {
+    const norm = normalizeTtsEngine(engine) || "vieneu";
+    const fromServer = data && data.tts && data.tts.guidance && typeof data.tts.guidance[norm] === "string"
+      ? data.tts.guidance[norm].trim()
+      : "";
+    if (fromServer) return fromServer;
+    if (norm === "espeak") {
+      return t(
+        "eSpeak NG chạy cục bộ hoàn toàn trên CPU (không cần GPU/CUDA hay bộ nhớ đệm VieNeu), hỗ trợ giọng formant tiếng Anh Mỹ (en-US) và Quan thoại (cmn/zh). Dùng cho nghe cá nhân; chưa xác minh quyền thương mại mặc định.",
+      );
+    }
+    if (norm === "supertonic") {
+      return t(
+        "Supertonic 3 chạy cục bộ trên CPU cho tiếng Anh (không cần GPU/CUDA hay bộ nhớ đệm VieNeu; không hỗ trợ Quan thoại). Quyền thương mại chỉ áp dụng cho giọng mẫu đăng ký trong gói chính thức, không mặc định cho mọi tệp thủ công.",
+      );
+    }
+    return "";
+  }
+
   function rememberCurrentTtsDraft() {
     const eng = state.settingsTtsEngine;
     if (!eng) return;
@@ -10595,13 +11726,13 @@
     if (!bucket) return;
     bucket.python = (els.settingsTtsPython.value || "").trim();
     bucket.model = (els.settingsTtsModel.value || "").trim();
-    bucket.device = els.settingsTtsDevice.value === "cuda" ? "cuda" : "cpu";
+    bucket.device = isCpuOnlyTtsEngine(eng) ? "cpu" : (els.settingsTtsDevice.value === "cuda" ? "cuda" : "cpu");
     bucket.hf_cache = eng === "vieneu" ? (els.settingsTtsHfCache.value || "").trim() : "";
   }
 
   function loadTtsEngineFields(engine) {
     const data = state.settingsData;
-    const validEngine = ["vieneu", "omnivoice", "kokoro"].includes(engine) ? engine : "vieneu";
+    const validEngine = normalizeTtsEngine(engine) || "vieneu";
     const prevEngine = state.settingsTtsEngine;
     state.settingsTtsEngine = validEngine;
     if (prevEngine && prevEngine !== validEngine) {
@@ -10616,7 +11747,11 @@
     if (els.settingsTtsPython) els.settingsTtsPython.value = dirty.has("python") ? (draft.python || "") : (fallback.python || "");
     if (els.settingsTtsModel) els.settingsTtsModel.value = dirty.has("model") ? (draft.model || "") : (fallback.model || "");
     const dev = dirty.has("device") ? draft.device : fallback.device;
-    if (els.settingsTtsDevice) els.settingsTtsDevice.value = dev === "cuda" ? "cuda" : "cpu";
+    const cpuOnly = isCpuOnlyTtsEngine(validEngine);
+    if (els.settingsTtsDevice) {
+      els.settingsTtsDevice.value = cpuOnly ? "cpu" : (dev === "cuda" ? "cuda" : "cpu");
+      els.settingsTtsDevice.disabled = cpuOnly;
+    }
     const hf = dirty.has("hf_cache") ? draft.hf_cache : fallback.hf_cache;
     if (els.settingsTtsHfCache) {
       els.settingsTtsHfCache.value = validEngine === "vieneu" ? (hf || "") : "";
@@ -10624,7 +11759,10 @@
     }
     if (els.settingsTtsHfCacheRow) els.settingsTtsHfCacheRow.hidden = validEngine !== "vieneu";
     if (els.settingsTtsGuidance) {
-      els.settingsTtsGuidance.textContent = (data && data.tts && data.tts.guidance && data.tts.guidance[validEngine]) || "";
+      els.settingsTtsGuidance.textContent = resolveTtsEngineGuidance(data, validEngine);
+    }
+    if (els.settingsTtsLicenseNote) {
+      els.settingsTtsLicenseNote.hidden = validEngine !== "supertonic";
     }
     renderSettingsVoiceLibrary();
   }
@@ -10890,7 +12028,7 @@
     }
 
     const profiles = (data.tts && data.tts.profiles) || {};
-    for (const eng of ["vieneu", "omnivoice", "kokoro"]) {
+    for (const eng of TTS_INSTALL_ENGINES) {
       const src = profiles[eng] || {};
       const existing = state.settingsTtsDrafts[eng];
       const dirty = existing && existing.dirty instanceof Set ? existing.dirty : new Set();
@@ -10898,7 +12036,7 @@
         dirty: preserveDrafts ? dirty : new Set(),
         python: preserveDrafts && dirty.has("python") ? existing.python : (src.python || ""),
         model: preserveDrafts && dirty.has("model") ? existing.model : (src.model || ""),
-        device: preserveDrafts && dirty.has("device") ? existing.device : (src.device || "cpu"),
+        device: isCpuOnlyTtsEngine(eng) ? "cpu" : (preserveDrafts && dirty.has("device") ? existing.device : (src.device || "cpu")),
         hf_cache: eng === "vieneu"
           ? (preserveDrafts && dirty.has("hf_cache") ? existing.hf_cache : (src.hf_cache || ""))
           : "",
@@ -11065,12 +12203,12 @@
   function serializeTtsProfiles() {
     rememberCurrentTtsDraft();
     const out = {};
-    for (const eng of ["vieneu", "omnivoice", "kokoro"]) {
+    for (const eng of TTS_INSTALL_ENGINES) {
       const d = state.settingsTtsDrafts[eng] || { python: "", model: "", device: "cpu", hf_cache: "" };
       out[eng] = {
         python: d.python || "",
         model: d.model || "",
-        device: d.device === "cuda" ? "cuda" : "cpu",
+        device: isCpuOnlyTtsEngine(eng) ? "cpu" : (d.device === "cuda" ? "cuda" : "cpu"),
         hf_cache: eng === "vieneu" ? (d.hf_cache || "") : "",
       };
     }
@@ -11212,6 +12350,8 @@
           hf_cache: eng === "vieneu" ? (result.hf_cache || "") : "",
         };
         loadTtsEngineFields(eng);
+        renderSettingsTtsInstall();
+        maybeFetchTtsInstallForSettings(eng);
         ensureVoiceCatalogLoaded(eng).catch(() => {});
         if (!result.complete && els.settingsTtsAdvanced) els.settingsTtsAdvanced.open = true;
         setInlineFeedback(els.settingsDetectBundleResult, result.message, result.complete ? "success" : "warning");
@@ -11393,6 +12533,9 @@
       const fallbackReadiness = (state.projectDetail && state.projectDetail.readiness) || state.status.readiness;
       renderSettingsReadiness(fallbackReadiness, state.status.usage, null);
     }
+    if (els.settingsTtsGuidance) {
+      els.settingsTtsGuidance.textContent = resolveTtsEngineGuidance(state.settingsData, getSettingsDraftTtsEngine());
+    }
     renderSettingsTtsInstall();
     renderSettingsVoiceLibrary();
     refreshClientFeedbackText(els.settingsDetectBundleResult);
@@ -11431,7 +12574,7 @@
     renderSettingsScopeHints();
     const activeEngine = state.settingsTtsEngine || (els.settingsTtsEngine && els.settingsTtsEngine.value) || "vieneu";
     if (els.settingsTtsGuidance) {
-      els.settingsTtsGuidance.textContent = (data.tts && data.tts.guidance && data.tts.guidance[activeEngine]) || "";
+      els.settingsTtsGuidance.textContent = resolveTtsEngineGuidance(data, activeEngine);
     }
     renderSettingsReadiness(data.readiness, data.usage, data.ffmpeg);
     const embeddedInstalls = (data.tts && data.tts.installs && typeof data.tts.installs === "object")
@@ -11518,7 +12661,7 @@
       const snapProjectId = detailSnap.id;
       const snapVolumeId = detailSnap.selected_volume_id;
       const snapRunNumber = detailSnap.active_run_number;
-      const volQuery = buildVolumeQuery(snapVolumeId);
+      const volQuery = buildVolumeQuery(snapVolumeId, getEditionLanguage(detailSnap));
 
       tasks.push(
         apiRequest(`/api/projects/${encodeURIComponent(snapProjectId)}${volQuery}`, reqOpts)
@@ -11850,6 +12993,125 @@
         handleGuardedAudioDownloadClick(els.downloadMergedLink, event);
       });
     }
+    if (els.playPreviousExportBtn) {
+      els.playPreviousExportBtn.addEventListener("click", () => {
+        if (state.projectDetail) playPreviousExportAudio(state.projectDetail);
+      });
+    }
+    if (els.downloadPreviousExportLink) {
+      els.downloadPreviousExportLink.addEventListener("click", (event) => {
+        handleGuardedAudioDownloadClick(els.downloadPreviousExportLink, event);
+      });
+    }
+    if (els.editionLanguageSelect) {
+      els.editionLanguageSelect.addEventListener("change", () => {
+        const detail = state.projectDetail;
+        const edition = getDetailEdition(detail);
+        if (!detail || !edition || state.editionBusy) return;
+        const nextLang = String(els.editionLanguageSelect.value || "").trim().toLowerCase();
+        const curLang = getEditionLanguage(detail);
+        if (!nextLang || nextLang === curLang) return;
+        patchProjectEdition(
+          { language: nextLang },
+          { toastSuccess: t("Đã chuyển sang bản {language}.", { language: getEditionLanguageLabel(nextLang) }) },
+        );
+      });
+    }
+    if (els.editionPurposeSelect) {
+      els.editionPurposeSelect.addEventListener("change", () => {
+        const detail = state.projectDetail;
+        const edition = getDetailEdition(detail);
+        if (!detail || !edition || state.editionBusy) return;
+        const nextPurpose = String(els.editionPurposeSelect.value || "").trim().toLowerCase();
+        const curPurpose = String(edition.purpose || "personal").trim().toLowerCase();
+        if (!nextPurpose || nextPurpose === curPurpose) return;
+        patchProjectEdition(
+          { purpose: nextPurpose },
+          {
+            toastSuccess: nextPurpose === "commercial"
+              ? t("Đã chuyển mục đích bản này sang Để bán.")
+              : t("Đã chuyển mục đích bản này sang Nghe cá nhân."),
+          },
+        );
+      });
+    }
+    if (els.editionTtsEngineSelect) {
+      els.editionTtsEngineSelect.addEventListener("change", () => {
+        handleEditionEngineChange(els.editionTtsEngineSelect.value);
+      });
+    }
+    if (els.editionSourceEditToggle) {
+      els.editionSourceEditToggle.addEventListener("click", () => {
+        if (!state.projectDetail || state.editionBusy) return;
+        state.editionSourceEditorOpen = !state.editionSourceEditorOpen;
+        renderEditionBar(state.projectDetail);
+        if (state.editionSourceEditorOpen && els.editionSourceSelect) {
+          safeFocus(els.editionSourceSelect);
+        }
+      });
+    }
+    if (els.editionSourceSelect) {
+      els.editionSourceSelect.addEventListener("change", () => {
+        syncEditionSourceControlsState(state.projectDetail);
+        if (els.editionSourceSelect.value === "other" && els.editionSourceCustomInput && !els.editionSourceCustomInput.hidden) {
+          safeFocus(els.editionSourceCustomInput);
+        }
+      });
+    }
+    if (els.editionSourceCustomInput) {
+      els.editionSourceCustomInput.addEventListener("input", () => {
+        syncEditionSourceControlsState(state.projectDetail);
+      });
+      els.editionSourceCustomInput.addEventListener("keydown", (event) => {
+        if (event && event.key === "Enter") {
+          event.preventDefault();
+          if (els.editionSourceConfirmBtn && !els.editionSourceConfirmBtn.disabled) {
+            els.editionSourceConfirmBtn.click();
+          }
+        }
+      });
+    }
+    if (els.editionSourceConfirmBtn) {
+      els.editionSourceConfirmBtn.addEventListener("click", () => {
+        const detail = state.projectDetail;
+        const edition = getDetailEdition(detail);
+        if (!detail || !edition || state.editionBusy) return;
+        const selVal = String((els.editionSourceSelect && els.editionSourceSelect.value) || "").trim();
+        const picked = resolveSelectedSourceLanguageCode();
+        if (!picked) {
+          showToast(
+            selVal === "other"
+              ? t("Hãy nhập mã ngôn ngữ BCP47 hợp lệ (ví dụ: fr, ar, pt-BR, en-GB, zh-Hant).")
+              : t("Hãy chọn ngôn ngữ gốc của tập trước khi xác nhận."),
+            "error",
+          );
+          if (selVal === "other" && els.editionSourceCustomInput) {
+            safeFocus(els.editionSourceCustomInput);
+          }
+          return;
+        }
+        patchProjectEdition(
+          { source_language: picked, source_confirmed: true },
+          { toastSuccess: t("Đã xác nhận ngôn ngữ gốc: {language}.", { language: getSourceLanguageLabel(picked) }) },
+        );
+      });
+    }
+    if (els.singleVoiceForm) {
+      els.singleVoiceForm.addEventListener("submit", handleSingleVoiceConfirmSubmit);
+    }
+    if (els.singleVoiceCancelBtn) {
+      els.singleVoiceCancelBtn.addEventListener("click", () => {
+        if (state.singleVoiceBusy) return;
+        closeSingleVoiceDialog({ restoreFocus: true });
+      });
+    }
+    if (els.singleVoiceDialog) {
+      els.singleVoiceDialog.addEventListener("cancel", (event) => {
+        if (event && typeof event.preventDefault === "function") event.preventDefault();
+        if (state.singleVoiceBusy) return;
+        closeSingleVoiceDialog({ restoreFocus: true });
+      });
+    }
     if (els.playerDownloadLink) {
       els.playerDownloadLink.addEventListener("click", (event) => {
         handleGuardedAudioDownloadClick(els.playerDownloadLink, event);
@@ -12165,6 +13427,14 @@
             consentBody.expected_run_number = pending.runNumber;
           }
           if (pending.scopeRevision) consentBody.scope_revision = pending.scopeRevision;
+          if (pending.language) {
+            consentBody.language = pending.language;
+            consentBody.expected_language = pending.language;
+          }
+          if (pending.purpose) {
+            consentBody.purpose = pending.purpose;
+            consentBody.expected_purpose = pending.purpose;
+          }
 
           const updated = await apiRequest(`/api/projects/${encodeURIComponent(pending.projectId)}/consent`, {
             method: "POST",
@@ -12194,6 +13464,9 @@
             repairSpeakers: pending.repairSpeakers,
             rerun: Boolean(pending.rerun),
             fromPrimaryAction: Boolean(pending.fromPrimaryAction),
+            language: pending.language,
+            purpose: pending.purpose,
+            editionMode: pending.editionMode,
             skipPreConsent: true,
           });
         } catch (err) {
@@ -12247,6 +13520,9 @@
           repairSpeakers: pending.repairSpeakers,
           rerun: Boolean(pending.rerun),
           fromPrimaryAction: Boolean(pending.fromPrimaryAction),
+          language: pending.language,
+          purpose: pending.purpose,
+          editionMode: pending.editionMode,
           retryToken: pending.retryToken,
         });
       });
@@ -12774,6 +14050,8 @@
         onRunContinue: () => handlePrimaryAction(),
         onRepairSpeakers: (projectId, chapterId) => runSpeakerRepair(projectId, chapterId),
         onOpenCreate: () => openModalWithReturnFocus(els.createDialog, { opener: els.createProjectBtn }),
+        onSentenceMutated: handleSentenceMutated,
+        showToast,
       });
     }
 

@@ -333,5 +333,35 @@
       "Refreshed to run #{run}. Unsaved edits from the previous run were not carried over.",
     "Cài đặt dự án đã chuyển phiên bản. Hãy bấm Làm mới trước khi lưu.":
       "Project settings switched to another run. Click Refresh before saving.",
+    "eSpeak NG chạy cục bộ hoàn toàn trên CPU (không cần GPU/CUDA hay bộ nhớ đệm VieNeu), hỗ trợ giọng formant tiếng Anh Mỹ (en-US) và Quan thoại (cmn/zh). Dùng cho nghe cá nhân; chưa xác minh quyền thương mại mặc định.":
+      "eSpeak NG runs locally on CPU only (no GPU/CUDA or VieNeu cache needed), with US English (en-US) and Mandarin (cmn/zh) formant voices. Intended for personal listening; commercial rights are unverified by default.",
+    "Supertonic 3 chạy cục bộ trên CPU cho tiếng Anh (không cần GPU/CUDA hay bộ nhớ đệm VieNeu; không hỗ trợ Quan thoại). Quyền thương mại chỉ áp dụng cho giọng mẫu đăng ký trong gói chính thức, không mặc định cho mọi tệp thủ công.":
+      "Supertonic 3 runs locally on CPU for English (no GPU/CUDA or VieNeu cache needed; Mandarin is not supported). Commercial entitlement applies only to registered presets in the official bundle, not arbitrary manual files.",
+
+    // Multilingual Edition & Single-Voice Dialog handlers in app.js (post-refreshStatus)
+    "Đọc nguyên tác": "Read original",
+    "{label} · Chưa xác minh quyền bán": "{label} · Commercial rights unverified",
+    "Hiện có {count} vai đã được gán giọng. Xác nhận sẽ thay thế tất cả giọng đã gán trong bản này bằng một giọng duy nhất.": {
+      one: "{count} role already has an assigned voice. Confirming will replace all assigned voices in this edition with a single voice.",
+      other: "{count} roles already have assigned voices. Confirming will replace all assigned voices in this edition with a single voice.",
+    },
+    "Ghi đè {count} vai": {
+      one: "Overwrite {count} role",
+      other: "Overwrite {count} roles",
+    },
+    "Đã áp dụng giọng «{voice}» cho cả cuốn.": "Applied voice “{voice}” to the whole book.",
+    "Dự án đang chạy tác vụ nền. Hãy tạm dừng hoặc đợi hoàn tất trước khi đổi giọng.":
+      "This project has a background task running. Pause it or wait for it to finish before changing voices.",
+    "Không thể áp dụng một giọng cho cả cuốn.": "Could not apply a single voice to the whole book.",
+    "Bản ngôn ngữ hoặc phiên bản đã thay đổi. Đang đồng bộ lại…":
+      "Edition or run has changed. Reloading latest state…",
+    "Đã chuyển sang bản {language}.": "Switched to {language} edition.",
+    "Đã chuyển mục đích bản này sang Để bán.": "Switched this edition's purpose to Commercial.",
+    "Đã chuyển mục đích bản này sang Nghe cá nhân.": "Switched this edition's purpose to Personal listening.",
+    "Hãy nhập mã ngôn ngữ BCP47 hợp lệ (ví dụ: fr, ar, pt-BR, en-GB, zh-Hant).":
+      "Enter a valid BCP47 language code (for example: fr, ar, pt-BR, en-GB, zh-Hant).",
+    "Hãy chọn ngôn ngữ gốc của tập trước khi xác nhận.":
+      "Please choose a source language for this volume before confirming.",
+    "Đã xác nhận ngôn ngữ gốc: {language}.": "Confirmed source language: {language}.",
   });
 })();

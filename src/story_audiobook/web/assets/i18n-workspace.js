@@ -236,5 +236,92 @@
     "Đổi giọng": "Change voice",
     "Đổi giọng cho {name}": "Change voice for {name}",
     "Gán giọng cho {name}": "Assign voice for {name}",
+
+    // Multilingual edition controls, rights, previous export & single-voice confirmation
+    "Tiếng Việt": "Vietnamese",
+    "Tiếng Anh (Mỹ)": "English (US)",
+    "Quan thoại (Giản thể)": "Mandarin (Simplified)",
+    "Tiếng Anh": "English",
+    "Tiếng Trung": "Chinese",
+    "Tiếng Nhật": "Japanese",
+    "Tiếng Hàn": "Korean",
+    "Đọc nguyên tác": "Read original",
+    "Dịch sang {language}": "Translate to {language}",
+    "Giữ nguyên chính tả và chữ viết gốc; bỏ qua bước dịch.":
+      "Preserves original spelling and script; skips translation.",
+    "Mặc định dịch sang tiếng Anh Mỹ hoặc Quan thoại chữ giản thể.":
+      "Translates by default to US English or Simplified Mandarin.",
+    "Cá nhân": "Personal",
+    "Đủ quyền bán": "Commercial ready",
+    "Chưa xác minh quyền bán": "Commercial rights unverified",
+    "Bản Để bán yêu cầu tất cả giọng trong MP3 đã được xác minh quyền thương mại. Bạn vẫn có thể dịch và biên tập trước.":
+      "Commercial editions require every voice included in the MP3 to have verified commercial rights. You can still translate and edit first.",
+    "Cần tạo lại": "Needs rebuild",
+    "Cần xem lại": "Needs review",
+    "Ngôn ngữ gốc của tập: {language}": "Volume source language: {language}",
+    "Chưa rõ ngôn ngữ gốc của tập này. Chọn và xác nhận trước khi chạy.":
+      "Source language for this volume is unknown. Choose and confirm it before running.",
+    "Cập nhật ngôn ngữ gốc": "Update source language",
+    "Xác nhận ngôn ngữ gốc": "Confirm source language",
+    "Hãy xác nhận ngôn ngữ gốc của tập trước khi bắt đầu.":
+      "Please confirm the volume's source language before starting.",
+    "Hãy chọn ngôn ngữ gốc của tập trước khi xác nhận.":
+      "Please choose a source language for this volume before confirming.",
+    "Hãy nhập mã ngôn ngữ BCP47 hợp lệ (ví dụ: fr, ar, pt-BR, en-GB, zh-Hant).":
+      "Enter a valid BCP47 language code (for example: fr, ar, pt-BR, en-GB, zh-Hant).",
+    "Đã xác nhận ngôn ngữ gốc: {language}.": "Confirmed source language: {language}.",
+    "Đã chuyển sang bản {language}.": "Switched to {language} edition.",
+    "Đã chuyển mục đích bản này sang Để bán.": "Switched this edition's purpose to Commercial.",
+    "Đã chuyển mục đích bản này sang Nghe cá nhân.": "Switched this edition's purpose to Personal listening.",
+    "Dự án đang chạy tác vụ nền. Hãy tạm dừng hoặc đợi hoàn tất trước khi đổi bản ngôn ngữ.":
+      "This project has a background task running. Pause it or wait for it to finish before changing edition settings.",
+    "Bản ngôn ngữ hoặc phiên bản đã thay đổi. Đang đồng bộ lại…":
+      "Edition or run has changed. Reloading latest state…",
+    "Không thể cập nhật thiết lập bản ngôn ngữ.": "Could not update edition settings.",
+    "Bản xuất trước": "Previous export",
+    "Bản xuất trước · {language}": "Previous export · {language}",
+    "Bản xuất trước · {language} · {scope}": "Previous export · {language} · {scope}",
+    "Bản xuất trước · {scope}": "Previous export · {scope}",
+    "Nội dung hoặc giọng đã đổi — bản mới chỉ thay thế bản tải mặc định sau khi tạo và ghép lại.":
+      "Content or voices changed — a new build replaces the default download only after audio is rebuilt and merged.",
+    "Giữ lại bản MP3 đã xuất gần nhất để nghe đối chiếu.":
+      "Keeps the most recent exported MP3 available for comparison.",
+    "Nghe bản xuất trước": "Play previous export",
+    "Nghe bản xuất trước ({language})": "Play previous export ({language})",
+    "Tải bản xuất trước": "Download previous export",
+    "Tải bản xuất trước ({language})": "Download previous export ({language})",
+    "Chưa có bản xuất trước khả dụng cho phạm vi này.": "No previous export is available for this scope.",
+    "Tải MP3 gộp · {language} ({scope})": "Download merged MP3 · {language} ({scope})",
+    "Tải tệp MP3 gộp · {language} ({scope})": "Download merged MP3 file · {language} ({scope})",
+    "Nghe MP3 gộp · {language} ({scope})": "Play merged MP3 · {language} ({scope})",
+    "MP3 gộp · {language} · {scope}": "Merged MP3 · {language} · {scope}",
+    "{label} · Chưa xác minh quyền bán": "{label} · Commercial rights unverified",
+    "Hiện có {count} vai đã được gán giọng. Xác nhận sẽ thay thế tất cả giọng đã gán trong bản này bằng một giọng duy nhất.": {
+      one: "{count} role already has an assigned voice. Confirming will replace all assigned voices in this edition with a single voice.",
+      other: "{count} roles already have assigned voices. Confirming will replace all assigned voices in this edition with a single voice.",
+    },
+    "Ghi đè {count} vai": {
+      one: "Overwrite {count} role",
+      other: "Overwrite {count} roles",
+    },
+    "Đã áp dụng giọng «{voice}» cho cả cuốn.": "Applied voice “{voice}” to the whole book.",
+    "Dự án đang chạy tác vụ nền. Hãy tạm dừng hoặc đợi hoàn tất trước khi đổi giọng.":
+      "This project has a background task running. Pause it or wait for it to finish before changing voices.",
+    "Không thể áp dụng một giọng cho cả cuốn.": "Could not apply a single voice to the whole book.",
+    "Bản xuất trước chưa được xác minh quyền thương mại nên không cho tải ở chế độ Để bán.":
+      "The previous export does not have verified commercial rights, so downloading is blocked in Commercial mode.",
+    "Lưu ý Supertonic 3 (chỉ tiếng Anh · chỉ giọng mẫu đăng ký, không áp dụng cho mọi tệp thủ công hay Quan thoại): nhà phát hành phải công bố rõ bản đọc do máy tạo (OpenRAIL mục (e)).":
+      "Supertonic 3 notice (English only · registered presets only, not all manual files or Mandarin): the publisher must explicitly disclose machine-generated narration (OpenRAIL use restriction (e)).",
+    "Giấy phép OpenRAIL": "OpenRAIL License",
+    "Tự động ({engine})": "Auto ({engine})",
+    "Tự động (theo ứng dụng)": "Auto (app default)",
+    "Đã đặt bộ đọc bản này theo Tự động (cài đặt ứng dụng).":
+      "Set this edition's engine to Auto (app default).",
+    "Đã chọn bộ đọc {engine} cho bản ngôn ngữ này.":
+      "Selected {engine} for this language edition.",
+    "Đổi": "Change",
+    "Đóng": "Close",
+    "Đổi ngôn ngữ gốc của tập": "Change volume source language",
+    "Đóng tùy chọn ngôn ngữ gốc": "Close source language editor",
   });
 })();
