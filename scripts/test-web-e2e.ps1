@@ -158,10 +158,14 @@ $jsFiles = [System.Collections.Generic.List[string]]@(
     (Join-Path $RepoRoot "tests\e2e\sakuga_frame_sheets.mjs"),
     (Join-Path $RepoRoot "tests\e2e\sakuga_visual_acceptance.mjs"),
     (Join-Path $RepoRoot "tests\e2e\web_journeys_check.mjs"),
+    (Join-Path $RepoRoot "tests\e2e\reader_and_settings_a11y_check.mjs"),
+    (Join-Path $RepoRoot "tests\e2e\merged_export_and_drawers.mjs"),
+    (Join-Path $RepoRoot "tests\e2e\tts_install_check.mjs"),
     (Join-Path $RepoRoot "tests\e2e\i18n_check.mjs"),
     (Join-Path $RepoRoot "tests\e2e\omni_preset_check.mjs"),
     (Join-Path $RepoRoot "tests\e2e\omni_batch_check.mjs"),
-    (Join-Path $RepoRoot "tests\e2e\settings_voice_preload_check.mjs")
+    (Join-Path $RepoRoot "tests\e2e\settings_voice_preload_check.mjs"),
+    (Join-Path $RepoRoot "tests\e2e\settings_two_tab_run_pin_check.mjs")
 )
 # Also include any additional web component scripts (e.g. sakuga-action.js, sakuga-choice-row.js)
 $componentsDir = Join-Path $RepoRoot "src\story_audiobook\web\assets\components"
@@ -192,6 +196,8 @@ $prevArtifactDir = $env:STORY_E2E_ARTIFACT_DIR
 
 $testTargets = @(
     "tests/test_web_e2e.py",
+    "tests/test_web_export_and_drawers.py",
+    "tests/test_reader_and_settings_a11y.py",
     "tests/test_tts_install_ui.py",
     "tests/test_omni_preset_ui.py",
     "tests/test_omni_batch_ui.py",
@@ -204,6 +210,8 @@ if ($IncludeHttpRegression) {
     $testTargets += @(
         "tests/test_web.py",
         "tests/test_web_studio.py",
+        "tests/test_web_media_pinning.py",
+        "tests/test_web_run_recovery.py",
         "tests/test_web_tts_install.py",
         "tests/test_web_i18n.py",
         "tests/test_web_omni_presets.py",

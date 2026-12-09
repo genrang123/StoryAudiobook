@@ -1,12 +1,15 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "story-audiobook"
-version = "0.1.0"
+version = "0.1.1"
+description = "Local localhost-only Web Studio for converting EPUB/PDF books into multi-voice Vietnamese audiobooks on Windows."
+readme = "README.md"
+license-files = ["THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.11"
-dependencies = ["pypdf>=6,<7"]
+dependencies = ["pypdf>=6.21.4,<7"]
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff", "mypy", "pyright", "soundfile"]

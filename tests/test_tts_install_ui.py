@@ -28,6 +28,10 @@ _STATIC_ASSETS: dict[str, str] = dict(getattr(web_http_server, "_STATIC_ASSETS")
 _CSRF_TOKEN = "test-csrf-token-tts-install"
 
 
+class _FixtureServer(ThreadingHTTPServer):
+    request_queue_size = web_http_server.WebServer.request_queue_size
+
+
 class _FixtureState:
     """Thread-safe deterministic mock backend state for TTS model install UI E2E scenarios."""
 
@@ -747,7 +751,7 @@ def _start_fixture_server(fixture: _FixtureState) -> tuple[ThreadingHTTPServer, 
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown POST {path}"})
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = _FixtureServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     port = int(server.server_address[1])
     base_url = f"http://127.0.0.1:{port}"

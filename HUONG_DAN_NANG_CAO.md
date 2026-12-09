@@ -9,16 +9,16 @@ Tài liệu này gom hướng dẫn cài đặt trên Windows cho bản web cụ
 
 Để tạo sách nói mới, máy cần đủ bốn thành phần:
 
-1. **Python `>= 3.11`** bản x64 (khuyến nghị 3.11 hoặc 3.12) để chạy máy chủ web cục bộ (phụ thuộc runtime chính là `pypdf`, không còn `PySide6`, `PySide6-Fluent-Widgets` hay `PyInstaller`).
+1. **Python `>= 3.11`** bản x64 (khuyến nghị 3.11 hoặc 3.12) để chạy máy chủ web cục bộ (phụ thuộc runtime chính là `pypdf>=6.21.4,<7`, không còn `PySide6`, `PySide6-Fluent-Widgets` hay `PyInstaller`).
 2. **FFmpeg** có bộ mã hóa `libmp3lame` nằm trong `PATH`.
-3. **Địa chỉ máy chủ chat tương thích OpenAI** (ví dụ `http://127.0.0.1:8000/v1`), tên mô hình và khóa API nếu máy chủ yêu cầu.
+3. **Địa chỉ máy chủ chat tương thích OpenAI** (ví dụ `http://127.0.0.1:8000/v1`), tên mô hình và khóa API nếu máy chủ yêu cầu. **Lưu ý tương thích khi thiết lập lần đầu:** mọi yêu cầu chat — **kể cả `Thử kết nối AI`** — đều gửi `max_tokens: 131072`; bước quét trước (*pre-scan*) gửi toàn bộ nội dung tập và các bước chương gửi nguyên chương. Máy chủ và mô hình phải hỗ trợ mức trần `131072` cùng kích thước văn bản nguồn thực tế vì ứng dụng **không tự chia nhỏ ngầm** và **không tự gửi lại** yêu cầu chưa rõ kết quả.
 4. **Bộ đọc giọng cục bộ.** Khi chọn giọng cho một vai, bấm nút cài nếu Studio báo thiếu bộ đọc. Bạn cũng có thể chọn bộ đọc rồi cài trong **Cài đặt → Giọng đọc & FFmpeg**. Cần Internet cho lần cài đầu. Nếu đã có bộ đọc trong `runtime/`, Studio có thể dùng lại.
 
 ### Lưu cấu hình web, nhận bộ giọng và kiểm tra từng phần
 
 Sau khi khởi chạy máy chủ web (`python -m story_audiobook` hoặc `story-audiobook`) và mở `http://127.0.0.1:8765`, bấm biểu tượng **Cài đặt** ở chân cột trái (hoặc truy cập trực tiếp `#settings` / `#settings/tts`, rồi bấm **Quay lại Studio** để về lại màn hình làm việc) để cấu hình qua 3 thẻ **Kết nối AI**, **Giọng đọc & FFmpeg** và **Trạng thái & Token**:
 
-- **Tệp cấu hình web (`<library_dir>/web-settings.json`):** Lưu các tùy chọn chung (địa chỉ máy chủ mặc định, mô hình, đường dẫn bộ đọc TTS, thiết bị `cpu`/`cuda`, tùy chọn AI mặc định cho dự án mới). Tệp JSON này **không chứa khóa API**.
+- **Tệp cấu hình web (`<library_dir>/web-settings.json`):** Lưu các tùy chọn chung (địa chỉ máy chủ mặc định, mô hình, đường dẫn bộ đọc TTS, thiết bị `cpu`/`cuda`, tùy chọn AI mặc định cho dự án mới). Tệp JSON này **không chứa khóa API**. Nếu tệp bị hỏng định dạng JSON/UTF-8 hoặc thiếu mục `"settings"`, lệnh khởi chạy sẽ dừng kèm thông báo chẩn đoán ngắn gọn chỉ rõ đường dẫn tệp (không in traceback và không ghi đè tệp gốc) để bạn sửa hoặc đổi tên/di chuyển rồi khởi chạy lại.
 - **Khóa API trong Windows Credential Manager:** Khóa API được lưu và đọc lại trực tiếp từ Windows Credential Manager theo **URL máy chủ đã chuẩn hoá**; khóa không ghi vào `web-settings.json` và không ghi vào thư mục dự án. Form có tùy chọn **Xóa khóa API đã lưu** khi cần gỡ khóa cũ.
 - **Thiết lập theo dự án và mặc định:** Trong thẻ **Kết nối AI**, bạn chọn phạm vi **Dự án hiện tại** (lưu riêng trong SQLite `project.db`) hoặc **Mặc định toàn máy** (`<library_dir>/web-settings.json`), kèm hộp kiểm **Đồng thời lưu làm mặc định cho dự án mới**.
 - **Tách nút dò bộ giọng và nút thử từng phần:** Thẻ **Giọng đọc & FFmpeg** tách riêng nút **Tự nhận diện** (quét thư mục bộ giọng bạn nhập) và **Điền theo runtime mặc định** (tự tìm trong `runtime/` cạnh mã nguồn) khỏi các nút kiểm tra độc lập **Thử kết nối AI**, **Kiểm tra bộ đọc**, **Kiểm tra FFmpeg** và nút **Lưu cài đặt**. Mỗi bộ đọc nhớ riêng đường dẫn, thiết bị (`cpu` mặc định, hoặc `cuda` nếu máy hỗ trợ) và bộ nhớ đệm Hugging Face (`HF cache` cho VieNeu).
@@ -68,19 +68,40 @@ Tùy chọn dòng lệnh hỗ trợ đồng nhất cho cả ba cách gọi:
 
 Máy chủ từ chối mọi yêu cầu có `Host`, `Origin`, `Referer` hoặc `Sec-Fetch-Site` ngoài máy cục bộ, áp dụng CSP `default-src 'self'` và yêu cầu mã `X-CSRF-Token` theo phiên cho mọi thao tác ghi dữ liệu.
 
+### Nâng cấp từ bản cài mã nguồn desktop hoặc tệp wheel cũ (`0.1.0` → `0.1.1`)
+
+Bản Web Studio nâng mã phiên bản gói lên **`0.1.1`**, đổi `story-audiobook` từ `[project.gui-scripts]` sang **`[project.scripts]`** (console script), gỡ bỏ phụ thuộc `PySide6` / `PySide6-Fluent-Widgets`, nâng mức tối thiểu của `pypdf` lên **`>=6.21.4,<7`**, và đóng gói đầy đủ tài nguyên tĩnh trong `story_audiobook/web/assets/` cùng `THIRD_PARTY_NOTICES.md`. Dùng lệnh `pip install --upgrade` thông thường trong `.venv` sẵn có (hoặc tạo `.venv` mới sạch) để tự động thay bản `0.1.0` cũ, thay launcher GUI sang console script và nâng `pypdf` lên `>=6.21.4,<7`:
+
+```powershell
+# Từ mã nguồn (editable — chạy lại sau git pull để cập nhật console script và metadata):
+.venv\Scripts\python -m pip install --upgrade -e .
+# Hoặc từ mã nguồn (cài bản thường):
+.venv\Scripts\python -m pip install --upgrade .
+# Hoặc từ tệp wheel 0.1.1 đã đóng gói:
+.venv\Scripts\python -m pip install --upgrade path\to\story_audiobook-0.1.1-py3-none-any.whl
+```
+
+Kiểm tra sau nâng cấp:
+
+```powershell
+.venv\Scripts\python -m pip check
+.venv\Scripts\python -m story_audiobook --help
+.venv\Scripts\story-audiobook --help
+```
+
 ### Mở lại và tiếp tục dự án đã tạo từ bản EXE cũ
 
 1. **Đóng hoàn toàn cửa sổ bản EXE cũ** trước khi chạy bản web để nhả khóa `.project.lock` của các dự án đang mở.
 2. **Thư viện mặc định và fallback cấu hình desktop:** Khi chạy bản web với thư viện mặc định (`Documents\StoryAudiobook` qua Windows Known Folder), ứng dụng tự đọc fallback cấu hình desktop cũ qua Windows Registry (`winreg`) nếu chưa có `<library_dir>/web-settings.json`, đồng thời đọc lại khóa API từ **Windows Credential Manager** theo URL đã chuẩn hoá.
 3. **Thư viện tùy chỉnh (`--library`) cô lập cấu hình:** Khi bạn truyền `--library "<đường dẫn>"`, bản web dùng tệp `<library_dir>/web-settings.json` riêng của thư viện đó, không lấy fallback từ cấu hình desktop mặc định.
 4. **Dự án từng lưu ngoài thư viện mặc định (`projects/recent` cũ):** Bản web **không tự động nhập hoặc mở** các dự án nằm trong danh sách `projects/recent` cũ trỏ ra ngoài thư viện. Nếu trước đây bạn lưu dự án ở thư mục khác, hãy truyền `--library "<thư-mục-cha-của-dự-án>"` khi khởi chạy (nếu thư mục cha chỉ chứa các thư mục dự án phù hợp) hoặc sao chép thư mục dự án vào trong `Documents\StoryAudiobook`.
-5. **Giữ nguyên chế độ và không cấp quyền AI ngầm:** Mọi dự án cũ đang ở chế độ **Chuyên nghiệp** được giữ nguyên chế độ và tiến độ cho tới khi bạn chủ động đổi chế độ hoặc tiếp tục. Bản web không tự động chạy tiếp khi mở dự án, không tự cấp quyền gửi AI (nếu máy chủ AI thay đổi hoặc chưa cấp quyền cho dự án đó, ứng dụng sẽ hỏi xác nhận rõ ràng), và không tự động gửi lại các yêu cầu AI đang ở trạng thái chưa rõ kết quả.
+5. **Quy trình thống nhất và không cấp quyền AI ngầm:** Bản web Studio đã thống nhất toàn bộ công việc vào **quy trình 5 bước** (không còn chuyển đổi chế độ Nhanh / Chuyên nghiệp). Khi mở lại dự án cũ — kể cả dự án từng tạo ở chế độ Chuyên nghiệp hay Nhanh trước đây — toàn bộ tiến độ, bản dịch, danh bạ nhân vật, phân vai và tệp MP3 đã lưu trong SQLite đều được giữ nguyên. Bản web không tự động chạy tiếp khi mở dự án, không tự cấp quyền gửi AI (nếu máy chủ AI thay đổi hoặc chưa cấp quyền cho dự án đó, ứng dụng sẽ hỏi xác nhận rõ ràng), và không tự động gửi lại các yêu cầu AI đang ở trạng thái chưa rõ kết quả (luôn yêu cầu xác nhận bằng mã dùng 1 lần `retry_token`).
 
 ## Quản lý thư viện, nhiều tập và phiên bản
 
-### Thư viện dự án và lọc tìm kiếm
+### Thư viện dự án
 
-Trên giao diện web, cột thư viện bên trái cho phép tìm bộ truyện theo tên. Bộ lọc tìm kiếm không xóa dữ liệu dự án. Khi nạp thư viện, ứng dụng chỉ hiển thị các thư mục còn tệp `project.db` hợp lệ. Nếu thư viện nằm trên ổ rời, hãy cắm lại ổ rồi làm mới trang hoặc khởi chạy lại máy chủ web.
+Trên giao diện web, cột thư viện bên trái hiển thị danh sách các dự án cục bộ. Khi nạp thư viện, ứng dụng chỉ hiển thị các thư mục còn tệp `project.db` hợp lệ; nhấp chuột phải vào dự án (hoặc nhấn giữ trên điện thoại) để **Đổi tên** hoặc **Xóa dự án**. Nếu thư viện nằm trên ổ rời, hãy cắm lại ổ rồi làm mới trang hoặc khởi chạy lại máy chủ web.
 
 ### Làm việc với bộ truyện nhiều tập
 
@@ -100,8 +121,8 @@ Mỗi dự án hỗ trợ nhiều phiên bản độc lập (lưu danh mục t�
 - Phiên bản gốc bảo toàn CSDL, nguồn và tệp xuất cũ; mỗi dự án luôn giữ ít nhất một phiên bản chính.
 
 - Trên giao diện web hiện tại, nếu dự án đã có nhiều phiên bản trong `.project-runs/catalog.sqlite3`, bộ chọn phiên bản trong cột chương cho phép **chuyển đổi qua lại giữa các phiên bản có sẵn** và bảo vệ chống ghi nhầm khi mở nhiều tab (409 nếu tab đang hiển thị phiên bản cũ).
-- Nhấp chuột phải vào dự án hoặc nhấn giữ tên dự án trên điện thoại để **Đổi tên** hay **Xóa dự án**. Hộp xác nhận xóa hiển thị đầy đủ tên dự án. Studio đợi các luồng đọc/tải kết thúc, giải phóng tệp âm thanh và kiểm tra khóa `.project.lock` trước khi xóa.
-- Các thao tác **tạo phiên bản chạy mới**, **xóa phiên bản**, **đổi tên dự án**, **xóa tập** hoặc **tách/cắt chương** hiện **chưa có trên giao diện web**.
+- Nhấp chuột phải vào dự án hoặc nhấn giữ tên dự án trên điện thoại để **Đổi tên** hay **Xóa dự án**. Đổi tên dự án áp dụng đồng nhất cho mọi phiên bản chạy đã lưu (`PATCH /api/projects/{id}`). Hộp xác nhận xóa hiển thị đầy đủ tên dự án; Studio đợi các luồng đọc/tải kết thúc, giải phóng tệp âm thanh và kiểm tra khóa `.project.lock` trước khi xóa.
+- Các thao tác **tạo phiên bản chạy mới**, **xóa phiên bản**, **xóa tập** hoặc **tách/cắt chương** hiện **chưa có trên giao diện web**.
 
 ### Sao lưu và nâng cấp dự án cũ
 
@@ -120,20 +141,20 @@ Giao diện web dùng ngôn ngữ **Studio 4 cột nền sáng** (`#1E193B` than
 - **Cột 1 — Thanh dự án (`#1E193B`):** Biểu tượng Story Audiobook, nút **`+ Tạo`** (`#5D36FE`) mở hộp thoại nhập EPUB/PDF cục bộ, danh sách tile dự án đang mở/đã lưu và nút bánh răng **Cài đặt** ở chân cột.
 - **Cột 2 — Tập & Danh sách chương (`Tập`):** Bộ chọn tập (`<sakuga-select>`), nút **`+`** để thêm tập EPUB/PDF mới vào dự án hiện tại, và danh sách chương hiển thị thời lượng và số từ. Bấm tên chương để hiện **Bỏ qua chương**. Chương đã bỏ qua vẫn nằm trong danh sách và có nút **Đưa vào lại**. Lựa chọn áp dụng cho tập và phiên bản đang mở, giữ lại văn bản, bản sửa và MP3 có sẵn.
 - **Cột 3 — Khung đọc bản dịch chỉ xem & Trình phát sóng âm:**
-  - Phần đầu hiển thị tên dự án, tập/chương, thanh **5 bước Studio** (`1. Phân tích`, `2. Dịch`, `3. Gán giọng`, `4. Tạo audio`, `5. Ghép audio`) và các điều khiển của bước đang chọn.
-  - Khung cuộn giữa chỉ hiển thị thẻ câu thoại sau khi chương đã dịch hoàn tất (`translation_state === "complete"`), hoàn toàn **chỉ xem** (đã bỏ chế độ Chuyên nghiệp và bỏ chỉnh sửa từng dòng) và phân trang cửa sổ mượt (`<= 150` thẻ gắn DOM cùng lúc) cho chương dài.
-  - Trình phát sóng âm cố định đáy gồm sóng âm `<canvas>` + thanh tua bàn phím/chuột, nút **`↺15 / ▶⏸ / ↻15`**, đồng hồ `tabular-nums`, popover âm lượng `<sakuga-slider>`, bộ chọn **`Tốc độ phát`** (`x0.75..x2.0`), **`Tự cuộn`** (`Bật`/`Tắt`), phát từng đoạn thoại và nút tải MP3 chương.
-- **Cột 4 — Xuất đầu ra & Danh sách giọng (`Giọng đọc`):** Nút chính **Bắt đầu** hoặc **Tiếp tục**, công tắc **Tự động**, nút **Tạm dừng** khi đang chạy, nút **`Export Final Output`** tải tệp MP3 gộp hoàn chỉnh, hộp tiến độ chỉ hiện khi đang chạy hoặc có cảnh báo, và mục **`Giọng đọc`** hiển thị avatar SVG cục bộ cùng nút **`Gán giọng` / `Đổi giọng`** (bộ nhiều tập tự động đồng bộ giọng giữa các tập mà không cần khoá từng vai; truyện 1 tập vẫn hỗ trợ tuỳ chọn khoá giọng khi chạy lại bước Gán giọng).
+  - Phần đầu hiển thị tên dự án, tập/chương, nút **Bỏ qua chương / Đưa vào lại**, thanh **5 bước Studio** (`1. Phân tích`, `2. Dịch`, `3. Gán giọng`, `4. Tạo audio`, `5. Ghép audio`) và các điều khiển của bước đang chọn.
+  - Khung cuộn giữa chỉ hiển thị thẻ câu thoại sau khi chương đã dịch hoàn tất (`translation_state === "complete"`), hoàn toàn **chỉ xem** (đã bỏ chế độ Chuyên nghiệp và bỏ chỉnh sửa từng dòng) và phân trang cửa sổ mượt (`<= 150` thẻ gắn DOM cùng lúc) cho chương dài; khi chọn bước **2. Dịch**, khung giữa hỗ trợ thêm chế độ đối chiếu song song nguyên văn/bản dịch chỉ đọc, còn bước **3. Gán giọng** hiển thị danh sách nhân vật kèm nghe thử giọng cục bộ.
+  - Trình phát sóng âm cố định đáy gồm sóng âm `<canvas>` + thanh tua bàn phím/chuột, nút **`↺15 / ▶⏸ / ↻15`**, đồng hồ `tabular-nums`, popover âm lượng `<sakuga-slider>`, bộ chọn **`Tốc độ phát`** (`x0.75..x2.0`), **`Tự cuộn`** (`Bật`/`Tắt`), phát từng đoạn thoại và nút tải MP3 của nguồn đang nạp (từng chương hoặc tệp gộp).
+- **Cột 4 — Xuất đầu ra & Danh sách giọng (`Giọng đọc`):** Nút chính **Bắt đầu** hoặc **Tiếp tục**, công tắc **Tự động**, nút **Mở thư mục MP3 cục bộ**, nút **Tạm dừng** khi đang chạy, nút **Nghe tệp MP3 gộp** và **Tải tệp MP3 gộp** khi bản gộp đã sẵn sàng, hộp tiến độ chỉ hiện khi đang chạy hoặc có cảnh báo, và mục **`Giọng đọc`** hiển thị avatar SVG cục bộ cùng nút **`Gán giọng` / `Đổi giọng`** (bộ nhiều tập tự động đồng bộ giọng giữa các tập mà không cần khoá từng vai; truyện 1 tập vẫn hỗ trợ tuỳ chọn khoá giọng khi chạy lại bước Gán giọng).
 
 ### Quy trình 5 bước thống nhất
 
 1. **Bước 1 (`1. Phân tích`):** Nhận diện danh bạ nhân vật, ngôi kể, phân đoạn và người nói (hỗ trợ nút **Sửa người nói chương này** khi phát hiện đoạn thoại bị gắn `SYS_NARRATOR` mà vẫn bảo toàn bản dịch hiện có).
-2. **Bước 2 (`2. Dịch`):** Dịch kịch bản sang tiếng Việt trên các phân đoạn đã lưu.
-3. **Bước 3 (`3. Gán giọng`):** Gán giọng hợp lệ từ danh mục cục bộ theo chiến lược **AI đề xuất** hoặc **Gán cục bộ (0 phí AI)** (bộ nhiều tập tự giữ giọng đã đồng bộ giữa các tập và chỉ gán cho vai mới kể cả khi chạy lại; truyện 1 tập vẫn hỗ trợ tuỳ chọn khoá giọng khi chạy lại), đồng thời cho phép **`Gán giọng` / `Đổi giọng`** thủ công tại cột phải **`Giọng đọc`**.
+2. **Bước 2 (`2. Dịch`):** Dịch kịch bản sang tiếng Việt trên các phân đoạn đã lưu và cho phép xem đối chiếu song song chỉ đọc theo từng chương.
+3. **Bước 3 (`3. Gán giọng`):** Gán giọng hợp lệ từ danh mục cục bộ theo chiến lược **AI đề xuất** hoặc **Gán cục bộ (0 phí AI)** (bộ nhiều tập tự giữ giọng đã đồng bộ giữa các tập và chỉ gán cho vai mới kể cả khi chạy lại; truyện 1 tập vẫn hỗ trợ tuỳ chọn khoá giọng khi chạy lại), đồng thời cho phép nghe thử giọng cục bộ và **`Gán giọng` / `Đổi giọng`** thủ công tại cột giữa hoặc cột phải **`Giọng đọc`**.
 4. **Bước 4 (`4. Tạo audio`):** Tổng hợp MP3 từng chương hoàn toàn cục bộ trên máy (0 phí AI, kèm lập chỉ mục sóng âm & mốc câu cho `Tự cuộn`).
-5. **Bước 5 (`5. Ghép audio`):** Ghép các MP3 chương thành tệp MP3 hoàn chỉnh cho nút **`Export Final Output`** (0 phí AI).
+5. **Bước 5 (`5. Ghép audio`):** Ghép các MP3 chương thành tệp MP3 gộp hoàn chỉnh để phát trực tiếp qua **Nghe tệp MP3 gộp** hoặc tải bằng **Tải tệp MP3 gộp**. Nút **Mở thư mục MP3 cục bộ** mở thư mục chứa tệp trên máy. Bước này chạy cục bộ và không phát sinh phí AI.
 
-> **Giới hạn hiện tại của bản web:** Chưa hỗ trợ tạo/xóa phiên bản chạy mới, tách chương hoặc xóa từng tập, và chưa hỗ trợ chạy pipeline tự động cho ngôn ngữ đích khác tiếng Việt (`vi`).
+> **Giới hạn hiện tại của bản web:** Chưa hỗ trợ tạo/xóa phiên bản chạy mới, tách chương hoặc xóa từng tập, chỉnh sửa kịch bản từng dòng, chỉnh trực tiếp hồ sơ nhân vật / quy tắc xưng hô / bảng thuật ngữ trên giao diện web, và chưa hỗ trợ chạy pipeline tự động cho ngôn ngữ đích khác tiếng Việt (`vi`).
 
 ### Xem kết quả khi đang chạy và nhật ký tiến trình
 
@@ -165,7 +186,7 @@ Lõi dữ liệu lưu quy tắc đại từ xưng hô riêng theo từng chiều
 
 Các quy tắc xưng hô đã lưu (kể cả ngoại lệ theo cảnh hoặc mốc truyện), thuật ngữ và dữ kiện liên quan được gửi kèm trong lượt phân đoạn và dịch. Sau khi đổi người nghe hoặc quy tắc, các đoạn dịch chịu ảnh hưởng sẽ được đánh dấu cũ để chạy lại; các đoạn đã sửa tay không bị ghi đè.
 
-Trên bản web ở chế độ **Chuyên nghiệp**, bạn quản lý hồ sơ nhân vật và gộp trùng lặp tại thẻ **Nhân vật**, đồng thời thêm, duyệt hoặc xóa quy tắc xưng hô và bảng thuật ngữ tại thẻ **Xưng hô & Thuật ngữ**; thay đổi chỉ đánh dấu cập nhật lại các chương thực sự bị ảnh hưởng.
+Các hồ sơ nhân vật, quy tắc xưng hô và bảng thuật ngữ đã lưu trong SQLite (kể cả dữ liệu từ phiên bản cũ) đều được giữ nguyên và sử dụng tự động trong quy trình 5 bước của bản web. Giao diện web Studio hiện hành đã gỡ bỏ chế độ **Chuyên nghiệp** cũ nên không còn các thẻ chỉnh sửa trực tiếp **Nhân vật** hay **Xưng hô & Thuật ngữ**.
 
 ## Giọng đọc offline nâng cao và OmniVoice
 
@@ -179,11 +200,11 @@ Về mã ngôn ngữ, mã chung như `en` cho phép chọn cả giọng `en-US` 
 
 Danh sách giọng được phép dùng lưu riêng theo dự án, bộ đọc và ngôn ngữ:
 
-- Nếu danh sách trống (bỏ chọn tất cả), ứng dụng không cho phép gán thêm giọng mới. Cả tự gán giọng, AI đề xuất giọng lẫn chế độ **Nhanh** (và chế độ nội bộ GOAL ở dự án cũ) đều chỉ chọn trong danh sách này; các phân vai đã lưu trước đó vẫn được giữ nguyên.
+- Nếu danh sách trống (bỏ chọn tất cả), ứng dụng không cho phép gán thêm giọng mới. Cả **Gán cục bộ** lẫn **AI đề xuất giọng** trong bước **3. Gán giọng** đều chỉ chọn trong danh sách này; các phân vai đã lưu trước đó vẫn được giữ nguyên.
 - Khi bật tùy chọn cho phép dùng chung giọng, nhiều vai có thể dùng chung nếu danh sách giọng ít hơn số vai; nếu tắt, ứng dụng báo thiếu giọng thay vì tự dùng lặp hay lấy giọng ngoài danh sách.
 - **AI đề xuất giọng** gửi tên, ngôn ngữ và mô tả của từng giọng được phép dùng (gồm giới tính, độ tuổi, chất giọng, vùng giọng lấy từ hồ sơ nguồn; ứng dụng không tự nghe WAV để xác nhận, thông tin thiếu hoặc mâu thuẫn được coi là chưa rõ chứ không đoán theo tên), kèm đặc điểm nhân vật và một số câu thoại mẫu. **Tự gán giọng** chỉ phân bổ đều các giọng còn dùng được mà không đối chiếu theo mô tả nhân vật.
 
-Trên bản web ở chế độ **Chuyên nghiệp**, mở thẻ **Giọng đọc** để làm mới danh mục giọng từ bộ đọc đang chọn, gán hoặc khóa giọng theo vai, đánh dấu danh sách **Giọng được phép dùng** và bật/tắt **Cho phép dùng chung giọng**. Khi chưa chọn giọng tay, bước 1 vẫn dùng quy trình đề xuất/gán giọng tự động trong danh sách cho phép; hiện chưa có nút chạy riêng lệnh "AI đề xuất giọng" độc lập ngoài bước 1 trên web.
+Trên giao diện web Studio hiện hành (không còn chế độ **Chuyên nghiệp**), bạn quản lý phân vai tại bước **3. Gán giọng** (cột giữa) và mục **Giọng đọc** (cột phải): nạp lại danh mục giọng cục bộ, nghe thử giọng đã gán, **Gán giọng / Đổi giọng** thủ công, bật/tắt giữ giọng khi chạy lại (với truyện 1 tập; bộ nhiều tập tự đồng bộ giữa các tập), và chạy bước **3. Gán giọng** theo chiến lược **AI đề xuất** hoặc **Gán cục bộ (0 phí AI)**. Giao diện web hiện chưa hiển thị bảng chọn thủ công danh sách **Giọng được phép dùng** hay công tắc **Cho phép dùng chung giọng**, nhưng cấu hình đã lưu trong dự án vẫn được lõi dữ liệu tôn trọng (và máy chủ cục bộ vẫn cung cấp endpoint `POST /api/projects/{id}/voices/policy`).
 
 ### Thư viện giọng preset và mẫu cảm xúc cho OmniVoice
 
@@ -242,7 +263,7 @@ Khi bạn bắt đầu xử lý, máy chủ AI nhận toàn bộ văn bản tậ
 
 ### Thông số kết nối AI
 
-Các thông số kết nối AI được quản lý trực tiếp trong thẻ **Kết nối AI** của trang **Cài đặt** (gồm Base URL, Mô hình, Khóa API, và mục mở rộng **Tùy chọn AI nâng cao**: Định dạng đầu ra `prompt`/`json_schema`, Mức suy luận `low`/`medium`/`high`, Số chương chạy song song `1–8`, hộp kiểm **Nhận phản hồi từng phần (SSE)**, và Đơn giá đầu vào/đầu ra USD/1M token). Cấu hình lưu riêng trong SQLite của dự án đang mở, kèm tùy chọn lưu làm mặc định cho dự án mới trong `<library_dir>/web-settings.json`:
+Các thông số kết nối AI được quản lý trực tiếp trong thẻ **Kết nối AI** của trang **Cài đặt** (gồm Base URL, Mô hình, Khóa API, và mục mở rộng **Nâng cao**: Định dạng phản hồi `prompt`/`json_schema`, Mức suy luận `low`/`medium`/`high`, Số chương dịch đồng thời `1–8`, hộp kiểm **Nhận phản hồi từng phần (SSE)**, và **Đơn giá vào / 1K token** cùng **Đơn giá ra / 1K token** — giá trị `0..1000`, làm tròn tối đa 4 chữ số thập phân, tính trên mỗi 1.000 token chứ không phải 1 triệu token; thẻ **Trạng thái & Token** hiện hiển thị trực tiếp số token Vào / Ra / Tổng từ `token-usage.db`). Cấu hình lưu riêng trong SQLite của dự án đang mở, kèm tùy chọn lưu làm mặc định cho dự án mới trong `<library_dir>/web-settings.json`:
 
 | Thông số | Giá trị và hành vi |
 | --- | --- |
@@ -251,7 +272,7 @@ Các thông số kết nối AI được quản lý trực tiếp trong thẻ **
 | Nhận phản hồi từng phần (SSE) | Áp dụng cho thử kết nối và các lượt chạy sau khi lưu. Dự án chưa lưu lựa chọn này mặc định bật với `9router.sondoan.dev` và tắt với máy chủ khác. Chấp nhận `[DONE]` hoặc đóng kết nối sau `finish_reason: "stop"`, rồi kiểm tra đủ JSON mới lưu. |
 | Giới hạn dữ liệu SSE | Tách riêng giới hạn 16 MiB cho nội dung kết quả; các gói `reasoning_content` và khung SSE bao ngoài không chiếm hạn mức này. Vượt giới hạn truyền hoặc nội dung quá lớn sẽ bị chặn và không tự gửi lại. |
 | Mức suy luận (`reasoning_effort`) | `low`, `medium` (mặc định) hoặc `high`, gửi cho mọi request chat gồm cả thử kết nối (cần mô hình và máy chủ hỗ trợ). Mức cao hơn có thể tốn nhiều token và thời gian hơn. |
-| Giới hạn đầu ra (`max_tokens`) | Gửi `max_tokens: 131072` (tương đương 128k; giới hạn thực tế phụ thuộc mô hình và máy chủ). Nếu nhận `finish_reason: "length"`, ứng dụng từ chối kết quả bị cắt và dừng ngay, không tự gửi lại; cần đổi mô hình/máy chủ hoặc giảm phạm vi trước khi chạy lại. |
+| Giới hạn đầu ra (`max_tokens`) | Gửi cố định `max_tokens: 131072` (tương đương 128k) cho mọi request chat, **kể cả lượt `Thử kết nối AI`**. Máy chủ và mô hình phải chấp nhận tham số này cùng kích thước nguồn thực tế (gồm quét trước toàn tập và xử lý nguyên chương). Nếu nhận `finish_reason: "length"` hoặc vượt giới hạn mô hình, ứng dụng từ chối kết quả bị cắt và dừng ngay — không tự chia nhỏ ngầm và không tự gửi lại; cần đổi mô hình/máy chủ hoặc giảm phạm vi trước khi chạy lại. |
 | Số chương đồng thời | Mặc định 3, chỉnh từ 1 đến 8 cho EPUB/PDF sau khi pre-scan xong (mỗi worker dùng kết nối SQLite riêng và khóa khi ghi danh bạ/tiến độ). TXT chạy tuần tự để chương sau dùng danh bạ đã xác nhận của chương trước. |
 | Đổi mô hình hoặc máy chủ | Đổi mô hình, máy chủ, định dạng JSON hay streaming không làm mất bản pre-scan còn hợp lệ của phiên bản đang mở (kể cả bản lưu từ phiên bản trước). Chạy tiếp dùng cấu hình mới cho phần còn dở; chỉ cần quét lại khi đổi nguồn, tạo phiên bản mới hoặc chạy lại cả bước/tập. Máy chủ mới vẫn cần cấp quyền gửi. |
 | Tương thích 9router | Gửi cấu trúc JSON ngay trong hướng dẫn cho mô hình kể cả ở chế độ `json_schema`, tự bỏ khung Markdown bao ngoài trước khi đọc JSON, vẫn từ chối dữ liệu sai cấu trúc. |
@@ -296,7 +317,7 @@ Nếu vẫn chưa đủ căn cứ, ứng dụng giữ ID `null`, dùng vai ngư�
 
 #### Đề xuất giọng từ danh mục (tối đa 4 lượt)
 
-Chế độ **Nhanh** thử lại lỗi schema; chế độ nội bộ GOAL của dự án cũ thử lại cả lỗi JSON và danh sách vai/giọng không hợp lệ. Hết lượt sẽ báo lỗi và giữ các giọng đã lưu.
+Lượt AI đề xuất giọng trong bước **3. Gán giọng** tự động thử lại lỗi lược đồ/JSON tối đa 4 lượt (cơ chế tương tự cũng áp dụng với dữ liệu từ phiên bản cũ). Hết lượt sẽ báo lỗi và giữ nguyên các giọng đã lưu.
 
 #### Kiểm tra trước TTS
 
@@ -328,7 +349,7 @@ Thư mục `error-responses/` có thể chứa nguyên văn truyện hoặc chi 
 
 Trước khi gỡ bỏ bản đóng gói desktop EXE, lõi xử lý đã chạy qua ca tạm dừng và mở lại 3 chương với máy chủ loopback (máy chủ nhận đúng 6 yêu cầu, không có yêu cầu nào bị gửi lại). Với VieNeu, đổi giọng của một vai sau khi mở lại bản chép dự án chỉ tạo lại MP3 của chương chứa vai đó.
 
-Với bản web cục bộ sau khi gỡ bỏ bản EXE desktop, bộ kiểm thử tự động đã kiểm chứng end-to-end trên fixture cục bộ (không gọi AI thật và không đụng thư viện người dùng): bảo mật loopback/Host/Origin/CSRF, giới hạn upload EPUB/PDF, tương thích Windows Known Folder và `winreg` cũ, lưu cấu hình `web-settings.json` không ghi plaintext secret, định tuyến HTTP thật cho cả chế độ Nhanh và toàn bộ luồng duyệt/chỉnh sửa Chuyên nghiệp, chống ghi đè đa tab (`chapter_revision`/`glossary_revision`), giữ đúng mục tiêu đã đóng băng trong hộp thoại xác nhận AI/chạy lại chưa rõ kết quả khi chuyển dự án, chạy bước 3 và Quick render-only khi credential store lỗi, phục hồi mốc bước 3 khi trúng cache `render_book` thật, hoàn tác khóa khi lỗi khởi tạo luồng nền, kiểm thử tích hợp JS (`review.js` + `app.js`) trên Node.js và kiểm tra DOM trên trình duyệt headless.
+Với bản web Studio cục bộ hiện hành (sau khi gỡ bỏ bản EXE desktop, chế độ Nhanh/Chuyên nghiệp và `review.js` cũ), bộ kiểm thử tự động (`pytest` và `scripts/test-web-e2e.ps1`) kiểm chứng trên fixture cục bộ (không gọi AI thật và không đụng thư viện người dùng): bảo mật loopback/Host/Origin/CSRF, giới hạn upload EPUB/PDF, tương thích Windows Known Folder và `winreg` cũ, lưu cấu hình `web-settings.json` không ghi plaintext secret và chẩn đoán gọn khi tệp cấu hình web bị lỗi cú pháp lúc khởi chạy, quy trình 5 bước Studio thống nhất (`1. Phân tích` → `5. Ghép audio`), khung đọc bản dịch chỉ xem phân trang cửa sổ & đối chiếu song song chỉ đọc (`phase-translation.js`), phân vai & nghe thử giọng cục bộ ở bước 3 (`phase-voices.js`), quản lý thư viện giọng OmniVoice (thêm từng giọng/nhiều giọng, xem chi tiết, sửa/xóa có bảo vệ đang dùng), đổi tên dự án & bỏ qua/đưa vào lại chương (`PATCH`), xóa dự án an toàn trên Windows, chống ghi nhầm phiên bản chạy đa tab, giữ đúng mục tiêu đã đóng băng trong hộp thoại xác nhận AI/chạy lại chưa rõ kết quả (`retry_token`) khi chuyển dự án, hệ thống Sakuga VFX & 9 component dùng chung tuân thủ CSP `style-src 'self'`, và kiểm thử trình duyệt thật Chrome/Edge qua CDP.
 
 Các kết quả này chưa thay cho việc nghe duyệt chất lượng dịch tiếng Anh sang tiếng Việt, tiếng Quan thoại sang tiếng Việt, ca chạy 300.000 ký tự hay kiểm thử trên máy Windows sạch.
 
@@ -373,4 +394,4 @@ Chạy kiểm tra mã nguồn và kiểm tra kiểu tĩnh:
 .venv\Scripts\python -m pyright --pythonpath .venv\Scripts\python.exe src
 ```
 
-Sau refactor sang bản web thuần, dự án đã gỡ bỏ hoàn toàn đóng gói EXE (`PyInstaller`) cùng các phụ thuộc giao diện desktop (`PySide6`, `PySide6-Fluent-Widgets`).
+Sau refactor sang bản web thuần, dự án đã gỡ bỏ hoàn toàn đóng gói EXE (`PyInstaller`) cùng các phụ thuộc giao diện desktop (`PySide6`, `PySide6-Fluent-Widgets`). Gói phân phối Python (`story-audiobook 0.1.1`, yêu cầu `pypdf>=6.21.4,<7`) đóng gói đầy đủ tài nguyên web cục bộ trong `story_audiobook/web/assets/` cùng [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (trong `.dist-info/licenses/`) và các tệp giấy phép `sakuga-fx.LICENSE.txt`, `fonts/nunito.OFL.txt`, `fonts/ibm-plex-mono.OFL.txt`.

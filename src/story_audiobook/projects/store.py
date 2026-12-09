@@ -1,20 +1,33 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import threading
+import uuid
 import weakref
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from . import project_runs, registry as character_registry, volume_delete, volume_prescan, volume_runs
+from .audio_integrity import (
+    INVALID_AUDIO_DIGEST,
+    is_valid_sha256,
+    matches_audio_digest,
+    open_regular_audio,
+    parse_chapter_receipt,
+    parse_receipt_digest,
+    parse_receipt_digest_from_mapping,
+)
 from ..json_types import is_dict, is_list
 
 if TYPE_CHECKING:
@@ -23,7 +36,16 @@ if TYPE_CHECKING:
 __all__ = ['Volume', 'Chapter', 'Span', 'AnalysisSpan', 'StoryFact', 'Project',
            'language_code', '_name_key', '_check_chapters',
            'schema_version', 'is_legacy_schema', 'table_exists', 'table_columns',
-           'active_chapters_source', 'has_span_pov_manual', 'migrate_v12']
+           'active_chapters_source', 'has_span_pov_manual', 'migrate_v12',
+           'recover_pending_appends', 'is_recipe_fingerprint']
+
+_UNSET_FINGERPRINT: Any = object()
+_RECIPE_FINGERPRINT_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+def is_recipe_fingerprint(value: object) -> bool:
+    """Return True for a 64-character lowercase hex SHA-256 audio recipe fingerprint."""
+    return isinstance(value, str) and _RECIPE_FINGERPRINT_RE.fullmatch(value) is not None
 
 
 _READING_PAUSES = '''CREATE TABLE reading_pauses (
@@ -411,11 +433,275 @@ def language_code(value: str) -> str:
     return value
 
 
+_APPEND_STAGE = '.volume-append'
+_APPEND_PART_RE = re.compile(r'^[0-9a-f]{32}\.part$')
+_APPEND_MANIFEST_RE = re.compile(r'^[0-9a-f]{32}\.json$')
+_APPEND_TMP_RE = re.compile(r'^[0-9a-f]{32}\.json\.tmp$')
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
 def _portable_path(root: Path, folder: str) -> Path:
     path = root / folder
     if path.is_symlink() or path.resolve().parent != root.resolve():
         raise ValueError('Đường dẫn trong dự án trỏ ra ngoài thư mục dự án.')
     return path
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def _stable_file_identity(st: os.stat_result) -> tuple[int, int] | None:
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_dev == 0 or st.st_ino == 0:
+        return None
+    return (int(st.st_dev), int(st.st_ino))
+
+
+def _is_owned_published_file(
+    target: Path,
+    *,
+    expected_digest: str,
+    expected_identity: tuple[int, int] | None,
+    retained_part: Path | None,
+    publish_method: str,
+) -> bool:
+    """Return True only when target is positively proven to be the exact app-published file."""
+    if expected_identity is None or target.is_symlink():
+        return False
+    try:
+        target_stat = target.lstat()
+    except OSError:
+        return False
+    target_identity = _stable_file_identity(target_stat)
+    if target_identity is None or target_identity != expected_identity:
+        return False
+
+    part_stat: os.stat_result | None = None
+    if retained_part is not None and not retained_part.is_symlink():
+        try:
+            part_stat = retained_part.lstat()
+        except OSError:
+            part_stat = None
+
+    if publish_method == 'link':
+        if part_stat is None:
+            return False
+        if _stable_file_identity(part_stat) != expected_identity:
+            return False
+        if not os.path.samestat(part_stat, target_stat):
+            return False
+    elif publish_method == 'pending':
+        if part_stat is not None:
+            if _stable_file_identity(part_stat) != expected_identity:
+                return False
+            if not os.path.samestat(part_stat, target_stat):
+                return False
+        elif sys.platform != 'win32':
+            # Only Windows fallback rename moves .part away before manifest update.
+            return False
+    elif publish_method == 'rename':
+        if part_stat is not None:
+            # Rename should have moved .part away; if .part still exists, only accept if hardlinked.
+            if _stable_file_identity(part_stat) != expected_identity or not os.path.samestat(part_stat, target_stat):
+                return False
+    elif publish_method == 'copy_exclusive':
+        pass
+    else:
+        return False
+
+    try:
+        return _file_sha256(target) == expected_digest
+    except OSError:
+        return False
+
+
+def _copy_exclusive(staged: Path, dest: Path) -> tuple[int, int] | None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, 'O_NOFOLLOW', 0)
+    flags |= getattr(os, 'O_BINARY', 0)
+    fd = os.open(dest, flags, 0o666)
+    created = True
+    try:
+        with os.fdopen(fd, 'wb') as dst_stream, staged.open('rb') as src_stream:
+            shutil.copyfileobj(src_stream, dst_stream)
+            dst_stream.flush()
+            os.fsync(dst_stream.fileno())
+            identity = _stable_file_identity(os.fstat(dst_stream.fileno()))
+        created = False
+        return identity
+    finally:
+        if created:
+            dest.unlink(missing_ok=True)
+
+
+def _publish_file_no_overwrite(staged: Path, dest: Path) -> tuple[str, tuple[int, int] | None]:
+    if dest.exists() or dest.is_symlink():
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
+    try:
+        staged_identity = _stable_file_identity(staged.lstat())
+    except OSError:
+        staged_identity = None
+    try:
+        os.link(staged, dest)
+    except FileExistsError:
+        raise
+    except OSError:
+        if dest.exists() or dest.is_symlink():
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
+        if sys.platform == 'win32':
+            staged.rename(dest)
+            try:
+                dest_identity = _stable_file_identity(dest.lstat())
+            except OSError:
+                dest_identity = staged_identity
+            return 'rename', dest_identity
+        dest_identity = _copy_exclusive(staged, dest)
+        return 'copy_exclusive', dest_identity
+    return 'link', staged_identity
+
+
+def _write_append_manifest(
+    stage_dir: Path,
+    token: str,
+    rel_source: str,
+    digest: str,
+    *,
+    publish_method: str,
+    file_identity: tuple[int, int] | None,
+) -> Path:
+    manifest = _portable_path(stage_dir, f'{token}.json')
+    tmp = _portable_path(stage_dir, f'{token}.json.tmp')
+    body: dict[str, Any] = {
+        'source_path': rel_source,
+        'source_sha256': digest,
+        'publish_method': publish_method,
+        'file_dev': file_identity[0] if file_identity is not None else None,
+        'file_ino': file_identity[1] if file_identity is not None else None,
+    }
+    payload = json.dumps(body, separators=(',', ':'))
+    with tmp.open('w', encoding='utf-8') as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, manifest)
+    return manifest
+
+
+def recover_pending_appends(root: Path, output_root: Path, db: sqlite3.Connection) -> None:
+    """Reconcile interrupted append_volume staging files without touching unverified user files."""
+    stage_dir = output_root / _APPEND_STAGE
+    if not stage_dir.exists() and not stage_dir.is_symlink():
+        return
+    stage_dir = _portable_path(output_root, _APPEND_STAGE)
+    if not stage_dir.is_dir():
+        raise ValueError(f'Đường dẫn tạm thêm tập không hợp lệ: {stage_dir}')
+    has_volumes = table_exists(db, 'volumes')
+    resolved_root = root.resolve()
+    source_folder = output_root / 'source'
+    retained_parts: set[str] = set()
+    for entry in sorted(stage_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink():
+            raise ValueError('Đường dẫn trong dự án trỏ ra ngoài thư mục dự án.')
+        name = entry.name
+        if not _APPEND_MANIFEST_RE.fullmatch(name):
+            continue
+        token = name[:-5]
+        part = stage_dir / f'{token}.part'
+        try:
+            raw: Any = json.loads(entry.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            raw = None
+        if is_dict(raw):
+            rel_source = raw.get('source_path')
+            digest = raw.get('source_sha256')
+            raw_method = raw.get('publish_method')
+            publish_method = raw_method if isinstance(raw_method, str) else ''
+            raw_dev = raw.get('file_dev')
+            raw_ino = raw.get('file_ino')
+            recorded_identity = (
+                (raw_dev, raw_ino)
+                if type(raw_dev) is int and type(raw_ino) is int and raw_dev > 0 and raw_ino > 0
+                else None
+            )
+            if (
+                isinstance(rel_source, str)
+                and isinstance(digest, str)
+                and _SHA256_RE.fullmatch(digest)
+            ):
+                target = resolved_root / rel_source
+                safe_source = source_folder
+                try:
+                    safe_source = (
+                        _portable_path(output_root, 'source')
+                        if (source_folder.exists() or source_folder.is_symlink())
+                        else source_folder
+                    )
+                    target_safe = (
+                        target.parent == safe_source
+                        and '/' not in target.name
+                        and '\\' not in target.name
+                        and not target.is_symlink()
+                        and target.resolve().parent == safe_source.resolve()
+                        and target.relative_to(resolved_root).as_posix() == rel_source
+                    )
+                except ValueError:
+                    target_safe = False
+                if target_safe:
+                    committed = bool(
+                        has_volumes
+                        and db.execute(
+                            'SELECT 1 FROM volumes WHERE source_path=? AND source_sha256=?',
+                            (rel_source, digest),
+                        ).fetchone()
+                    )
+                    if committed:
+                        if (
+                            not target.exists()
+                            and not target.is_symlink()
+                            and part.is_file()
+                            and not part.is_symlink()
+                            and _file_sha256(part) == digest
+                        ):
+                            safe_source.mkdir(exist_ok=True)
+                            try:
+                                _publish_file_no_overwrite(part, target)
+                            except FileExistsError:
+                                pass
+                        if db.in_transaction:
+                            # Matched row may belong to an uncommitted outer transaction on this
+                            # connection; keep the manifest (and hardlink .part anchor) until the
+                            # outer transaction settles.
+                            if publish_method in {'link', 'pending'} and part.exists() and not part.is_symlink():
+                                retained_parts.add(part.name)
+                            elif part.exists() and not part.is_symlink() and part.is_file():
+                                part.unlink(missing_ok=True)
+                            continue
+                    else:
+                        if _is_owned_published_file(
+                            target,
+                            expected_digest=digest,
+                            expected_identity=recorded_identity,
+                            retained_part=part,
+                            publish_method=publish_method,
+                        ):
+                            target.unlink(missing_ok=True)
+        entry.unlink(missing_ok=True)
+        if part.exists() and not part.is_symlink() and part.is_file():
+            part.unlink(missing_ok=True)
+    for entry in sorted(stage_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink():
+            raise ValueError('Đường dẫn trong dự án trỏ ra ngoài thư mục dự án.')
+        if entry.name in retained_parts:
+            continue
+        if (_APPEND_PART_RE.fullmatch(entry.name) or _APPEND_TMP_RE.fullmatch(entry.name)) and entry.is_file():
+            entry.unlink(missing_ok=True)
+    try:
+        stage_dir.rmdir()
+    except OSError:
+        pass
 
 
 def _check_chapters(chapters: list[DraftChapter]) -> None:
@@ -459,6 +745,7 @@ class Project:
             if create:
                 self.db.executescript('BEGIN;\n' + _SCHEMA + '\nCOMMIT;')
             migrate_database(self.db, self.root)
+            recover_pending_appends(self.root, self._output_root, self.db)
             self.db.execute('PRAGMA foreign_keys = ON')
             self.db.execute('PRAGMA journal_mode = WAL')
             with self.db:
@@ -491,6 +778,7 @@ class Project:
             if self._binding_handles or self.db.in_transaction:
                 raise ValueError('Hãy dừng tác vụ và đóng bộ đọc trước khi thay đổi lượt chạy.')
             old = self.db
+            recover_pending_appends(self.root, self._output_root, old)
             timeout, = old.execute('PRAGMA busy_timeout').fetchone()
             old.execute('PRAGMA busy_timeout=0')
             try:
@@ -562,6 +850,15 @@ class Project:
             try:
                 try:
                     if hasattr(self, 'db'):
+                        if (
+                            self._owner is self
+                            and hasattr(self, '_output_root')
+                            and not self.db.in_transaction
+                        ):
+                            try:
+                                recover_pending_appends(self.root, self._output_root, self.db)
+                            except (sqlite3.Error, OSError, ValueError):
+                                pass
                         self.db.close()
                 finally:
                     if self._owner is self and hasattr(self, '_run_catalog'):
@@ -652,35 +949,116 @@ class Project:
         select_quick_volume: bool = False,
     ) -> int:
         _check_chapters(chapters)
-        volume = self.db.execute('SELECT coalesce(max(id),0)+1 FROM volumes').fetchone()[0]
-        folder = _portable_path(self.output_root, 'source')
-        folder.mkdir(exist_ok=True)
-        stem = 'original' if volume == 1 else f'volume-{volume:04d}'
-        copy = _portable_path(folder, stem + source.suffix.lower())
-        with source.open('rb') as original:
-            output = copy.open('x+b')
+        with self.script_lock:
+            recover_pending_appends(self.root, self.output_root, self.db)
+            folder = _portable_path(self.output_root, 'source')
+            stage_dir = _portable_path(self.output_root, _APPEND_STAGE)
+            token = uuid.uuid4().hex
+            savepoint = f'append_volume_{token}'
+            staged_file: Path | None = None
+            manifest_file: Path | None = None
+            copy: Path | None = None
+            digest = ''
+            publish_method = 'pending'
+            published_identity: tuple[int, int] | None = None
+            published_copy = False
+            created_stage_dir = False
+            owns_transaction = not self.db.in_transaction
+            savepoint_started = False
             try:
-                with output:
-                    shutil.copyfileobj(original, output)
-                    output.seek(0)
-                    digest = hashlib.file_digest(output, 'sha256').hexdigest()
-            except BaseException:
-                copy.unlink()
-                raise
-        try:
-            with self.script_transaction():
+                if owns_transaction:
+                    self.db.execute('BEGIN IMMEDIATE')
+                else:
+                    self.db.execute(f'SAVEPOINT {savepoint}')
+                    savepoint_started = True
+                volume = self.db.execute('SELECT coalesce(max(id),0)+1 FROM volumes').fetchone()[0]
+                stem = 'original' if volume == 1 else f'volume-{volume:04d}'
+                copy = _portable_path(folder, stem + source.suffix.lower())
+                if copy.exists() or copy.is_symlink():
+                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(copy))
+                if not stage_dir.exists():
+                    stage_dir.mkdir(exist_ok=True)
+                    created_stage_dir = True
+                staged_file = _portable_path(stage_dir, f'{token}.part')
+                with source.open('rb') as original:
+                    with staged_file.open('w+b') as output:
+                        shutil.copyfileobj(original, output)
+                        output.flush()
+                        os.fsync(output.fileno())
+                        output.seek(0)
+                        digest = hashlib.file_digest(output, 'sha256').hexdigest()
+                staged_identity = _stable_file_identity(staged_file.lstat())
                 if self.db.execute('SELECT 1 FROM volumes WHERE source_sha256=?', (digest,)).fetchone():
                     raise ValueError('Tệp trùng nội dung với một tập đã có trong dự án.')
-                self.db.execute('INSERT INTO volumes(id,title,source_name,source_path,source_sha256) '
-                                'VALUES (?,?,?,?,?)', (volume, source.stem, source.name,
-                                                       copy.relative_to(self.root).as_posix(), digest))
+                rel_source = copy.relative_to(self.root).as_posix()
+                self.db.execute(
+                    'INSERT INTO volumes(id,title,source_name,source_path,source_sha256) '
+                    'VALUES (?,?,?,?,?)',
+                    (volume, source.stem, source.name, rel_source, digest),
+                )
                 self.insert_chapters(volume, chapters)
                 if select_quick_volume:
                     self.set_setting('quick_run_volume', str(volume))
-        except BaseException:
-            copy.unlink()
-            raise
-        return volume
+                manifest_file = _write_append_manifest(
+                    stage_dir,
+                    token,
+                    rel_source,
+                    digest,
+                    publish_method='pending',
+                    file_identity=staged_identity,
+                )
+                folder.mkdir(exist_ok=True)
+                publish_method, published_identity = _publish_file_no_overwrite(staged_file, copy)
+                published_copy = True
+                manifest_file = _write_append_manifest(
+                    stage_dir,
+                    token,
+                    rel_source,
+                    digest,
+                    publish_method=publish_method,
+                    file_identity=published_identity,
+                )
+                if owns_transaction:
+                    self.db.commit()
+                else:
+                    self.db.execute(f'RELEASE SAVEPOINT {savepoint}')
+                    savepoint_started = False
+            except BaseException:
+                if owns_transaction:
+                    if self.db.in_transaction:
+                        self.db.rollback()
+                elif savepoint_started:
+                    self.db.execute(f'ROLLBACK TO SAVEPOINT {savepoint}')
+                    self.db.execute(f'RELEASE SAVEPOINT {savepoint}')
+                if published_copy and copy is not None:
+                    if _is_owned_published_file(
+                        copy,
+                        expected_digest=digest,
+                        expected_identity=published_identity,
+                        retained_part=staged_file,
+                        publish_method=publish_method,
+                    ):
+                        copy.unlink(missing_ok=True)
+                if manifest_file is not None:
+                    manifest_file.unlink(missing_ok=True)
+                if staged_file is not None:
+                    staged_file.unlink(missing_ok=True)
+                if created_stage_dir or stage_dir.exists():
+                    try:
+                        stage_dir.rmdir()
+                    except OSError:
+                        pass
+                raise
+            if owns_transaction:
+                manifest_file.unlink(missing_ok=True)
+                staged_file.unlink(missing_ok=True)
+                try:
+                    stage_dir.rmdir()
+                except OSError:
+                    pass
+            elif publish_method != 'link':
+                staged_file.unlink(missing_ok=True)
+            return volume
 
     def delete_volume(self, volume_id: int) -> None:
         """Remove one volume and its owned files. The caller must stop project workers first."""
@@ -1486,20 +1864,50 @@ class Project:
         language = language_code(language)
         if any(not source.strip() or not target.strip() for source, target in entries.items()):
             raise ValueError('Thuật ngữ và bản dịch đều cần nội dung.')
-        old = self.glossary(language)
-        changed = {term.casefold() for term in old.keys() | entries.keys() if old.get(term) != entries.get(term)}
-        if not changed:
-            return
         with self.script_transaction():
+            old = self.glossary(language)
+            changed = {term.casefold() for term in old.keys() | entries.keys() if old.get(term) != entries.get(term)}
+            if not changed:
+                return
             self.db.execute('DELETE FROM glossary WHERE language=?', (language,))
-            self.db.executemany('INSERT INTO glossary VALUES (?,?,?)',
-                                ((language, source, target) for source, target in entries.items()))
-            for chapter in self.chapters():
-                for span in self.spans(chapter.id, language):
-                    if any(term in span.text.casefold() for term in changed):
-                        self.db.execute('UPDATE translations SET stale=1 WHERE language=? AND span=?',
-                                        (language, span.id))
-                        self.invalidate_audio(chapter.id, language)
+            self.db.executemany(
+                'INSERT INTO glossary VALUES (?,?,?)',
+                ((language, source, target) for source, target in entries.items()),
+            )
+            # Glossary is shared across every volume run in this database: invalidate affected
+            # generated (non-edited) translations and their audio across active and inactive runs
+            # without altering manually edited texts.
+            dirty_chapters: set[int] = set()
+            for chapter_id, chapter_text in self.db.execute(
+                'SELECT id, text FROM chapters ORDER BY id'
+            ).fetchall():
+                rows = self.db.execute(
+                    '''SELECT s.id, s.start, s.end, t.edited
+                       FROM spans s
+                       JOIN translations t ON t.span = s.id AND t.language = ?
+                       WHERE s.chapter = ?
+                       ORDER BY s.start''',
+                    (language, chapter_id),
+                ).fetchall()
+                for span_id, start, end, edited in rows:
+                    if edited is not None:
+                        continue
+                    span_text = chapter_text[start:end].casefold()
+                    if any(term in span_text for term in changed):
+                        updated = self.db.execute(
+                            'UPDATE translations SET stale=1 WHERE language=? AND span=? AND edited IS NULL',
+                            (language, span_id),
+                        ).rowcount
+                        if updated:
+                            dirty_chapters.add(int(chapter_id))
+            for chapter_id in sorted(dirty_chapters):
+                self.invalidate_audio(chapter_id, language)
+                self.invalidate_audio_exports(chapter_id, language)
+                self.db.execute(
+                    "UPDATE chapter_runs SET state='pending' "
+                    "WHERE chapter=? AND kind='translate' AND version=? AND state='done'",
+                    (chapter_id, language),
+                )
 
     def voice_assignments(self, version: str, engine: str) -> dict[str, tuple[str, str, bool]]:
         if is_legacy_schema(self.db, 8) and 'engine' not in table_columns(self.db, 'voices'):
@@ -1614,11 +2022,403 @@ class Project:
         safe = version if version == 'original' else language_code(version)
         return _portable_path(self.output_root, 'audio') / safe / f'{chapter:04d}.mp3'
 
-    def audio_current(self, chapter: int, version: str) -> bool:
-        row = self.db.execute('SELECT current FROM audio WHERE chapter=? AND version=?',
-                              (chapter, version)).fetchone()
-        return bool(row and row[0] and (self.audio_path(chapter, version).is_file()
-                                       or self.audio_export_path(chapter, version, current=True) is not None))
+    def _audio_dir(self, version: str) -> Path:
+        safe = version if version == 'original' else language_code(version)
+        return _portable_path(self.output_root, 'audio') / safe
+
+    @staticmethod
+    def _fingerprint_matches(
+        stored_fp: str,
+        expected_fingerprint: Any,
+        *,
+        strict: bool = False,
+    ) -> bool:
+        if expected_fingerprint is _UNSET_FINGERPRINT:
+            return True
+        if strict or is_recipe_fingerprint(stored_fp):
+            return expected_fingerprint is not None and stored_fp == expected_fingerprint
+        return True
+
+    def _own_audio_state(
+        self,
+        chapter: int,
+        version: str,
+        *,
+        require_current: bool = True,
+        expected_fingerprint: Any = _UNSET_FINGERPRINT,
+        strict_fingerprint: bool = False,
+        allow_empty_unindexed: bool = False,
+    ) -> tuple[str, Path | None]:
+        row = self.db.execute(
+            'SELECT fingerprint, current FROM audio WHERE chapter=? AND version=?',
+            (chapter, version),
+        ).fetchone()
+        if row is None:
+            return ('invalid', None)
+        stored_fp = str(row[0] or '')
+        is_current = bool(row[1])
+        if require_current and not is_current:
+            return ('invalid', None)
+        if not stored_fp:
+            return ('invalid', None)
+        if not self._fingerprint_matches(stored_fp, expected_fingerprint, strict=strict_fingerprint):
+            return ('invalid', None)
+
+        own = self.audio_path(chapter, version)
+        try:
+            exists = own.exists()
+        except OSError:
+            return ('damaged', None)
+        idx_row = self.get_chapter_audio_index(chapter, version)
+        receipt_raw = self.setting(f'chapter_audio_receipt:{version}:{chapter}')
+        parsed_receipt = parse_chapter_receipt(receipt_raw) if receipt_raw else None
+        if not exists:
+            if idx_row is not None and idx_row['audio_fingerprint'] != stored_fp:
+                return ('damaged', None)
+            if receipt_raw and (
+                parsed_receipt is None
+                or parsed_receipt.stale
+                or parsed_receipt.fingerprint != stored_fp
+            ):
+                return ('damaged', None)
+            return ('missing', None)
+        if receipt_raw and (
+            parsed_receipt is None
+            or parsed_receipt.stale
+            or parsed_receipt.fingerprint != stored_fp
+        ):
+            return ('damaged', None)
+        try:
+            with open_regular_audio(own) as handle:
+                st = os.fstat(handle.fileno())
+                if idx_row is not None:
+                    if (
+                        st.st_size <= 0
+                        or idx_row['audio_fingerprint'] != stored_fp
+                        or idx_row['file_size'] != st.st_size
+                        or idx_row['file_mtime_ns'] != st.st_mtime_ns
+                    ):
+                        return ('damaged', None)
+                elif st.st_size <= 0 and not allow_empty_unindexed:
+                    return ('damaged', None)
+                if parsed_receipt is not None:
+                    if (
+                        (parsed_receipt.file_size, parsed_receipt.file_mtime_ns) != (st.st_size, st.st_mtime_ns)
+                        or not matches_audio_digest(handle, parsed_receipt.sha256)
+                    ):
+                        return ('damaged', None)
+        except OSError:
+            return ('damaged', None)
+        return ('valid', own)
+
+    def chapter_audio_file_matches(
+        self,
+        chapter: int,
+        version: str,
+        *,
+        expected_fingerprint: Any = _UNSET_FINGERPRINT,
+        require_current: bool = True,
+        strict_fingerprint: bool = False,
+    ) -> bool:
+        """Return True only when the chapter's own MP3 file is non-empty and matches DB/index/recipe."""
+        state, _ = self._own_audio_state(
+            chapter,
+            version,
+            require_current=require_current,
+            expected_fingerprint=expected_fingerprint,
+            strict_fingerprint=strict_fingerprint,
+        )
+        return state == 'valid'
+
+    def _resolve_scope_export(
+        self,
+        version: str,
+        export_scope: str,
+        *,
+        current: bool = True,
+        chapters: Sequence[int] | None = None,
+        expected_fingerprints: Mapping[int, str | None] | None = None,
+    ) -> tuple[Path, list[tuple[int, str]]] | None:
+        if export_scope == 'all':
+            norm_scope = 'all'
+            filename = 'toan-bo.mp3'
+        elif export_scope.isdigit() and int(export_scope) > 0:
+            norm_scope = str(int(export_scope))
+            filename = f'tap-{int(norm_scope):04d}.mp3'
+        else:
+            return None
+
+        receipt = self.setting(f'audio_export:{version}:{norm_scope}')
+        if not receipt:
+            return None
+        try:
+            saved = json.loads(receipt)
+        except ValueError:
+            return None
+        if not is_dict(saved):
+            return None
+        raw_chapters = saved.get('chapters')
+        if not is_list(raw_chapters) or not raw_chapters:
+            return None
+        saved_chapters: list[tuple[int, str]] = []
+        for row in raw_chapters:
+            if not is_list(row) or len(row) != 2 or type(row[0]) is not int or not isinstance(row[1], str):
+                return None
+            saved_chapters.append((row[0], row[1]))
+
+        audio_dir = self._audio_dir(version)
+        path = audio_dir / filename
+        if not path.is_file():
+            return None
+
+        if not current:
+            return path, saved_chapters
+
+        if saved.get('stale') is True:
+            return None
+        expected_digest = parse_receipt_digest_from_mapping(saved)
+        try:
+            with open_regular_audio(path) as handle:
+                st = os.fstat(handle.fileno())
+                if st.st_size <= 0 or [st.st_size, st.st_mtime_ns] != saved.get('file'):
+                    return None
+                if expected_digest is not None and not matches_audio_digest(handle, expected_digest):
+                    return None
+        except OSError:
+            return None
+
+        src = active_chapters_source(self.db)
+        has_volume_col = not (
+            src == 'chapters'
+            and is_legacy_schema(self.db, 6)
+            and 'volume_id' not in table_columns(self.db, 'chapters')
+        )
+        if norm_scope == 'all' or not has_volume_col:
+            if not has_volume_col and norm_scope != 'all' and int(norm_scope) != 1:
+                return None
+            order_by = 'volume_id, id' if has_volume_col else 'id'
+            selected = [int(row[0]) for row in self.db.execute(
+                f"SELECT id FROM {src} WHERE included AND trim(text, char(9,10,13,32))<>'' ORDER BY {order_by}"
+            )]
+        else:
+            selected = [int(row[0]) for row in self.db.execute(
+                f"SELECT id FROM {src} WHERE volume_id=? AND included "
+                "AND trim(text, char(9,10,13,32))<>'' ORDER BY id",
+                (int(norm_scope),),
+            )]
+        if not selected or selected != [identity for identity, _ in saved_chapters]:
+            return None
+        if chapters is not None and list(chapters) != selected:
+            return None
+
+        audio_rows: dict[int, tuple[str, int]] = {}
+        for offset in range(0, len(selected), 900):
+            chunk = selected[offset:offset + 900]
+            placeholders = ','.join('?' * len(chunk))
+            for cid, fp, cur in self.db.execute(
+                f'SELECT chapter, fingerprint, current FROM audio WHERE version=? AND chapter IN ({placeholders})',
+                (version, *chunk),
+            ):
+                audio_rows[int(cid)] = (str(fp), int(cur))
+
+        for identity, fingerprint in saved_chapters:
+            if not fingerprint or audio_rows.get(identity) != (fingerprint, 1):
+                return None
+            if (
+                expected_fingerprints is not None
+                and identity in expected_fingerprints
+                and not self._fingerprint_matches(fingerprint, expected_fingerprints[identity])
+            ):
+                return None
+
+        index_rows: dict[int, tuple[str, int, int]] = {}
+        if table_exists(self.db, 'chapter_audio_index'):
+            for offset in range(0, len(selected), 900):
+                chunk = selected[offset:offset + 900]
+                placeholders = ','.join('?' * len(chunk))
+                for cid, idx_fp, idx_size, idx_mtime in self.db.execute(
+                    f'SELECT chapter, audio_fingerprint, file_size, file_mtime_ns '
+                    f'FROM chapter_audio_index WHERE version=? AND chapter IN ({placeholders})',
+                    (version, *chunk),
+                ):
+                    index_rows[int(cid)] = (str(idx_fp), int(idx_size), int(idx_mtime))
+
+        chapter_receipts: dict[int, str] = {}
+        receipt_prefix = f'chapter_audio_receipt:{version}:'
+        for setting_name, setting_val in self.db.execute(
+            'SELECT name, value FROM settings WHERE name LIKE ?',
+            (receipt_prefix + '%',),
+        ):
+            suffix = str(setting_name)[len(receipt_prefix):]
+            if suffix.isdigit():
+                chapter_receipts[int(suffix)] = str(setting_val)
+
+        for identity, fingerprint in saved_chapters:
+            own = audio_dir / f'{identity:04d}.mp3'
+            try:
+                own_exists = own.exists()
+            except OSError:
+                return None
+            idx_meta = index_rows.get(identity)
+            raw_ch_receipt = chapter_receipts.get(identity, '')
+            parsed_ch = parse_chapter_receipt(raw_ch_receipt) if raw_ch_receipt else None
+            if not own_exists:
+                if idx_meta is not None and idx_meta[0] != fingerprint:
+                    return None
+                if raw_ch_receipt and (
+                    parsed_ch is None
+                    or parsed_ch.stale
+                    or parsed_ch.fingerprint != fingerprint
+                ):
+                    return None
+                continue
+            if raw_ch_receipt and (
+                parsed_ch is None
+                or parsed_ch.stale
+                or parsed_ch.fingerprint != fingerprint
+            ):
+                return None
+            try:
+                with open_regular_audio(own) as own_handle:
+                    own_st = os.fstat(own_handle.fileno())
+                    if own_st.st_size <= 0:
+                        return None
+                    if idx_meta is not None and idx_meta != (fingerprint, own_st.st_size, own_st.st_mtime_ns):
+                        return None
+                    if parsed_ch is not None:
+                        if (
+                            (parsed_ch.file_size, parsed_ch.file_mtime_ns) != (own_st.st_size, own_st.st_mtime_ns)
+                            or not matches_audio_digest(own_handle, parsed_ch.sha256)
+                        ):
+                            return None
+            except OSError:
+                return None
+
+        return path, saved_chapters
+
+    def chapter_audio_digest(self, chapter: int, version: str) -> str | None:
+        """Return persisted lowercase hex SHA-256 for chapter MP3, or None for legacy/pre-digest rows.
+
+        Fails closed (returns INVALID_AUDIO_DIGEST) for invalid chapter/version, malformed or stale
+        receipts, or recipe fingerprint mismatches with the audio row. Read-only safe on v7/v11/v12.
+        """
+        if type(chapter) is not int or chapter <= 0:
+            return INVALID_AUDIO_DIGEST
+        if version != 'original':
+            try:
+                version = language_code(version)
+            except ValueError:
+                return INVALID_AUDIO_DIGEST
+        raw = self.setting(f'chapter_audio_receipt:{version}:{chapter}')
+        if not raw:
+            return None
+        parsed = parse_chapter_receipt(raw)
+        if parsed is None or parsed.stale:
+            return INVALID_AUDIO_DIGEST
+        row = self.db.execute(
+            'SELECT fingerprint FROM audio WHERE chapter=? AND version=?',
+            (chapter, version),
+        ).fetchone()
+        if row is not None and str(row[0] or '') != parsed.fingerprint:
+            return INVALID_AUDIO_DIGEST
+        return parsed.sha256
+
+    def merged_export_digest(self, version: str, scope: str) -> str | None:
+        """Return expected lowercase hex SHA-256 for an audio_export receipt, or None if legacy receipt omits sha256.
+
+        Fails closed (returns INVALID_AUDIO_DIGEST) for invalid scope/version, missing/malformed receipt,
+        or an invalid supplied sha256 value so callers never treat malformed digests as legacy absence.
+        """
+        if scope == 'all':
+            norm_scope = 'all'
+        elif scope.isdigit() and int(scope) > 0:
+            norm_scope = str(int(scope))
+        else:
+            return INVALID_AUDIO_DIGEST
+        if version != 'original':
+            try:
+                version = language_code(version)
+            except ValueError:
+                return INVALID_AUDIO_DIGEST
+        raw = self.setting(f'audio_export:{version}:{norm_scope}')
+        if not raw:
+            return INVALID_AUDIO_DIGEST
+        return parse_receipt_digest(raw)
+
+    def scope_audio_export_path(
+        self,
+        version: str,
+        scope: str,
+        *,
+        current: bool = True,
+        chapters: Sequence[int] | None = None,
+        expected_fingerprints: Mapping[int, str | None] | None = None,
+    ) -> Path | None:
+        """Validate a merged export receipt once for an entire scope ('all' or volume_id string)."""
+        resolved = self._resolve_scope_export(
+            version,
+            scope,
+            current=current,
+            chapters=chapters,
+            expected_fingerprints=expected_fingerprints,
+        )
+        return resolved[0] if resolved is not None else None
+
+    def valid_export_chapters(
+        self,
+        version: str,
+        scopes: Sequence[str],
+        *,
+        expected_fingerprints: Mapping[int, str | None] | None = None,
+    ) -> set[int]:
+        """Return chapter IDs covered by any currently valid merged export in the given scopes."""
+        covered: set[int] = set()
+        seen_scopes: set[str] = set()
+        for scope in scopes:
+            if scope in seen_scopes:
+                continue
+            seen_scopes.add(scope)
+            resolved = self._resolve_scope_export(
+                version,
+                scope,
+                current=True,
+                expected_fingerprints=expected_fingerprints,
+            )
+            if resolved is not None:
+                covered.update(cid for cid, _ in resolved[1])
+        return covered
+
+    def audio_current(
+        self,
+        chapter: int,
+        version: str,
+        *,
+        expected_fingerprint: Any = _UNSET_FINGERPRINT,
+        expected_fingerprints: Mapping[int, str | None] | None = None,
+    ) -> bool:
+        eff_fp = expected_fingerprint
+        if eff_fp is _UNSET_FINGERPRINT and expected_fingerprints is not None and chapter in expected_fingerprints:
+            eff_fp = expected_fingerprints[chapter]
+        state, _ = self._own_audio_state(
+            chapter,
+            version,
+            require_current=True,
+            expected_fingerprint=eff_fp,
+            allow_empty_unindexed=True,
+        )
+        if state == 'valid':
+            return True
+        if state in {'invalid', 'damaged'}:
+            return False
+        return (
+            self.audio_export_path(
+                chapter,
+                version,
+                current=True,
+                expected_fingerprints=expected_fingerprints,
+            )
+            is not None
+        )
 
     def audio_export_path(
         self,
@@ -1627,6 +2427,7 @@ class Project:
         *,
         current: bool = False,
         scope: str | None = None,
+        expected_fingerprints: Mapping[int, str | None] | None = None,
     ) -> Path | None:
         src = active_chapters_source(self.db)
         has_volume_col = not (
@@ -1647,66 +2448,17 @@ class Project:
                 return None
             scopes = (str(int(scope)),)
         for export_scope in scopes:
-            receipt = self.setting(f'audio_export:{version}:{export_scope}')
-            if not receipt:
+            resolved = self._resolve_scope_export(
+                version,
+                export_scope,
+                current=current,
+                expected_fingerprints=expected_fingerprints,
+            )
+            if resolved is None:
                 continue
-            try:
-                saved = json.loads(receipt)
-            except ValueError:
-                continue
-            if not is_dict(saved):
-                continue
-            raw_chapters = saved.get('chapters')
-            if not is_list(raw_chapters):
-                continue
-            saved_chapters: list[tuple[int, str]] = []
-            valid_rows = True
-            for row in raw_chapters:
-                if not is_list(row) or len(row) != 2 or type(row[0]) is not int or not isinstance(row[1], str):
-                    valid_rows = False
-                    break
-                saved_chapters.append((row[0], row[1]))
-            if not valid_rows or chapter not in {identity for identity, _ in saved_chapters}:
-                continue
-            path = self.audio_path(chapter, version).with_name(
-                'toan-bo.mp3' if export_scope == 'all' else f'tap-{int(export_scope):04d}.mp3')
-            if not path.is_file():
-                continue
-            if current:
-                if export_scope == 'all' or not has_volume_col:
-                    order_by = 'volume_id, id' if has_volume_col else 'id'
-                    selected = [row[0] for row in self.db.execute(
-                        f"SELECT id FROM {src} WHERE included AND trim(text, char(9,10,13,32))<>'' ORDER BY {order_by}"
-                    )]
-                else:
-                    selected = [row[0] for row in self.db.execute(
-                        f"SELECT id FROM {src} WHERE volume_id=? AND included "
-                        "AND trim(text, char(9,10,13,32))<>'' ORDER BY id",
-                        (int(export_scope),),
-                    )]
-                if selected != [identity for identity, _ in saved_chapters]:
-                    continue
-                try:
-                    stat = path.stat()
-                except OSError:
-                    continue
-                if [stat.st_size, stat.st_mtime_ns] != saved.get('file'):
-                    continue
-                if saved.get('stale') is True:
-                    continue
-                placeholders = ','.join('?' * len(selected))
-                audio_rows = (
-                    {cid: (fp, cur) for cid, fp, cur in self.db.execute(
-                        f'SELECT chapter, fingerprint, current FROM audio WHERE version=? AND chapter IN ({placeholders})',
-                        (version, *selected),
-                    )}
-                    if selected
-                    else {}
-                )
-                if any(audio_rows.get(identity) != (fingerprint, 1)
-                       for identity, fingerprint in saved_chapters):
-                    continue
-            return path
+            path, saved_chapters = resolved
+            if chapter in {identity for identity, _ in saved_chapters}:
+                return path
         return None
 
     def chapters_for_voice_role(self, role: str) -> set[int]:
@@ -1771,24 +2523,29 @@ class Project:
         version: str,
         *,
         allow_export: bool = True,
+        expected_fingerprint: Any = _UNSET_FINGERPRINT,
+        expected_fingerprints: Mapping[int, str | None] | None = None,
     ) -> Path | None:
-        """Return the playable MP3 path only if it is recorded current and exists non-empty."""
-        row = self.db.execute(
-            'SELECT current FROM audio WHERE chapter=? AND version=?',
-            (chapter, version),
-        ).fetchone()
-        if not row or not row[0]:
+        """Return the playable MP3 path only if it is recorded current, matches index/recipe, and exists non-empty."""
+        eff_fp = expected_fingerprint
+        if eff_fp is _UNSET_FINGERPRINT and expected_fingerprints is not None and chapter in expected_fingerprints:
+            eff_fp = expected_fingerprints[chapter]
+        state, own = self._own_audio_state(
+            chapter,
+            version,
+            require_current=True,
+            expected_fingerprint=eff_fp,
+        )
+        if state == 'valid':
+            return own
+        if state in {'invalid', 'damaged'} or not allow_export:
             return None
-        own = self.audio_path(chapter, version)
-        if own.is_file():
-            try:
-                if own.stat().st_size > 0:
-                    return own
-            except OSError:
-                return None
-        if not allow_export:
-            return None
-        merged = self.audio_export_path(chapter, version, current=True)
+        merged = self.audio_export_path(
+            chapter,
+            version,
+            current=True,
+            expected_fingerprints=expected_fingerprints,
+        )
         if merged is not None and merged.is_file():
             try:
                 if merged.stat().st_size > 0:
@@ -1839,9 +2596,13 @@ class Project:
         return [(int(o), int(sid), int(sf), int(ef)) for o, sid, sf, ef in rows]
 
     def fence_chapter_audio_index(self, chapter: int, version: str) -> None:
-        """Invalidate audio freshness and remove stale timing index before replacing MP3 bytes."""
+        """Invalidate audio freshness and remove stale timing index/receipt before replacing MP3 bytes."""
         with self.script_transaction():
             self.db.execute('UPDATE audio SET current=0 WHERE chapter=? AND version=?', (chapter, version))
+            self.db.execute(
+                'DELETE FROM settings WHERE name=?',
+                (f'chapter_audio_receipt:{version}:{chapter}',),
+            )
             if table_exists(self.db, 'chapter_audio_index'):
                 self.db.execute(
                     'DELETE FROM chapter_audio_index WHERE chapter=? AND version=?',
@@ -1861,13 +2622,32 @@ class Project:
         peaks: bytes,
         cues: Sequence[tuple[int, int, int, int]],
         index_version: int = 1,
+        file_sha256: str | None = None,
+        receipt_stale: bool = False,
     ) -> None:
-        """Atomically commit audio fingerprint, waveform peaks, and span cues."""
+        """Atomically commit audio fingerprint, waveform peaks, span cues, and optional staged file digest."""
         with self.script_transaction():
             self.db.execute(
-                'INSERT OR REPLACE INTO audio VALUES (?,?,?,1)',
-                (chapter, version, audio_fingerprint),
+                'INSERT OR REPLACE INTO audio VALUES (?,?,?,?)',
+                (chapter, version, audio_fingerprint, 0 if receipt_stale else 1),
             )
+            receipt_key = f'chapter_audio_receipt:{version}:{chapter}'
+            if file_sha256 is not None:
+                if not is_valid_sha256(file_sha256):
+                    raise ValueError('Mã băm SHA-256 của tệp âm thanh chương không hợp lệ.')
+                receipt_payload: dict[str, Any] = {
+                    'fingerprint': audio_fingerprint,
+                    'file': [int(file_size), int(file_mtime_ns)],
+                    'sha256': file_sha256,
+                }
+                if receipt_stale:
+                    receipt_payload['stale'] = True
+                self.db.execute(
+                    'INSERT OR REPLACE INTO settings VALUES (?,?)',
+                    (receipt_key, json.dumps(receipt_payload)),
+                )
+            else:
+                self.db.execute('DELETE FROM settings WHERE name=?', (receipt_key,))
             if table_exists(self.db, 'chapter_audio_index'):
                 self.db.execute(
                     'DELETE FROM chapter_audio_index WHERE chapter=? AND version=?',

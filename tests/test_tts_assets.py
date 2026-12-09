@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import sys
 import wave
 from pathlib import Path
@@ -458,7 +459,7 @@ def omni_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         wav.setnchannels(1)
         wav.setsampwidth(2)
         wav.setframerate(8000)
-        wav.writeframes(b"\x01\x00" * 8000)
+        wav.writeframes(struct.pack("<h", 1200) * 8000)
     load = dict(engine="omnivoice", model_path=str(model_dir), device="cpu", voice_dir=str(voice_dir))
     worker = tts_worker.Worker()
     worker.load(load)
@@ -642,7 +643,7 @@ def test_emotion_reference_keeps_existing_wav_duration_limits(omni_catalog, fram
         wav.setnchannels(1)
         wav.setsampwidth(2)
         wav.setframerate(8000)
-        wav.writeframes(b"\x01\x00" * frames)
+        wav.writeframes(struct.pack("<h", 1200) * frames)
     payload = dict(command="create_voice", **request, base_voice_id=base["id"], emotion="sad")
     if accepted:
         variant = worker.dispatch(payload)["voice"]
@@ -793,3 +794,168 @@ def test_list_omnivoice_voices_reads_base_and_four_emotions_from_disk(tmp_path: 
 
     en_voices = local_tts.list_omnivoice_voices(voice_dir, "en")
     assert [v.id for v in en_voices] == [en_id]
+
+
+def test_worker_write_mono_wav_rejects_silent_and_near_silent_without_publishing(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+
+    zero_out = tmp_path / "zero.wav"
+    with pytest.raises(ValueError, match="silent") as zero_err:
+        tts_worker._write_mono_wav(zero_out, np.zeros(24000, dtype=np.float32), 24000)
+    assert getattr(zero_err.value, "_tts_diagnostics", {}).get("problem") == "silent"
+    assert not zero_out.exists()
+
+    # Near-silent peak 4/32768 (~-78 dBFS) must be rejected without writing output
+    near_silent = np.zeros(24000, dtype=np.float32)
+    near_silent[100] = 4.0 / 32767.0
+    near_out = tmp_path / "near.wav"
+    with pytest.raises(ValueError, match="silent") as near_err:
+        tts_worker._write_mono_wav(near_out, near_silent, 24000)
+    assert getattr(near_err.value, "_tts_diagnostics", {}).get("problem") == "silent"
+    assert getattr(near_err.value, "_tts_diagnostics", {}).get("peak_pcm") == 4
+    assert not near_out.exists()
+
+    # Legitimate quiet speech (~-48 dBFS, peak=120) must be accepted
+    quiet_audio = np.full(2400, 120.0 / 32767.0, dtype=np.float32)
+    quiet_out = tmp_path / "quiet.wav"
+    tts_worker._write_mono_wav(quiet_out, quiet_audio, 24000)
+    assert quiet_out.is_file() and quiet_out.stat().st_size > 44
+
+
+def test_worker_omnivoice_retries_silent_takes_and_fails_cleanly_if_exhausted(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+
+    worker = tts_worker.Worker()
+    worker.engine = "omnivoice"
+    worker.sample_rate = 24000
+    worker._voice_langs = {"v1": "vi"}
+    worker._omni_prompts = {"v1": "prompt-v1"}
+
+    silent = np.zeros(1200, dtype=np.float32)
+    audible = np.full(1200, 0.25, dtype=np.float32)
+
+    # 1. Single synthesize: silent first take recovers on retry
+    single_calls = 0
+
+    def flaky_single(**_kwargs: object) -> list[object]:
+        nonlocal single_calls
+        single_calls += 1
+        return [silent if single_calls == 1 else audible]
+
+    worker.model = SimpleNamespace(generate=flaky_single, supported_language_ids=lambda: ["vi"])
+    out1 = tmp_path / "single.wav"
+    worker.dispatch(dict(command="synthesize", text="Xin chào.", voice_id="v1", language="vi", output_path=str(out1)))
+    assert single_calls == 2
+    assert out1.is_file()
+
+    # 2. Batch synthesize: clip 1 silent in batch recovers via targeted single-clip retry
+    batch_calls = 0
+
+    def flaky_batch(**kwargs: object) -> list[object]:
+        nonlocal batch_calls
+        batch_calls += 1
+        if batch_calls == 1:
+            return [audible, silent]
+        assert kwargs.get("text") == "Clip 1"
+        return [audible]
+
+    worker.model = SimpleNamespace(generate=flaky_batch, supported_language_ids=lambda: ["vi"])
+    b0, b1 = tmp_path / "b0.wav", tmp_path / "b1.wav"
+    worker.dispatch(
+        dict(
+            command="synthesize_batch",
+            clips=[
+                dict(text="Clip 0", voice_id="v1", language="vi", output_path=str(b0)),
+                dict(text="Clip 1", voice_id="v1", language="vi", output_path=str(b1)),
+            ],
+        )
+    )
+    assert batch_calls == 2
+    assert b0.is_file() and b1.is_file()
+
+    # 3. Persistent silence exhausts bounded retries, reports diagnostics, and publishes zero files
+    always_calls = 0
+
+    def always_silent(**kwargs: object) -> list[object]:
+        nonlocal always_calls
+        always_calls += 1
+        text = kwargs.get("text")
+        if isinstance(text, list):
+            return [audible, silent]
+        return [silent]
+
+    worker.model = SimpleNamespace(generate=always_silent, supported_language_ids=lambda: ["vi"])
+    c0, c1 = tmp_path / "c0.wav", tmp_path / "c1.wav"
+    with pytest.raises(ValueError, match="silent") as exc_info:
+        worker.dispatch(
+            dict(
+                command="synthesize_batch",
+                clips=[
+                    dict(text="Good clip", voice_id="v1", language="vi", output_path=str(c0)),
+                    dict(text="Dead clip", voice_id="v1", language="vi", output_path=str(c1)),
+                ],
+            )
+        )
+    diag = getattr(exc_info.value, "_tts_diagnostics", {})
+    assert diag.get("problem") == "silent"
+    assert diag.get("batch_index") == 1
+    assert diag.get("attempts") == 3
+    assert always_calls == 3
+    assert not c0.exists() and not c1.exists()
+
+
+def test_worker_kokoro_sherpa_rejects_cpu_only_bundle_when_cuda_requested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_pkg = tmp_path / "site" / "sherpa_onnx"
+    fake_lib = fake_pkg / "lib"
+    fake_lib.mkdir(parents=True)
+    (fake_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (fake_lib / "onnxruntime.dll").write_bytes(b"cpu-only-ort")
+
+    fake_sherpa = SimpleNamespace(
+        __file__=str(fake_pkg / "__init__.py"),
+        OfflineTtsKokoroModelConfig=lambda **kw: kw,
+        OfflineTtsModelConfig=lambda **kw: kw,
+        OfflineTtsConfig=lambda **kw: kw,
+        OfflineTts=lambda _cfg: SimpleNamespace(sample_rate=24000),
+    )
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_sherpa)
+    monkeypatch.setattr(tts_worker.importlib.util, "find_spec", lambda name: None if name == "onnxruntime" else object())
+
+    model_dir = tmp_path / "kokoro-model"
+    model_dir.mkdir()
+    (model_dir / "model.onnx").write_bytes(_onnx_model({"speaker_names": "af_maple", "n_speakers": "1"}))
+    (model_dir / "voices.bin").write_bytes(b"voices")
+    (model_dir / "tokens.txt").write_text("a 1\n", encoding="utf-8")
+    (model_dir / "lexicon-us-en.txt").write_text("hi h i\n", encoding="utf-8")
+
+    worker = tts_worker.Worker()
+    with pytest.raises(RuntimeError, match="CUDAExecutionProvider unavailable"):
+        worker.load(dict(engine="kokoro", model_path=str(model_dir), device="cuda"))
+
+    # When a native CUDA provider library is present in sherpa_onnx/lib, CUDA load is permitted
+    (fake_lib / "onnxruntime_providers_cuda.dll").write_bytes(b"cuda-provider")
+    worker2 = tts_worker.Worker()
+    res = worker2.load(dict(engine="kokoro", model_path=str(model_dir), device="cuda"))
+    assert res["device"] == "cuda"
+    assert len(res["voices"]) == 1
+
+
+def test_worker_guard_namespace_triton_blocks_bare_cache_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+
+    decoy = tmp_path / "cache-root"
+    (decoy / "triton").mkdir(parents=True)
+    monkeypatch.syspath_prepend(str(decoy))
+    monkeypatch.delitem(sys.modules, "triton", raising=False)
+    orig_meta = list(sys.meta_path)
+    try:
+        tts_worker._guard_namespace_triton()  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module("triton")
+    finally:
+        sys.meta_path[:] = orig_meta
+        sys.modules.pop("triton", None)

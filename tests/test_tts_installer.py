@@ -485,7 +485,7 @@ def test_describe_tts_install_distinguishes_missing_model_vs_empty_omni_catalog_
     for art in tts_manifests.ENGINE_SPECS["omnivoice"].plans["cpu"].direct_files:
         target = omni_model / art.rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"weights")
+        target.write_bytes(b"{}" if target.suffix == ".json" else b"weights")
     empty_voices = tmp_path / "omnivoice-voices"
     empty_voices.mkdir()
 
@@ -1117,3 +1117,237 @@ def test_concurrent_install_lock_rejects_overlap_and_releases_cleanly(
         cancelled=lambda: False,
     )
     assert second == first_result
+
+
+# ---------------------------------------------------------------------------
+# 6. RC-19 P1: OmniVoice Pins, Probe Isolation, Corrupt & Backend Status
+# ---------------------------------------------------------------------------
+
+
+def test_omnivoice_manifest_uses_official_cpu_resolution_and_cuda_pins() -> None:
+    cpu_runtime = tts_manifests.ENGINE_SPECS["omnivoice"].plans["cpu"].runtime
+    cuda_runtime = tts_manifests.ENGINE_SPECS["omnivoice"].plans["cuda"].runtime
+    assert cpu_runtime.pip_steps == (("omnivoice==0.2.1",),)
+    assert cpu_runtime.supported_python_versions == ()
+
+    cuda_flat = [arg for step in cuda_runtime.pip_steps for arg in step]
+    assert tts_manifests.PYTORCH_CUDA_INDEX_URL in cuda_flat
+    assert "torch==2.8.0" in cuda_flat
+    assert "torchaudio==2.8.0" in cuda_flat
+    assert "omnivoice==0.2.1" in cuda_flat
+    assert cuda_runtime.supported_python_versions == ((3, 12), (3, 11), (3, 13))
+    assert tts_manifests.ENGINE_SPECS["vieneu"].plans["cuda"].runtime.supported_python_versions == (
+        (3, 12),
+        (3, 11),
+        (3, 13),
+    )
+    assert tts_installer._PROBE_TIMEOUT_SECONDS >= 90.0  # pyright: ignore[reportPrivateUsage]
+
+
+def test_resolve_base_python_prefers_compatible_local_py_launcher_on_python_314_and_guides_when_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    fake_312 = tmp_path / "Python312" / "python.exe"
+    fake_312.parent.mkdir(parents=True)
+    fake_312.write_bytes(b"py312")
+
+    monkeypatch.setattr(tts_installer.sys, "version_info", SimpleNamespace(major=3, minor=14))
+    monkeypatch.setattr(tts_installer.sys, "platform", "win32")
+    monkeypatch.setattr(
+        tts_installer.shutil,
+        "which",
+        lambda name: "C:/Windows/py.exe" if name == "py" else None,
+    )
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(
+        cmd: list[str], *, env: dict[str, str], timeout: float, cancelled: tts_installer.CancelCheck | None
+    ) -> tuple[int, str, str]:
+        del env, timeout, cancelled
+        seen_cmds.append(list(cmd))
+        if len(cmd) >= 2 and cmd[1] == "-3.12":
+            return 0, json.dumps({"major": 3, "minor": 12, "exe": str(fake_312)}) + "\n", ""
+        return 1, "", "not found"
+
+    monkeypatch.setattr(tts_installer, "_run_cancellable_command", fake_run)
+    resolved = tts_installer._resolve_base_python(  # pyright: ignore[reportPrivateUsage]
+        ((3, 12), (3, 11), (3, 13)),
+        label="OmniVoice",
+    )
+    assert resolved == fake_312.resolve()
+    assert seen_cmds and seen_cmds[0][:2] == ["C:/Windows/py.exe", "-3.12"]
+
+    # When no compatible local Python is installed on a 3.14 host, fail fast with actionable guidance
+    monkeypatch.setattr(tts_installer, "_find_compatible_installed_python", lambda *_a, **_kw: None)
+    with pytest.raises(tts_installer.TtsInstallError, match=r"3\.12.*3\.14|Python 3\.12"):
+        tts_installer._resolve_base_python(  # pyright: ignore[reportPrivateUsage]
+            ((3, 12), (3, 11), (3, 13)),
+            label="OmniVoice",
+        )
+
+
+def test_probe_python_runtime_isolates_cwd_and_pythonpath_from_namespace_shadowing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A decoy 'json' directory in cwd/PYTHONPATH would break unisolated `import json` as a namespace package.
+    decoy = tmp_path / "decoy"
+    (decoy / "json").mkdir(parents=True)
+    monkeypatch.chdir(decoy)
+    monkeypatch.setenv("PYTHONPATH", str(decoy))
+
+    req = tts_manifests.RuntimeRequirement(
+        env_name="test",
+        required_imports=("json",),
+        required_packages_fs=(),
+        pip_steps=(),
+    )
+    ok, detail = tts_installer._probe_python_runtime(  # pyright: ignore[reportPrivateUsage]
+        Path(sys.executable),
+        "test",
+        "cpu",
+        req,
+        cancelled=None,
+    )
+    assert ok is True, detail
+
+
+def test_describe_tts_install_rejects_corrupt_configs_markers_and_wrong_backends_and_tracks_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forbid(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("default describe_tts_install listing must never spawn subprocesses or use network")
+
+    monkeypatch.setattr(urllib.request, "urlopen", forbid)
+    monkeypatch.setattr(tts_installer.subprocess, "Popen", forbid)
+    monkeypatch.setattr(tts_installer.subprocess, "run", forbid)
+
+    # 1. Corrupt OmniVoice config.json (1-byte invalid JSON '{') must NEVER report ready
+    omni_py = _make_fake_venv(
+        tmp_path / "omni-venv",
+        ("omnivoice", "torch", "transformers", "safetensors", "soundfile"),
+    )
+    omni_model = tmp_path / "models" / "OmniVoice"
+    for art in tts_manifests.ENGINE_SPECS["omnivoice"].plans["cpu"].direct_files:
+        target = omni_model / art.rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"{}" if target.suffix == ".json" else b"weights")
+
+    # Without marker -> unverified_files
+    unmarked = tts_installer.describe_tts_install(
+        "omnivoice",
+        profile={"python": str(omni_py), "model": str(omni_model), "device": "cpu"},
+    )
+    assert unmarked["status"] == "ready"
+    assert unmarked["needed"] is False
+    assert unmarked["runtime_marker"] == "unmanaged"
+    assert unmarked["verification"] == "unverified_files"
+    assert unmarked["verified"] is False
+
+    # With valid installer ready marker -> installed_marker (still distinguishes from explicit probe)
+    ready_marker = tmp_path / "omni-venv" / tts_installer._READY_MARKER  # pyright: ignore[reportPrivateUsage]
+    ready_marker.write_text(json.dumps({"engine": "omnivoice", "device": "cpu"}), encoding="utf-8")
+    marked = tts_installer.describe_tts_install(
+        "omnivoice",
+        profile={"python": str(omni_py), "model": str(omni_model), "device": "cpu"},
+    )
+    assert marked["status"] == "ready"
+    assert marked["needed"] is False
+    assert marked["runtime_marker"] == "ready"
+    assert marked["verification"] == "installed_marker"
+    assert marked["verified"] is False
+
+    # Same CPU-marked OmniVoice venv requested as CUDA -> wrong_backend, needed=True
+    wrong_cuda = tts_installer.describe_tts_install(
+        "omnivoice",
+        profile={"python": str(omni_py), "model": str(omni_model), "device": "cuda"},
+    )
+    assert wrong_cuda["needed"] is True
+    assert wrong_cuda["status"] == "missing_runtime"
+    assert wrong_cuda["runtime_marker"] == "wrong_backend"
+    assert wrong_cuda["verification"] == "unverified"
+
+    # Corrupt ready marker JSON -> rejected
+    ready_marker.write_text("{broken", encoding="utf-8")
+    bad_marker = tts_installer.describe_tts_install(
+        "omnivoice",
+        profile={"python": str(omni_py), "model": str(omni_model), "device": "cpu"},
+    )
+    assert bad_marker["needed"] is True
+    assert bad_marker["status"] == "missing_runtime"
+    assert bad_marker["runtime_marker"] == "corrupt"
+
+    # Restore valid marker, then corrupt root config.json to '{' -> incomplete_model, needed=True
+    ready_marker.write_text(json.dumps({"engine": "omnivoice", "device": "cpu"}), encoding="utf-8")
+    (omni_model / "config.json").write_text("{", encoding="utf-8")
+    corrupt_omni = tts_installer.describe_tts_install(
+        "omnivoice",
+        profile={"python": str(omni_py), "model": str(omni_model), "device": "cpu"},
+    )
+    assert corrupt_omni["needed"] is True
+    assert corrupt_omni["status"] == "incomplete_model"
+    assert corrupt_omni["available"] is True
+    assert any("config.json" in part for part in corrupt_omni["missing_parts"])
+
+    # 2. Managed CPU Kokoro venv (bundled CPU onnxruntime.dll, no providers_cuda) requested as CUDA -> rejected
+    kokoro_py = _make_fake_venv(tmp_path / "kokoro-cpu", ("sherpa_onnx", "numpy"))
+    sp = tmp_path / "kokoro-cpu" / ("Lib/site-packages" if os.name == "nt" else "lib/python3.12/site-packages")
+    sherpa_lib = sp / "sherpa_onnx" / "lib"
+    sherpa_lib.mkdir(parents=True, exist_ok=True)
+    (sherpa_lib / "onnxruntime.dll").write_bytes(b"cpu-ort")
+    kokoro_model = tmp_path / "models" / "Kokoro"
+    kokoro_model.mkdir(parents=True)
+    (kokoro_model / "model.onnx").write_bytes(
+        _fake_onnx_bytes({"speaker_names": "af_alloy,zf_xiaobei", "n_speakers": "2"})
+    )
+    (kokoro_model / "voices.bin").write_bytes(b"voices")
+    (kokoro_model / "tokens.txt").write_text("a 1\n", encoding="utf-8")
+    (kokoro_model / "lexicon-us-en.txt").write_text("hi h i\n", encoding="utf-8")
+
+    kokoro_cuda_cpu_venv = tts_installer.describe_tts_install(
+        "kokoro",
+        profile={"python": str(kokoro_py), "model": str(kokoro_model), "device": "cuda"},
+    )
+    assert kokoro_cuda_cpu_venv["needed"] is True
+    assert kokoro_cuda_cpu_venv["available"] is False
+    assert kokoro_cuda_cpu_venv["status"] == "unsupported_device"
+    assert kokoro_cuda_cpu_venv["runtime_marker"] == "wrong_backend"
+
+    # Adding a CUDA provider DLL in sherpa_onnx/lib allows a manually supplied CUDA runtime to pass FS check
+    (sherpa_lib / "onnxruntime_providers_cuda.dll").write_bytes(b"cuda-ort")
+    kokoro_cuda_ok = tts_installer.describe_tts_install(
+        "kokoro",
+        profile={"python": str(kokoro_py), "model": str(kokoro_model), "device": "cuda"},
+    )
+    assert kokoro_cuda_ok["needed"] is False
+    assert kokoro_cuda_ok["status"] == "ready"
+    assert kokoro_cuda_ok["verification"] == "unverified_files"
+
+    # 3. CPU-only torch/version.py (`cuda = None`) requested as CUDA -> wrong_backend
+    torch_venv = _make_fake_venv(
+        tmp_path / "torch-cpu",
+        ("omnivoice", "torch", "transformers", "safetensors", "soundfile"),
+    )
+    torch_sp = tmp_path / "torch-cpu" / ("Lib/site-packages" if os.name == "nt" else "lib/python3.12/site-packages")
+    (torch_sp / "torch" / "version.py").write_text("__version__ = '2.8.0+cpu'\ncuda = None\n", encoding="utf-8")
+    (omni_model / "config.json").write_text("{}", encoding="utf-8")
+    torch_wrong = tts_installer.describe_tts_install(
+        "omnivoice",
+        profile={"python": str(torch_venv), "model": str(omni_model), "device": "cuda"},
+    )
+    assert torch_wrong["needed"] is True
+    assert torch_wrong["status"] == "missing_runtime"
+    assert torch_wrong["runtime_marker"] == "wrong_backend"
+
+    # 4. Explicit probe_runtime=True runs _probe_python_runtime and distinguishes runtime_probed
+    monkeypatch.setattr(tts_installer, "_probe_python_runtime", Mock(return_value=(True, "")))
+    probed = tts_installer.describe_tts_install(
+        "omnivoice",
+        profile={"python": str(omni_py), "model": str(omni_model), "device": "cpu"},
+        probe_runtime=True,
+    )
+    assert probed["status"] == "ready"
+    assert probed["runtime_probed"] is True
+    assert probed["verification"] == "runtime_probed"

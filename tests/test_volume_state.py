@@ -126,3 +126,61 @@ def test_reset_creator_keeps_character_and_canonical_alias_used_by_another_epub(
         assert resolve_id(project, 'Alice') == alice
         assert project.spans(second.id, 'vi')[0].translation == 'Second.'
         assert project.voice_assignments('vi', 'engine')[f'character:{internal_id(project, alice)}'][1] == 'shared'
+
+
+def test_reset_volume_preserves_inactive_volume_runs_edits_audio_and_uncertain_receipts(tmp_path):
+    from story_audiobook.projects import volume_runs
+
+    with _book(tmp_path) as project:
+        # Run 1 (will become inactive) in volume 1
+        ch1 = project.chapters()[0]
+        with capture(project, 1):
+            alice = register_character(project, 'Alice')
+        span1, audio1 = _result(project, ch1, alice, 'User edit 1')
+        with project.script_transaction():
+            project.db.execute("INSERT INTO work VALUES (?,'script','vi',0,'fp1','uncertain')", (ch1.id,))
+            project.db.execute(
+                "INSERT INTO volume_prescans VALUES (1,1,'scan1','done',?)",
+                (json.dumps({'new_or_updated_characters': [{'id': alice, 'canonical_name': 'Alice',
+                                                            'aliases': [], 'gender': 'unknown', 'traits': ''}],
+                             'chapter_povs': []}),),
+            )
+        # Merged export owned exclusively by Run 1
+        tap1 = project.output_root / 'audio' / 'vi' / 'tap-0001.mp3'
+        tap1.write_bytes(b'run1-merged-audio')
+        tap1_stat = tap1.stat()
+        run1_export_receipt = json.dumps({'chapters': [[ch1.id, 'audio']], 'file': [tap1_stat.st_size, tap1_stat.st_mtime_ns]})
+        project.set_setting('audio_export:vi:1', run1_export_receipt)
+        project.set_setting(f'quick_voice_approved:{ch1.id}', '1')
+
+        # Run 2 (active) in volume 1
+        volume_runs.new_run(project, 1)
+        ch2 = [c for c in project.chapters() if c.volume_id == 1][0]
+        assert ch2.id != ch1.id
+        with capture(project, 1):
+            bob = register_character(project, 'Bob')
+        _, audio2 = _result(project, ch2, bob, 'User edit 2')
+        project.set_setting(f'quick_voice_approved:{ch2.id}', '1')
+
+        reset_volume(project, 1)
+
+        # Active Run 2 is cleanly reset and Bob (only referenced by Run 2) is cleaned up.
+        assert project.spans(ch2.id, 'vi') == []
+        assert not audio2.exists()
+        assert project.setting(f'quick_voice_approved:{ch2.id}') == ''
+        assert [r['canonical_name'] for r in registry(project)] == ['Alice']
+
+        # Inactive Run 1 survives intact: manual edit, chapter MP3, merged export, prescan, uncertain receipt!
+        assert project.spans(ch1.id, 'vi')[0].id == span1
+        assert project.spans(ch1.id, 'vi')[0].translation == 'User edit 1'
+        assert audio1.read_bytes() == 'User edit 1'.encode()
+        assert tap1.read_bytes() == b'run1-merged-audio'
+        assert project.setting('audio_export:vi:1') == run1_export_receipt
+        assert project.setting(f'quick_voice_approved:{ch1.id}') == '1'
+        assert project.db.execute(
+            "SELECT state FROM work WHERE chapter=? AND kind='script' AND version='vi'",
+            (ch1.id,),
+        ).fetchone() == ('uncertain',)
+        assert project.db.execute(
+            "SELECT state FROM volume_prescans WHERE volume_id=1 AND run_number=1"
+        ).fetchone() == ('done',)

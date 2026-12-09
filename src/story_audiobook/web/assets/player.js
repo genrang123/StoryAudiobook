@@ -72,6 +72,7 @@
     dock: null,
     audio: null,
     titleSr: null,
+    trackBadge: null,
     waveformWrap: null,
     canvas: null,
     seekRange: null,
@@ -94,6 +95,8 @@
     onActiveCue: null,
     onTimelineLoaded: null,
     onError: null,
+    onStaleTrack: null,
+    onAudioError: null,
   };
 
   const state = {
@@ -233,6 +236,86 @@
     }
   }
 
+  function resolvedMergedScopeLabel(track) {
+    if (!track) return "";
+    if (track.scope === "all" || track.isWholeBookFallback) {
+      return t("Toàn bộ truyện");
+    }
+    return track.scopeLabel || "";
+  }
+
+  function syncTrackLabelsAndDownload() {
+    const enabled = Boolean(state.track && state.track.audioUrl);
+    const isMerged = Boolean(enabled && state.track.kind === "merged");
+    const mergedScopeLabel = isMerged ? resolvedMergedScopeLabel(state.track) : "";
+    const mergedHeading = mergedScopeLabel
+      ? t("MP3 gộp · {scope}", { scope: mergedScopeLabel })
+      : ((state.track && state.track.title) || t("Sách nói"));
+
+    if (els.dock && els.dock.dataset) {
+      els.dock.dataset.trackKind = enabled ? (isMerged ? "merged" : "chapter") : "";
+    }
+    if (els.titleSr) {
+      if (!state.track) {
+        els.titleSr.textContent = t("Chưa chọn chương phát");
+      } else if (isMerged) {
+        els.titleSr.textContent = mergedHeading;
+      } else {
+        els.titleSr.textContent = state.track.title || t("Sách nói");
+      }
+    }
+    if (els.trackBadge) {
+      if (isMerged) {
+        els.trackBadge.textContent = mergedHeading;
+        els.trackBadge.hidden = false;
+        if (els.trackBadge.dataset) {
+          els.trackBadge.dataset.mergedScope = state.track.scope || "";
+        }
+      } else {
+        els.trackBadge.hidden = true;
+        els.trackBadge.textContent = "";
+        if (els.trackBadge.dataset) {
+          delete els.trackBadge.dataset.mergedScope;
+        }
+      }
+    }
+    if (els.downloadLink) {
+      if (enabled && state.track.downloadUrl) {
+        els.downloadLink.href = state.track.downloadUrl;
+        if (typeof els.downloadLink.setAttribute === "function") {
+          els.downloadLink.setAttribute("download", state.track.filename || "");
+          if (isMerged) {
+            const dlLabel = mergedScopeLabel
+              ? t("Tải MP3 gộp ({scope})", { scope: mergedScopeLabel })
+              : t("Tải tệp MP3 gộp");
+            els.downloadLink.setAttribute("aria-label", dlLabel);
+            els.downloadLink.setAttribute("title", dlLabel);
+          } else {
+            els.downloadLink.setAttribute("aria-label", t("Tải MP3 chương hiện tại"));
+            els.downloadLink.setAttribute("title", t("Tải MP3 chương"));
+          }
+        }
+        if (els.downloadLink.dataset) {
+          els.downloadLink.dataset.trackKind = isMerged ? "merged" : "chapter";
+        }
+        els.downloadLink.hidden = false;
+      } else {
+        els.downloadLink.hidden = true;
+        if (typeof els.downloadLink.removeAttribute === "function") {
+          els.downloadLink.removeAttribute("href");
+          els.downloadLink.removeAttribute("download");
+        }
+        if (typeof els.downloadLink.setAttribute === "function") {
+          els.downloadLink.setAttribute("aria-label", t("Tải MP3 chương hiện tại"));
+          els.downloadLink.setAttribute("title", t("Tải MP3 chương"));
+        }
+        if (els.downloadLink.dataset) {
+          delete els.downloadLink.dataset.trackKind;
+        }
+      }
+    }
+  }
+
   function updateControlsEnabled() {
     const enabled = Boolean(state.track && state.track.audioUrl);
     if (els.dock) {
@@ -249,15 +332,7 @@
     setButtonDisabled(els.seekBackBtn, !enabled);
     setButtonDisabled(els.seekFwdBtn, !enabled);
     if (els.seekRange) els.seekRange.disabled = !enabled;
-    if (els.downloadLink) {
-      if (enabled && state.track.downloadUrl) {
-        els.downloadLink.href = state.track.downloadUrl;
-        els.downloadLink.hidden = false;
-      } else {
-        els.downloadLink.hidden = true;
-        els.downloadLink.removeAttribute("href");
-      }
-    }
+    syncTrackLabelsAndDownload();
   }
 
   function abortTimelineFetch() {
@@ -295,8 +370,9 @@
       syncTimeAndSeekUi();
       if (typeof callbacks.onTimelineLoaded === "function") {
         callbacks.onTimelineLoaded({
+          kind: track.kind === "merged" ? "merged" : "chapter",
           chapterId: track.chapterId,
-          audioAvailable: true,
+          audioAvailable: track.kind !== "merged",
           timingAvailable: state.timingAvailable,
           cues: state.cues,
           durationMs: state.durationMs,
@@ -304,6 +380,16 @@
       }
     } catch (err) {
       if (err && err.name === "AbortError") return;
+      if (
+        err &&
+        (err.status === 409 || err.status === 404) &&
+        seq === state.timelineSeq &&
+        state.track &&
+        state.track.key === track.key &&
+        typeof callbacks.onStaleTrack === "function"
+      ) {
+        callbacks.onStaleTrack(track, err);
+      }
       drawWaveform();
     }
   }
@@ -335,6 +421,15 @@
     );
 
     if (sameTrack) {
+      state.track = Object.assign({}, state.track, {
+        title: track.title,
+        scope: track.scope,
+        scopeLabel: track.scopeLabel,
+        isWholeBookFallback: track.isWholeBookFallback,
+        filename: track.filename,
+        downloadUrl: track.downloadUrl,
+        timelineUrl: track.timelineUrl,
+      });
       updateControlsEnabled();
       if (autoplay) {
         startPlayback();
@@ -346,9 +441,6 @@
     state.clipStopMs = null;
     state.activeSpanId = null;
 
-    if (els.titleSr) {
-      els.titleSr.textContent = track.title || t("Sách nói");
-    }
     els.audio.src = track.audioUrl;
     els.audio.playbackRate = state.playbackRate;
     els.audio.load();
@@ -494,6 +586,7 @@
     els.dock = document.getElementById("listening-dock");
     els.audio = document.getElementById("audio-player");
     els.titleSr = document.getElementById("player-title");
+    els.trackBadge = document.getElementById("player-track-badge");
     els.waveformWrap = document.getElementById("waveform-wrap");
     els.canvas = document.getElementById("waveform-canvas");
     els.seekRange = document.getElementById("seek-range");
@@ -628,7 +721,10 @@
         }
       });
       els.audio.addEventListener("error", () => {
-        if (els.audio.getAttribute("src") && typeof callbacks.onError === "function") {
+        if (!els.audio.getAttribute("src")) return;
+        if (typeof callbacks.onAudioError === "function") {
+          callbacks.onAudioError(state.track);
+        } else if (typeof callbacks.onError === "function") {
           callbacks.onError(t("Không phát được tệp MP3 này."));
         }
       });
@@ -646,13 +742,7 @@
 
   function refreshLocale() {
     syncPlayPauseUi();
-    if (els.titleSr) {
-      if (!state.track) {
-        els.titleSr.textContent = t("Chưa chọn chương phát");
-      } else if (!state.track.title) {
-        els.titleSr.textContent = t("Sách nói");
-      }
-    }
+    syncTrackLabelsAndDownload();
   }
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {

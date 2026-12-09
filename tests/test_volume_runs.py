@@ -326,11 +326,34 @@ def test_reset_and_delete_volume_cleanup_and_restore_column_safety(tmp_path: Pat
         v2_ch = [c for c in p.chapters() if c.volume_id == v2_id][0]
         assert v2_ch.id == 2 and v1_ch.id == 1
 
+        audio_dir = p.audio_path(v2_ch.id, 'vi').parent
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        tap2 = audio_dir / f'tap-{v2_id:04d}.mp3'
+        all_mp3 = audio_dir / 'toan-bo.mp3'
+        tap2.write_bytes(b'tap2')
+        all_mp3.write_bytes(b'all')
+        tap2_stat = tap2.stat()
+        all_stat = all_mp3.stat()
+
         p.set_setting(f'quick_voice_approved:{v1_ch.id}', '1')
         p.set_setting(f'quick_voice_approved:{v2_ch.id}', '1')
         p.set_setting(f'omni_voice_design:vi:{v2_ch.id}', '{"desc":"soft"}')
-        p.set_setting(f'audio_export:vi:{v2_id}', json.dumps({'chapters': [[v2_ch.id, 'fp']], 'file': [4, 1]}))
-        p.set_setting('audio_export:vi:all', json.dumps({'chapters': [[v1_ch.id, 'fp'], [v2_ch.id, 'fp']], 'file': [4, 1]}))
+        p.set_setting(
+            f'audio_export:vi:{v2_id}',
+            json.dumps({
+                'chapters': [[v2_ch.id, 'fp']],
+                'file': [tap2_stat.st_size, tap2_stat.st_mtime_ns],
+                'sha256': hashlib.sha256(b'tap2').hexdigest(),
+            }),
+        )
+        p.set_setting(
+            'audio_export:vi:all',
+            json.dumps({
+                'chapters': [[v1_ch.id, 'fp'], [v2_ch.id, 'fp']],
+                'file': [all_stat.st_size, all_stat.st_mtime_ns],
+                'sha256': hashlib.sha256(b'all').hexdigest(),
+            }),
+        )
         with p.script_transaction():
             volume_state._install(p)
             p.db.execute("INSERT INTO reading_pauses VALUES (?, 'original', 0, 1, 'shorter')", (v2_ch.id,))
@@ -348,13 +371,6 @@ def test_reset_and_delete_volume_cleanup_and_restore_column_safety(tmp_path: Pat
             )
             p.db.execute('INSERT INTO tracked_volumes VALUES (?)', (v2_id,))
 
-        audio_dir = p.audio_path(v2_ch.id, 'vi').parent
-        audio_dir.mkdir(parents=True, exist_ok=True)
-        tap2 = audio_dir / f'tap-{v2_id:04d}.mp3'
-        all_mp3 = audio_dir / 'toan-bo.mp3'
-        tap2.write_bytes(b'tap2')
-        all_mp3.write_bytes(b'all')
-
         volume_state.reset_volume(p, v2_id)
         assert p.setting(f'quick_voice_approved:{v1_ch.id}') == '1'
         assert p.setting(f'quick_voice_approved:{v2_ch.id}') == ''
@@ -365,11 +381,27 @@ def test_reset_and_delete_volume_cleanup_and_restore_column_safety(tmp_path: Pat
         assert p.db.execute('SELECT traits FROM characters WHERE id=?', (alice_id,)).fetchone()[0] == 'old'
         assert p.audio_playback_path(v2_ch.id, 'vi') == p.audio_path(v2_ch.id, 'vi')
 
-        p.set_setting(f'omni_voice_design:vi:{v2_ch.id}', '{"desc":"soft"}')
-        p.set_setting(f'audio_export:vi:{v2_id}', json.dumps({'chapters': [[v2_ch.id, 'fp']], 'file': [4, 1]}))
-        p.set_setting('audio_export:vi:all', json.dumps({'chapters': [[v1_ch.id, 'fp'], [v2_ch.id, 'fp']], 'file': [4, 1]}))
         tap2.write_bytes(b'tap2')
         all_mp3.write_bytes(b'all')
+        tap2_stat = tap2.stat()
+        all_stat = all_mp3.stat()
+        p.set_setting(f'omni_voice_design:vi:{v2_ch.id}', '{"desc":"soft"}')
+        p.set_setting(
+            f'audio_export:vi:{v2_id}',
+            json.dumps({
+                'chapters': [[v2_ch.id, 'fp']],
+                'file': [tap2_stat.st_size, tap2_stat.st_mtime_ns],
+                'sha256': hashlib.sha256(b'tap2').hexdigest(),
+            }),
+        )
+        p.set_setting(
+            'audio_export:vi:all',
+            json.dumps({
+                'chapters': [[v1_ch.id, 'fp'], [v2_ch.id, 'fp']],
+                'file': [all_stat.st_size, all_stat.st_mtime_ns],
+                'sha256': hashlib.sha256(b'all').hexdigest(),
+            }),
+        )
 
         volume_delete.delete(p, v2_id)
         assert p.setting(f'omni_voice_design:vi:{v2_ch.id}') == ''

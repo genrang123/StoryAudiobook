@@ -329,5 +329,9 @@
       "Checked {engine}: no voices found in the local catalog yet.",
     "Chưa kiểm tra được danh mục giọng đọc {engine}: {detail}":
       "Could not check the {engine} voice catalog: {detail}",
+    "Đã cập nhật theo phiên bản #{run}. Bản nháp chưa lưu của phiên bản trước không được áp dụng sang phiên bản mới.":
+      "Refreshed to run #{run}. Unsaved edits from the previous run were not carried over.",
+    "Cài đặt dự án đã chuyển phiên bản. Hãy bấm Làm mới trước khi lưu.":
+      "Project settings switched to another run. Click Refresh before saving.",
   });
 })();

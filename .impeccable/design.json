@@ -1,62 +1,72 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-03T19:07:33Z",
+  "generatedAt": "2026-12-05T14:25:00Z",
   "title": "Design System: StoryAudiobook",
   "extensions": {
-    "nativePlatform": {
-      "platform": "Windows desktop",
-      "toolkit": "PySide6 / Qt Widgets and PySide6-Fluent-Widgets",
-      "styling": "Shared QPalette, QSS and Fluent dark theme",
-      "measurements": "Qt logical pixels; the application font explicitly uses pixel size",
-      "tokenSource": "src/story_audiobook/design.py",
+    "webPlatform": {
+      "platform": "Windows localhost web application (127.0.0.1)",
+      "stack": "Semantic HTML5, vanilla CSS custom properties, vanilla JS, Python loopback HTTP server",
+      "tokenSource": "src/story_audiobook/web/assets/styles.css",
       "tokenRecord": "DESIGN.md frontmatter",
-      "componentPreviewPolicy": "Native widgets have no faithful self-contained HTML/CSS equivalent here; web component previews are omitted."
+      "csp": "default-src 'self'; media-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     },
-    "nativeLayout": {
-      "workspace": "Horizontal QSplitter, sidebar minimum width 225, flexible reading/editor column and audio transport below the workspace.",
-      "toolbarReflow": "Keep long Vietnamese actions in a separate native toolbar row when they crowd selectors. Cast actions Tự gán giọng, AI đề xuất giọng and Giọng được phép dùng have their own row for full labels at 960×600; cast table minimum height is 80 Qt logical pixels.",
-      "adaptation": {
-        "dimension": "window height",
-        "threshold": 740,
-        "unit": "Qt logical pixels",
-        "below": "Replace section list with synchronised native combo box; hide project title, chapter heading and duplicate version/address shortcuts; use compact sidebar spacing.",
-        "atOrAbove": "Restore expanded section list, labels, shortcuts and standard sidebar spacing.",
-        "retained": "Chapter search, chapter list, settings and menu access to hidden actions."
-      },
-      "fixedFooters": "Keep listener, rule and translation actions outside the address inspector's QScrollArea. Keep dialog cancel/finish actions below tabs and outside scrolling forms."
+    "tokens": {
+      "bg": "#141A35",
+      "bgDeep": "#0B1022",
+      "sidebar": "#0E1328",
+      "surface": "#222A49",
+      "surfaceElevated": "#293357",
+      "border": "#384570",
+      "borderStrong": "#536499",
+      "text": "#F5F1E9",
+      "muted": "#B6C2E2",
+      "accent": "#FF9187",
+      "accentHover": "#FFA9A0",
+      "accentActive": "#F27B70",
+      "accentInk": "#121730",
+      "accentSurface": "#33223A",
+      "info": "#93C5FD",
+      "infoBg": "#162646",
+      "infoBorder": "#3B629B",
+      "success": "#7CE0B5",
+      "successBg": "#132E32",
+      "successBorder": "#327266",
+      "warning": "#F6C873",
+      "warningBg": "#2E2623",
+      "warningBorder": "#85683B",
+      "error": "#FF94A8",
+      "dangerBg": "#36192C",
+      "dangerBorder": "#A83E58",
+      "hoverBg": "#2B355C",
+      "selectionBg": "#313E6D"
     },
-    "controlRules": {
-      "button-primary": "Use the existing PrimaryPushButton with the configured brass Fluent theme. Library rendering owns its detailed states and metrics.",
-      "button-standard": "One-pixel border normally; two-pixel light brass focus border with padding reduced to preserve footprint. Hover uses hover-bg; pressed uses sidebar; disabled uses the three disabled tokens.",
-      "navigation-selected": "Use full selection fill, readable text and light brass outline. Keep native keyboard navigation and compact picker selection synchronised.",
-      "input": "Editable fields use surface; read-only text uses sidebar. Focus uses a light brass border; disabled fields use disabled tokens. Reuse accessible search fields with clear buttons.",
-      "table-row": "Use shared compact table helper, hidden row headers, no grid lines and no alternating row colours.",
-      "transport": "Reuse AudioPlayer and QtMultimedia with one source. Include title, play/pause, seek, elapsed/total time and rate. Disable play/seek before a source is available and show wrapped Vietnamese media errors. Space applies within player focus only.",
-      "reader": "Preserve inline autosave, Ctrl+S, native undo and passage navigation. Show chapter inclusion, review approval and actual current audio as separate facts.",
-      "dialogs": "Collapse advanced settings; retain native safe confirmations, readable Vietnamese errors, complete expandable details and native keyboard behaviour.",
-      "futureControls": "Inherit the shared native palette and house controls. Preserve Vietnamese diacritics, wrapped text, accessible names and visible focus."
+    "layout": {
+      "desktop": "288px dark-navy rail + flexible indigo workspace column (258px rail at 901px-1120px), split cel-shaded welcome stage, idle-collapsed bottom listening dock.",
+      "mobile": "Below 900px: ~52px compact top bar with keyboard-accessible 'Thư viện' disclosure and direct 'Cài đặt' action; welcome dropzone leads above cropped 16:10 illustration; idle listening dock is non-sticky.",
+      "tables": "Chapters, token usage, voices, characters, and address-rule tables scroll inside dedicated overflow-x:auto wrappers rather than overflowing body width.",
+      "fixedFooters": "Native <dialog> headers and save/confirm footers remain fixed outside scrolling modal bodies."
     },
-    "depth": "Tonal panels and thin borders; no custom drop shadows in shared QSS. Keep native menu and dialog rendering."
+    "depth": "Flat cel-shaded tonal planes and 1px-1.5px borders; no drop shadows, no glass blur, and no one-sided accent bars."
   },
   "components": [],
   "narrative": {
-    "northStar": "Warm audiobook studio and reader",
-    "overview": "A deep teal and charcoal workspace supports long reading sessions with parchment text and brass actions. Native Windows controls keep book import, Vietnamese editing and listening familiar. Quick and Editing share the same visual language.",
+    "northStar": "Blue-hour cel-shaded color anime workspace",
+    "overview": "A deep indigo workspace (#141A35) with a darker navy rail (#0E1328), elevated indigo surfaces (#222A49), near-white Vietnamese typography (#F5F1E9), vivid coral primary actions (#FF9187 with #121730 ink), and a locally served 4:3 cel-shaded anime illustration.",
     "keyCharacteristics": [
-      "Native Qt and Fluent controls with readable Vietnamese labels.",
-      "Tonal panels, visible selection and restrained brass emphasis.",
-      "Reading and listening in one workspace."
+      "Split blue-hour anime welcome stage pairing direct EPUB/PDF import with a framed cel-shaded illustration.",
+      "Native HTML tabs, tables, dialogs, and audio transport under strict offline loopback CSP.",
+      "Collapsible mobile 'Thư viện' drawer, independent phase-label wrapping, and internal table scrolling."
     ],
     "rules": [],
     "dos": [
-      "Do inherit the shared Qt palette, QSS helpers and installed Fluent controls for future additions.",
-      "Do keep Vietnamese labels, diacritics, wrapped explanations and visible focus readable at compact desktop sizes.",
-      "Do keep the primary action, chapter scope and real playback state clear."
+      "Do reuse the :root indigo/coral tokens across styles.css and review.css.",
+      "Do keep Vietnamese labels, diacritics, phase labels, and error copy wrapped and legible across 1440x900, 960x600, and 390x844.",
+      "Do keep primary actions, review approvals, and current audio availability clear via text labels alongside semantic color."
     ],
     "donts": [
-      "Don't replace native widgets with HTML facsimiles or add web/mobile breakpoints.",
-      "Don't use colour alone to imply approval, audio availability or an error.",
-      "Don't place save or finish actions inside a scrolling inspector."
+      "Don't overlay text on artwork or add kickers, faux Japanese glyphs, or external network requests.",
+      "Don't use color alone to imply readiness, approval, current audio, or errors.",
+      "Don't let empty audio controls or an expanded mobile rail bury primary workspace content."
     ]
   }
 }

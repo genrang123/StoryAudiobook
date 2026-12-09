@@ -10,7 +10,142 @@
 // 6. Responsive 1920x1080 (bounded centered reader), 960x600 (Output drawer + Escape) & 390x844 (Library & Output drawers + Escape + 0px overflow)
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { withBrowserSession } from "./cdp_harness.mjs";
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function dispatchKey(session, { key, code, keyCode, shift = false }) {
+  const modifiers = shift ? 8 : 0;
+  const textProps = key === "Enter" ? { text: "\r", unmodifiedText: "\r" } : {};
+  await session.send("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key,
+    code,
+    windowsVirtualKeyCode: keyCode,
+    nativeVirtualKeyCode: keyCode,
+    modifiers,
+    ...textProps,
+  });
+  await session.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key,
+    code,
+    windowsVirtualKeyCode: keyCode,
+    nativeVirtualKeyCode: keyCode,
+    modifiers,
+  });
+}
+
+async function enableBrowserDownloads(session, downloadDir) {
+  try {
+    await session.send("Browser.setDownloadBehavior", {
+      behavior: "allow",
+      downloadPath: downloadDir,
+      eventsEnabled: false,
+    });
+  } catch {
+    await session.send("Page.setDownloadBehavior", {
+      behavior: "allow",
+      downloadPath: downloadDir,
+    });
+  }
+}
+
+async function waitForDownloadedFile(downloadDir, prevNames, { timeoutMs = 10000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const entries = readdirSync(downloadDir).filter(
+      (name) => !name.endsWith(".crdownload") && !name.endsWith(".tmp") && !prevNames.has(name),
+    );
+    if (entries.length > 0) {
+      const fullPath = join(downloadDir, entries[0]);
+      try {
+        const size1 = statSync(fullPath).size;
+        if (size1 > 0) {
+          await sleep(60);
+          const size2 = statSync(fullPath).size;
+          if (size2 === size1) {
+            const bytes = readFileSync(fullPath);
+            return {
+              filename: entries[0],
+              byteLength: bytes.byteLength,
+              sha256: createHash("sha256").update(bytes).digest("hex"),
+            };
+          }
+        }
+      } catch {
+        // Wait for browser to finish closing file handle.
+      }
+    }
+    await sleep(50);
+  }
+  throw new Error(`Timed out waiting for browser download in ${downloadDir}`);
+}
+
+async function assertDrawerKeyboardContainment(session, { openerId, drawerId, label }) {
+  await session.evalJs(`(() => {
+    const opener = document.getElementById(${JSON.stringify(openerId)});
+    if (!opener) throw new Error("Missing drawer opener: " + ${JSON.stringify(openerId)});
+    opener.focus();
+  })()`);
+  await dispatchKey(session, { key: "Enter", code: "Enter", keyCode: 13 });
+  await session.waitFor(
+    `document.getElementById(${JSON.stringify(drawerId)}).classList.contains("is-drawer-open")`,
+    { timeoutMs: 4000, label: `${label}: drawer opens on Enter` },
+  );
+
+  const inspectActive = () =>
+    session.evalJs(`(() => {
+      const drawer = document.getElementById(${JSON.stringify(drawerId)});
+      const reader = document.getElementById("reader-pane");
+      const topbar = document.getElementById("mobile-topbar");
+      const active = document.activeElement;
+      return {
+        inDrawer: Boolean(drawer && active && drawer.contains(active)),
+        activeId: active?.id || "",
+        activeTag: active?.tagName || "",
+        activeClass: typeof active?.className === "string" ? active.className : "",
+        readerInert: Boolean(reader && reader.inert),
+        topbarInert: Boolean(topbar && topbar.inert),
+        drawerRole: drawer?.getAttribute("role") || "",
+        drawerModal: drawer?.getAttribute("aria-modal") || "",
+      };
+    })()`);
+
+  const entered = await inspectActive();
+  assert.equal(entered.inDrawer, true, `${label}: Enter must move focus inside #${drawerId}, got ${JSON.stringify(entered)}`);
+  assert.equal(entered.readerInert, true, `${label}: #reader-pane must be inert while #${drawerId} is open`);
+  assert.equal(entered.topbarInert, true, `${label}: #mobile-topbar must be inert while #${drawerId} is open`);
+  assert.equal(entered.drawerRole, "dialog", `${label}: open drawer must expose role="dialog"`);
+  assert.equal(entered.drawerModal, "true", `${label}: open drawer must expose aria-modal="true"`);
+
+  const visited = [];
+  let wrappedForward = false;
+  for (let step = 0; step < 30; step += 1) {
+    const cur = await inspectActive();
+    assert.equal(cur.inDrawer, true, `${label}: Tab step ${step} escaped #${drawerId} to ${JSON.stringify(cur)}`);
+    const sig = `${cur.activeTag}#${cur.activeId}.${cur.activeClass}`;
+    if (step > 0 && sig === visited[0]) {
+      wrappedForward = true;
+      break;
+    }
+    visited.push(sig);
+    await dispatchKey(session, { key: "Tab", code: "Tab", keyCode: 9 });
+  }
+  assert.ok(visited.length >= 2, `${label}: expected >= 2 visible tabbable controls in #${drawerId}, got ${JSON.stringify(visited)}`);
+  assert.equal(wrappedForward, true, `${label}: Tab must cycle back to first control in #${drawerId}`);
+
+  // Shift+Tab from first control must wrap back to last control inside the drawer
+  await dispatchKey(session, { key: "Tab", code: "Tab", keyCode: 9, shift: true });
+  const wrappedBack = await inspectActive();
+  assert.equal(wrappedBack.inDrawer, true, `${label}: Shift+Tab escaped #${drawerId} to ${JSON.stringify(wrappedBack)}`);
+  const backSig = `${wrappedBack.activeTag}#${wrappedBack.activeId}.${wrappedBack.activeClass}`;
+  assert.equal(backSig, visited[visited.length - 1], `${label}: Shift+Tab from first control must wrap to last visible control`);
+}
 
 const [configArg] = process.argv.slice(2);
 if (!configArg) {
@@ -1002,7 +1137,44 @@ async function runWebJourneys() {
       assert.equal(afterAudioSettings.activeId, "open-setup-btn", "Settings round-trip must return focus to opener");
       assert.deepEqual(afterAudioSettings.writes, [], "Settings round-trip with audio loaded must trigger zero automatic writes");
 
-      // Verify exact SHA-256 of both chapter MP3 download and backend merged MP3 export
+      // Verify exact SHA-256 of both chapter MP3 download and visible keyboard-operated merged MP3 download link
+      const mergedLinkMeta = await session.evalJs(`(() => {
+        const link = document.getElementById("download-merged-link");
+        const r = link ? link.getBoundingClientRect() : { width: 0, height: 0 };
+        return {
+          exists: Boolean(link),
+          hidden: Boolean(!link || link.hidden || link.closest("[hidden]")),
+          width: r.width,
+          height: r.height,
+          href: link?.getAttribute("href") || "",
+          text: link?.textContent?.trim() || "",
+          ariaLabel: link?.getAttribute("aria-label") || "",
+          hasDownloadAttr: Boolean(link && link.hasAttribute("download")),
+        };
+      })()`);
+      assert.equal(mergedLinkMeta.exists, true, "Final merged MP3 download link must exist");
+      assert.equal(mergedLinkMeta.hidden, false, "Final merged MP3 download link must be visible once merge completes");
+      assert.ok(mergedLinkMeta.width > 0 && mergedLinkMeta.height > 0, "Final merged MP3 download link must have non-zero geometry");
+      assert.ok(mergedLinkMeta.href.includes("/audio/merged"), `Expected merged download href, got ${mergedLinkMeta.href}`);
+      assert.ok(mergedLinkMeta.href.includes("download=1"), `Expected download=1 on merged href, got ${mergedLinkMeta.href}`);
+      assert.ok(mergedLinkMeta.href.includes("run=") && mergedLinkMeta.href.includes("rev="), `Expected pinned run/rev on merged href, got ${mergedLinkMeta.href}`);
+      assert.equal(mergedLinkMeta.hasDownloadAttr, true, "Final merged MP3 link must carry download attribute");
+      assert.ok(mergedLinkMeta.text.includes("MP3"), `Expected descriptive merged download label, got ${mergedLinkMeta.text}`);
+
+      const downloadDir = mkdtempSync(join(tmpdir(), "story-e2e-dl-"));
+      try {
+        await enableBrowserDownloads(session, downloadDir);
+        const beforeMergedNames = new Set(readdirSync(downloadDir));
+        await session.evalJs(`document.getElementById("download-merged-link").focus()`);
+        await dispatchKey(session, { key: "Enter", code: "Enter", keyCode: 13 });
+        const realMergedDl = await waitForDownloadedFile(downloadDir, beforeMergedNames, { timeoutMs: 10000 });
+        assert.equal(realMergedDl.byteLength, cfg.expectedMergedBytes, "Real browser merged download byte length mismatch");
+        assert.equal(realMergedDl.sha256, cfg.expectedMergedSha256, "Real browser merged download SHA-256 mismatch");
+        assert.ok(realMergedDl.filename.toLowerCase().endsWith(".mp3"), `Expected .mp3 downloaded filename, got ${realMergedDl.filename}`);
+      } finally {
+        rmSync(downloadDir, { recursive: true, force: true });
+      }
+
       const dlVerify = await session.evalJs(`(async () => {
         const check = async (href) => {
           const resp = await fetch(href, { credentials: "same-origin" });
@@ -1017,16 +1189,13 @@ async function runWebJourneys() {
             sha256,
           };
         };
-        const projectsResp = await fetch("/api/projects", { credentials: "same-origin" });
-        const projectsData = await projectsResp.json();
-        const detailResp = await fetch("/api/projects/" + encodeURIComponent(projectsData.projects[0].id), { credentials: "same-origin" });
-        const detailData = await detailResp.json();
         return {
           chapter: await check(document.getElementById("player-download-link").getAttribute("href")),
-          merged: await check(detailData.merged_audio.download_url),
+          merged: await check(document.getElementById("download-merged-link").getAttribute("href")),
         };
       })()`);
       assert.equal(dlVerify.chapter.status, 200);
+      assert.ok(dlVerify.chapter.contentDisposition.toLowerCase().includes("attachment"));
       assert.equal(dlVerify.chapter.byteLength, cfg.expectedChapter1Bytes);
       assert.equal(dlVerify.chapter.sha256, cfg.expectedChapter1Sha256);
       assert.equal(dlVerify.merged.status, 200);
@@ -1071,8 +1240,8 @@ async function runWebJourneys() {
         "Saving returns keyboard focus to the same voice after the list refreshes",
       );
       await session.waitFor(
-        `document.getElementById("listening-dock").hidden === true && document.getElementById("listening-dock").getBoundingClientRect().height === 0`,
-        { timeoutMs: 8000, label: "listening dock hides when voice change makes chapter audio stale" },
+        `document.getElementById("listening-dock").hidden === true && document.getElementById("listening-dock").getBoundingClientRect().height === 0 && document.getElementById("download-merged-link").hidden === true && !document.getElementById("download-merged-link").hasAttribute("href")`,
+        { timeoutMs: 8000, label: "listening dock and merged download link hide when voice change makes audio stale" },
       );
 
       // ------------------------------------------------------------------
@@ -1370,15 +1539,15 @@ async function runWebJourneys() {
       assert.ok(tabletCheck.overflow <= 1, `Tablet 960px horizontal overflow: ${tabletCheck.overflow}px`);
       assert.equal(tabletCheck.drawerClosed, true);
 
-      await session.evalJs(`document.getElementById("output-toggle-btn").click()`);
-      await session.waitFor(`document.getElementById("output-pane").classList.contains("is-drawer-open")`, {
-        timeoutMs: 4000,
-        label: "tablet output drawer opens",
+      await assertDrawerKeyboardContainment(session, {
+        openerId: "output-toggle-btn",
+        drawerId: "output-pane",
+        label: "tablet-960-output-drawer",
       });
-      await session.evalJs(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+      await dispatchKey(session, { key: "Escape", code: "Escape", keyCode: 27 });
       await session.waitFor(
-        `!document.getElementById("output-pane").classList.contains("is-drawer-open") && document.activeElement?.id === "output-toggle-btn"`,
-        { timeoutMs: 4000, label: "tablet output drawer closes on Escape and restores focus" },
+        `!document.getElementById("output-pane").classList.contains("is-drawer-open") && document.activeElement?.id === "output-toggle-btn" && !document.getElementById("reader-pane").inert`,
+        { timeoutMs: 4000, label: "tablet output drawer closes on Escape, clears inert, and restores focus" },
       );
 
       // Mobile 390x844
@@ -1399,10 +1568,10 @@ async function runWebJourneys() {
       assert.equal(mobileInitial.outputVisible, true);
       assert.equal(mobileInitial.setupVisible, true);
 
-      await session.evalJs(`document.getElementById("rail-toggle-btn").click()`);
-      await session.waitFor(`document.getElementById("library-drawer").classList.contains("is-drawer-open")`, {
-        timeoutMs: 4000,
-        label: "mobile library drawer opens",
+      await assertDrawerKeyboardContainment(session, {
+        openerId: "rail-toggle-btn",
+        drawerId: "library-drawer",
+        label: "mobile-390-library-drawer",
       });
       const mobileRailCheck = await session.evalJs(`(() => {
         const tiles = Array.from(document.querySelectorAll("#project-list .rail-project-tile"));
@@ -1417,10 +1586,10 @@ async function runWebJourneys() {
       assert.equal(mobileRailCheck.activeDistinctBg, true, "Active project tile must remain visually distinct on phone 390px");
       await session.captureScreenshot("mobile-390-library-drawer");
       await assertProjectLongPress(session);
-      await session.evalJs(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+      await dispatchKey(session, { key: "Escape", code: "Escape", keyCode: 27 });
       await session.waitFor(
-        `!document.getElementById("library-drawer").classList.contains("is-drawer-open") && document.activeElement?.id === "rail-toggle-btn"`,
-        { timeoutMs: 4000, label: "mobile library drawer closes on Escape and restores focus" },
+        `!document.getElementById("library-drawer").classList.contains("is-drawer-open") && document.activeElement?.id === "rail-toggle-btn" && !document.getElementById("reader-pane").inert`,
+        { timeoutMs: 4000, label: "mobile library drawer closes on Escape, clears inert, and restores focus" },
       );
 
       async function assertCompactOutputControlsLayout(label) {
@@ -1470,16 +1639,16 @@ async function runWebJourneys() {
         assert.equal(check.danglingDescribedBy, false, `${label}: primary button must not have dangling aria-describedby`);
       }
 
-      await session.evalJs(`document.getElementById("mobile-output-btn").click()`);
-      await session.waitFor(`document.getElementById("output-pane").classList.contains("is-drawer-open")`, {
-        timeoutMs: 4000,
-        label: "mobile output drawer opens",
+      await assertDrawerKeyboardContainment(session, {
+        openerId: "mobile-output-btn",
+        drawerId: "output-pane",
+        label: "mobile-390-output-drawer",
       });
       await assertCompactOutputControlsLayout("mobile-390-output-drawer");
-      await session.evalJs(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+      await dispatchKey(session, { key: "Escape", code: "Escape", keyCode: 27 });
       await session.waitFor(
-        `!document.getElementById("output-pane").classList.contains("is-drawer-open") && document.activeElement?.id === "mobile-output-btn"`,
-        { timeoutMs: 4000, label: "mobile output drawer closes on Escape and restores focus" },
+        `!document.getElementById("output-pane").classList.contains("is-drawer-open") && document.activeElement?.id === "mobile-output-btn" && !document.getElementById("reader-pane").inert`,
+        { timeoutMs: 4000, label: "mobile output drawer closes on Escape, clears inert, and restores focus" },
       );
 
       // Narrow mobile 320x568 output drawer compact alignment check

@@ -22,6 +22,7 @@ from . import omni_presets, tts_worker
 
 _ENGINES = ("vieneu", "kokoro", "omnivoice")
 _DEVICES = ("cpu", "cuda")
+_OMNI_MAX_BATCH_CLIPS = 8
 _SMALL_FILE_LIMIT = 1_048_576
 _SAMPLE_WINDOW = 65_536
 _IGNORED_DIRS = {"__pycache__", ".git"}
@@ -312,6 +313,18 @@ class TtsSession:
         active = pause if pause is not None else getattr(self, "_pause", None)
         return bool(active is not None and active())
 
+    def _command_timeout(self, command: str, args: dict[str, Any]) -> float:
+        base = self.timeout
+        if (
+            command == "synthesize_batch"
+            and self.config.engine == "omnivoice"
+            and self.config.device == "cpu"
+        ):
+            clips = args.get("clips")
+            if is_list(clips) and len(clips) > 1:
+                return base * min(len(clips), _OMNI_MAX_BATCH_CLIPS)
+        return base
+
     def _request(self, command: str, **args: Any) -> Any:
         return self._send_request(command, args, pause=None)
 
@@ -338,7 +351,8 @@ class TtsSession:
                 raise PausedError("Đã tạm dừng bộ đọc cục bộ.") from exc
             raise RuntimeError("Failed to write to TTS worker") from exc
 
-        deadline = time.monotonic() + self.timeout
+        command_timeout = self._command_timeout(command, args)
+        deadline = time.monotonic() + command_timeout
         while True:
             if self._is_paused(pause):
                 self._terminate_process()
@@ -346,7 +360,7 @@ class TtsSession:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._terminate_process()
-                raise TimeoutError(f"TTS worker timed out after {self.timeout:.1f}s")
+                raise TimeoutError(f"TTS worker timed out after {command_timeout:.1f}s")
             try:
                 line = self._responses.get(timeout=min(0.05, remaining))
                 break
@@ -450,7 +464,7 @@ class TtsSession:
         *,
         pause: Callable[[], bool] | None = None,
     ) -> None:
-        if self.config.engine != 'omnivoice' or not 1 <= len(clips) <= 8:
+        if self.config.engine != 'omnivoice' or not 1 <= len(clips) <= _OMNI_MAX_BATCH_CLIPS:
             raise ValueError('OmniVoice batch must contain 1 to 8 clips')
         requests = [self._speech_request(*clip) for clip in clips]
         if len({item['output_path'] for item in requests}) != len(requests):

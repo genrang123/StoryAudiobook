@@ -8,12 +8,12 @@ StoryAudiobook chuyển truyện EPUB hoặc PDF (có lớp văn bản) thành s
 
 Để mở dự án cũ hoặc nghe lại MP3 đã tạo, bạn chỉ cần môi trường Python chạy bản web. Để tạo sách nói mới, máy cần thêm:
 
-- **Python `>= 3.11`** bản x64 (khuyến nghị Python 3.11 hoặc 3.12).
+- **Python `>= 3.11`** bản x64 (khuyến nghị Python 3.11 hoặc 3.12; phụ thuộc runtime: `pypdf>=6.21.4,<7`).
 - **FFmpeg** có bộ mã hóa `libmp3lame` nằm trong `PATH`.
 - **Bộ giọng đọc offline.** Để đọc tiếng Việt, chọn **VieNeu**. Nếu máy thiếu mô hình, bấm nút cài ngay trong hộp chọn giọng. Lần cài đầu cần Internet. Sau đó Studio đọc bằng mô hình trên máy.
-- **Kết nối máy chủ AI** tương thích OpenAI (Base URL, tên mô hình và khóa API nếu máy chủ yêu cầu).
+- **Kết nối máy chủ AI** tương thích OpenAI (Base URL, tên mô hình và khóa API nếu máy chủ yêu cầu). **Yêu cầu tương thích:** mọi yêu cầu chat — **kể cả bước `Thử kết nối AI`** — đều gửi `max_tokens: 131072`, và bước quét trước (*pre-scan*) gửi nguyên văn toàn tập (mỗi lượt phân đoạn/dịch gửi nguyên chương). Máy chủ và mô hình phải chấp nhận trần `131072` cùng dung lượng nguồn thực tế; ứng dụng **không tự chia nhỏ ngầm** khi vượt ngữ cảnh và **không tự gửi lại** các yêu cầu chưa rõ kết quả.
 
-Trong thư mục dự án `StoryAudiobook`, tạo môi trường ảo, cài gói và khởi chạy bản web:
+Trong thư mục dự án `StoryAudiobook`, tạo môi trường ảo, cài gói và khởi chạy bản web (hoặc thay `-e .` bằng đường dẫn tới tệp wheel `story_audiobook-0.1.1-py3-none-any.whl`):
 
 ```powershell
 py -3.12 -m venv .venv
@@ -64,14 +64,37 @@ Giao diện web thống nhất toàn bộ công việc vào 4 cột nền sáng 
 
 1. **Nhập truyện cục bộ (`+ Tạo`):** Bấm nút **`+ Tạo`** ở cột trái để kéo thả hoặc chọn tệp EPUB (hoặc PDF có lớp văn bản). Bước nhập chỉ đọc tệp trên máy và chưa gửi dữ liệu tới AI. Bấm **`+`** cạnh `Tập` để thêm tập. Nhấp chuột phải vào tên dự án (nhấn giữ trên điện thoại) để **Đổi tên** hoặc **Xóa dự án**. Bấm tên chương rồi chọn **Bỏ qua chương** để loại chương khỏi lần tạo sách. Chọn **Đưa vào lại** để khôi phục.
 2. **Chạy 5 bước Studio.** Bật **Tự động** rồi bấm **Bắt đầu** hoặc **Tiếp tục** ở cột phải để chạy liên tục qua 5 bước (`1. Phân tích`, `2. Dịch`, `3. Gán giọng`, `4. Tạo audio`, `5. Ghép audio`), hoặc bấm vào thanh 5 bước trên đầu khung đọc để chạy riêng từng bước và chọn chiến lược gán giọng (`AI` / `cục bộ 0 phí AI`). Lần gửi AI đầu tiên luôn hiện hộp thoại xác nhận; bước 4 và bước 5 chạy hoàn toàn cục bộ trên máy.
-3. **Đọc bản dịch đồng bộ & Nghe sóng âm:** Khung giữa chỉ hiển thị thẻ câu thoại đã dịch hoàn chỉnh (chỉ xem, phân trang cửa sổ mượt cho chương dài). Trình phát sóng âm ở đáy hỗ trợ tua trên sóng âm, **`↺15 / ▶⏸ / ↻15`**, chỉnh **`Tốc độ phát`**, bật/tắt **`Tự cuộn`** bám theo câu đang đọc, phát từng câu, chỉnh âm lượng và tải MP3 chương. Cột phải hiển thị **`Giọng đọc`** với nút **`Gán giọng` / `Đổi giọng`** (bộ nhiều tập tự động đồng bộ giọng giữa các tập và chỉ gán cho nhân vật mới kể cả khi chạy lại, không cần khoá từng vai; truyện 1 tập vẫn hỗ trợ tuỳ chọn khoá giọng khi chạy lại bước 3) và nút **`Export Final Output`** để tải tệp MP3 gộp hoàn chỉnh.
+3. **Đọc bản dịch đồng bộ & Nghe sóng âm:** Khung giữa chỉ hiển thị thẻ câu thoại đã dịch hoàn chỉnh (chỉ xem, phân trang cửa sổ mượt cho chương dài; bước 2 có thêm chế độ đối chiếu song song chỉ đọc). Trình phát sóng âm ở đáy hỗ trợ tua trên sóng âm, **`↺15 / ▶⏸ / ↻15`**, chỉnh **`Tốc độ phát`**, bật/tắt **`Tự cuộn`** bám theo câu đang đọc, phát từng câu, chỉnh âm lượng và tải MP3 của nguồn đang nạp (từng chương hoặc tệp gộp). Cột phải hiển thị **`Giọng đọc`** với nút **`Gán giọng` / `Đổi giọng`** (bộ nhiều tập tự động đồng bộ giọng giữa các tập và chỉ gán cho nhân vật mới kể cả khi chạy lại, không cần khoá từng vai; truyện 1 tập vẫn hỗ trợ tuỳ chọn khoá giọng khi chạy lại bước 3), nút **`Nghe tệp MP3 gộp`** để phát và **`Tải tệp MP3 gộp`** để lưu bản hoàn chỉnh. Với dự án cũ chỉ có bản gộp cả bộ, các nút ghi rõ **Toàn bộ truyện** và giữ nguyên tập đang chọn.
 
-## Mở lại và tiếp tục sách sau khi tắt bản EXE cũ
+## Nâng cấp từ bản cài cũ và mở lại sách
+
+### Nâng cấp từ bản cài mã nguồn desktop hoặc wheel cũ (`0.1.0` → `0.1.1`)
+
+Bản Web Studio tăng phiên bản gói lên **`0.1.1`**, đổi `story-audiobook` từ `gui-scripts` sang **console script**, bỏ phụ thuộc `PySide6` / `PySide6-Fluent-Widgets`, nâng mức tối thiểu của `pypdf` lên **`>=6.21.4,<7`**, và đóng gói tài nguyên web cục bộ cùng `THIRD_PARTY_NOTICES.md`. Chạy lệnh `pip install --upgrade` thông thường trong `.venv` hiện có (hoặc cài vào một `.venv` mới):
+
+```powershell
+# Từ mã nguồn (editable — chạy lại sau git pull để cập nhật console script và metadata):
+.venv\Scripts\python -m pip install --upgrade -e .
+# Hoặc từ mã nguồn (cài bản thường):
+.venv\Scripts\python -m pip install --upgrade .
+# Hoặc từ tệp wheel 0.1.1:
+.venv\Scripts\python -m pip install --upgrade path\to\story_audiobook-0.1.1-py3-none-any.whl
+```
+
+Kiểm tra nhanh sau khi nâng cấp:
+
+```powershell
+.venv\Scripts\python -m pip check
+.venv\Scripts\python -m story_audiobook --help
+.venv\Scripts\story-audiobook --help
+```
+
+### Mở lại và tiếp tục sách sau khi tắt bản EXE cũ
 
 Nếu bạn từng dùng `StoryAudiobook.exe` trước đây:
 
 1. **Đóng hoàn toàn cửa sổ bản EXE cũ** trước khi khởi chạy bản web để nhả khóa dự án (`.project.lock`).
-2. **Khởi chạy bản web** bằng `python -m story_audiobook`. Khi dùng thư viện mặc định (`Documents\StoryAudiobook` qua Windows Known Folder), ứng dụng tự đọc fallback cấu hình desktop cũ (qua Windows Registry) nếu chưa có `<library_dir>/web-settings.json`.
+2. **Khởi chạy bản web** bằng `python -m story_audiobook`, `story-audiobook` hoặc `python -m story_audiobook.web`. Khi dùng thư viện mặc định (`Documents\StoryAudiobook` qua Windows Known Folder), ứng dụng tự đọc fallback cấu hình desktop cũ (qua Windows Registry) nếu chưa có `<library_dir>/web-settings.json`. Nếu `<library_dir>/web-settings.json` bị lỗi cú pháp JSON/UTF-8 hoặc thiếu mục `"settings"`, lệnh khởi chạy sẽ dừng kèm thông báo chỉ rõ đường dẫn tệp (không ghi đè tệp gốc) để bạn sửa hoặc đổi tên tạo lại.
 3. **Dữ liệu và khóa API được giữ nguyên:** Lõi SQLite (`project.db`), các tập và MP3 đã tạo trong `Documents\StoryAudiobook` (kể cả OneDrive), thư mục `runtime/`, thư mục giọng `omnivoice-voices/` và khóa API trong **Windows Credential Manager** (đọc lại theo URL đã chuẩn hoá) đều tiếp tục dùng trực tiếp.
 4. **Dự án từng lưu ngoài thư viện mặc định:** Danh sách mở gần đây (`projects/recent`) cũ trỏ ra ngoài thư viện **không tự nhập**. Nếu trước đây bạn lưu dự án ở thư mục khác, hãy truyền `--library "<thư-mục-cha>"` khi khởi chạy hoặc chép thư mục dự án vào `Documents\StoryAudiobook`.
 5. **Không tự chạy và không cấp quyền AI ngầm:** Nếu địa chỉ máy chủ AI thay đổi, ứng dụng luôn hỏi xác nhận lại trước khi gửi truyện. Yêu cầu AI từng bị gián đoạn sau khi gửi (trạng thái chưa rõ kết quả) sẽ dừng chờ bạn xác nhận tường minh bằng mã dùng 1 lần (`retry_token`), không tự động gửi lại.
@@ -91,13 +114,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-web-e2e.ps1 -
 ```
 
 - **Yêu cầu:** Python trong `.venv` (có `pytest`), **Node.js `>= 22`** (dùng `WebSocket` gốc, không cần `npm install`) và **Google Chrome** hoặc **Microsoft Edge** (có thể chỉ định bằng `-ChromeBin` hoặc biến môi trường `CHROME_BIN`). Mặc định không yêu cầu FFmpeg, API key thật hay mô hình giọng đọc.
-- **Phạm vi & cô lập:** Chạy trên thư mục tạm và cổng ngẫu nhiên `127.0.0.1:0`, không chạm phiên `:8765`, `Documents\StoryAudiobook`, Windows Registry hay Windows Credential Manager. Kiểm chứng giao diện 4 cột nền sáng (0 inline `<style>`, 0 lỗi CSP/console), nhập EPUB + ẩn nguyên văn khi chưa dịch + giữ dự án sau F5, trang Cài đặt 3 thẻ `<sakuga-tabs>`, thư viện giọng đọc & quản lý giọng OmniVoice cục bộ (tạo 1–8 mẫu Trung tính + cảm xúc tùy chọn, thêm nhiều giọng, xem chi tiết, sửa/xóa có bảo vệ, nghe thử), chạy thông 5 phase giả lập AI/TTS → hiện thẻ bản dịch chỉ xem & `Active Voices` → gán/khoá giọng, phát MP3 thật + tua + `Tốc độ phát` + `Tự cuộn` + tải `Export Final Output`, xoá dự án phụ an toàn, responsive `960×600`, `390×844` & `320×844`, và bộ Sakuga VFX + 9 component dùng chung.
+- **Phạm vi & cô lập:** Chạy trên thư mục tạm và cổng ngẫu nhiên `127.0.0.1:0`, không chạm phiên `:8765`, `Documents\StoryAudiobook`, Windows Registry hay Windows Credential Manager. Kiểm chứng giao diện 4 cột nền sáng (0 inline `<style>`, 0 lỗi CSP/console), nhập EPUB + ẩn nguyên văn khi chưa dịch + giữ dự án sau F5, trang Cài đặt 3 thẻ `<sakuga-tabs>`, thư viện giọng đọc & quản lý giọng OmniVoice cục bộ (tạo 1–8 mẫu Trung tính + cảm xúc tùy chọn, thêm nhiều giọng, xem chi tiết, sửa/xóa có bảo vệ, nghe thử), chạy thông 5 phase giả lập AI/TTS → hiện thẻ bản dịch chỉ xem & `Giọng đọc` → gán/khoá giọng, phát MP3 thật + tua + `Tốc độ phát` + `Tự cuộn` + phát/tải MP3 gộp, xoá dự án phụ an toàn, responsive `960×600`, `390×844` & `320×844`, và bộ Sakuga VFX + 9 component dùng chung.
 
 ## Tài liệu khác
 
-- [HUONG_DAN_NANG_CAO.md](HUONG_DAN_NANG_CAO.md): cài đặt chi tiết AI/TTS/FFmpeg, chuyển từ EXE cũ, quản lý nhiều tập/phiên bản, quy trình 5 bước Studio, thống kê token, log lỗi và kiểm tra mã nguồn.
+- [HUONG_DAN_NANG_CAO.md](HUONG_DAN_NANG_CAO.md): cài đặt chi tiết AI/TTS/FFmpeg, nâng cấp từ bản cài/EXE cũ, quản lý nhiều tập/phiên bản, quy trình 5 bước Studio, thống kê token, log lỗi và kiểm tra mã nguồn.
 - [PRODUCT.md](PRODUCT.md): phạm vi, nền tảng và các cam kết sản phẩm.
 - [DESIGN.md](DESIGN.md): hệ thống thiết kế giao diện web Studio 4 cột nền sáng.
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): thông tin bản quyền, mã băm và giấy phép của các thành phần bên thứ ba đóng gói trong bản phân phối (Sakuga VFX, phông chữ Nunito và IBM Plex Mono).
 
 ## Cấu trúc mã nguồn (`src/story_audiobook`)
 

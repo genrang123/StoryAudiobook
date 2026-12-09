@@ -366,7 +366,7 @@ dialog > .studio-toast {
   position: fixed;
   inset: 0;
   background: rgba(17, 24, 39, 0.36);
-  z-index: 350;
+  z-index: 510;
 }
 
 /* =========================================================================
@@ -2554,13 +2554,57 @@ sakuga-toggle.output-auto-toggle::part(text) {
   color: var(--studio-ink);
 }
 
+.dock-track-badge {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  max-width: 100%;
+  margin-bottom: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--studio-primary-soft-border, #DDD6FE);
+  background: var(--studio-primary-soft);
+  color: var(--studio-primary);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dock-track-badge[hidden] {
+  display: none;
+}
+
+.output-merged-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.output-merged-actions[hidden],
+.output-merged-action[hidden] {
+  display: none;
+}
+
 .output-merged-action {
-  align-self: center;
+  display: flex;
+  width: 100%;
+  max-width: 100%;
 }
 
 .output-merged-link {
-  min-height: 26px;
-  padding: 3px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 4px 10px;
   border: 1.5px solid var(--studio-primary);
   border-radius: 7px;
   background: var(--studio-bg);
@@ -2568,15 +2612,25 @@ sakuga-toggle.output-auto-toggle::part(text) {
   font-family: inherit;
   font-size: 12px;
   font-weight: 600;
+  line-height: 1.3;
+  text-align: center;
+  text-decoration: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
   box-shadow: 2px 2px 0 var(--sk-soft, #C4B5FD);
   cursor: pointer;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
 }
 
-.output-merged-link:hover:not(:disabled) {
+.output-merged-link:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--studio-primary-soft);
   border-color: var(--studio-primary-hover);
   color: var(--studio-primary-hover);
+}
+
+.output-merged-link:focus-visible {
+  outline: 2.5px solid var(--sk-acc, #FF5FA8);
+  outline-offset: 2px;
 }
 
 .btn-icon-svg {
@@ -4468,7 +4522,7 @@ sakuga-toggle.output-auto-toggle::part(text) {
     right: 0;
     bottom: 0;
     width: min(310px, 86vw);
-    z-index: 420;
+    z-index: 520;
     box-shadow: -8px 0 28px rgba(17, 24, 39, 0.16);
     transform: translateX(100%);
     visibility: hidden;
@@ -4562,7 +4616,7 @@ sakuga-toggle.output-auto-toggle::part(text) {
     left: 0;
     bottom: 0;
     width: min(336px, 92vw);
-    z-index: 420;
+    z-index: 520;
     box-shadow: 8px 0 28px rgba(17, 24, 39, 0.22);
     transform: translateX(-100%);
     visibility: hidden;
@@ -4593,7 +4647,7 @@ sakuga-toggle.output-auto-toggle::part(text) {
     right: 0;
     bottom: 0;
     width: min(310px, 90vw);
-    z-index: 420;
+    z-index: 520;
     box-shadow: -8px 0 28px rgba(17, 24, 39, 0.2);
     transform: translateX(100%);
     visibility: hidden;

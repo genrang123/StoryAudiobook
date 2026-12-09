@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import struct
@@ -50,7 +52,7 @@ def _make_omni_model_dir(root: Path) -> Path:
     ):
         target = model_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"fixture")
+        target.write_bytes(b"{}" if target.suffix == ".json" else b"fixture")
     return model_dir
 
 
@@ -76,6 +78,7 @@ class _FakePrompt:
     ref_audio: Path
     first_sample: int
     ref_text: str
+    ref_digest: str = ""
 
 
 class _RecordingOmniModel:
@@ -103,9 +106,15 @@ class _RecordingOmniModel:
         audio_path = Path(ref_audio)
         assert audio_path.is_file()
         self.clone_calls.append((audio_path, ref_text))
+        ref_digest = hashlib.sha256(audio_path.read_bytes()).hexdigest()[:16]
         with wave.open(str(audio_path), "rb") as wf:
             first_sample = int(struct.unpack("<h", wf.readframes(1))[0])
-        return _FakePrompt(ref_audio=audio_path, first_sample=first_sample, ref_text=ref_text)
+        return _FakePrompt(
+            ref_audio=audio_path,
+            first_sample=first_sample,
+            ref_text=ref_text,
+            ref_digest=ref_digest,
+        )
 
     def generate(
         self,
@@ -121,10 +130,23 @@ class _RecordingOmniModel:
         texts = text if isinstance(text, list) else [text]
         assert len(prompts) == len(texts)
         out: list[list[float]] = []
-        for txt, prompt in zip(texts, prompts, strict=True):
+        for idx, (txt, prompt) in enumerate(zip(texts, prompts, strict=True)):
             self.generate_calls.append((txt, prompt))
-            sample = max(-0.9, min(0.9, prompt.first_sample / 32767.0))
-            out.append([sample] * 32)
+            # Synthesize an audible deterministic tone encoding prompt identity, reference bytes, and text/order.
+            sig = hashlib.sha256(
+                f"{prompt.ref_audio}|{prompt.first_sample}|{prompt.ref_digest}|{prompt.ref_text}|{idx}|{txt}".encode(
+                    "utf-8"
+                )
+            ).digest()
+            freq_hz = 220.0 + (int.from_bytes(sig[:2], "little") % 660)
+            amp = 0.25 + (sig[2] / 255.0) * 0.45
+            phase = (sig[3] / 255.0) * math.tau
+            out.append(
+                [
+                    amp * math.sin(phase + math.tau * freq_hz * frame / self.sampling_rate)
+                    for frame in range(160)
+                ]
+            )
         return out
 
 

@@ -7,6 +7,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+import errno
 import hashlib
 import inspect
 import json
@@ -27,7 +28,13 @@ from uuid import uuid4
 import weakref
 
 from ..projects import legacy_runs, project_library, project_runs, volume_prescan
-from ..pipeline.backend import UncertainError
+from ..projects.audio_integrity import audio_content_digest, is_valid_sha256, matches_audio_digest
+from ..pipeline.backend import (
+    Runner,
+    UncertainError,
+    _language_for_role,  # pyright: ignore[reportPrivateUsage]
+    expected_chapter_audio_fingerprint,
+)
 from ..chat.chat_client import (
     ChatClient,
     ChatConfig,
@@ -57,9 +64,15 @@ from ..speech.tts_installer import (
     describe_tts_install,
     install_tts_engine,
 )
-from ..pipeline.readiness import chat_signature, ffmpeg_signature, probe_ffmpeg_mp3, tts_signature
+from ..pipeline.readiness import (
+    build_tts_config_from_profile,
+    chat_signature,
+    ffmpeg_signature,
+    probe_ffmpeg_mp3,
+    tts_signature,
+)
 from ..pipeline.script_pipeline import DialogueNarratorSpeakerError
-from ..projects.store import Chapter, Project, Volume, language_code, table_columns
+from ..projects.store import Chapter, Project, Volume, is_recipe_fingerprint, language_code, table_columns
 from ..chat.token_usage import UsageContext, record_usage, usage_rows, usage_totals
 from ..pipeline.workflow import (
     PHASE_IDS,
@@ -147,6 +160,54 @@ _TRASH_DIR_NAME = ".story_audiobook_trash"
 _SAFE_SEGMENT_RE = re.compile(r"^[^/\\\x00]+$")
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _REPARSE_POINT_ATTR = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+_MODEL_STAT_IGNORED_DIRS = frozenset({"__pycache__", ".git"})
+
+
+@dataclass(frozen=True)
+class _TtsCatalogSnapshot:
+    identity: str
+    engine: str
+    catalog_loaded: bool
+    base_voice_ids: frozenset[str]
+    emotion_voices: dict[tuple[str, str], str]
+    voice_revisions: dict[str, str]
+
+
+def _model_dir_stat_signature(config: TtsConfig) -> tuple[tuple[str, int, int, int], ...]:
+    """Lightweight stat-only directory snapshot of model files (never opens or hashes weights)."""
+    entries: list[tuple[str, int, int, int]] = []
+    for root, dirnames, filenames in os.walk(config.model):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _MODEL_STAT_IGNORED_DIRS
+            and not (config.engine == "omnivoice" and d == ".cache")
+        )
+        root_path = Path(root)
+        for name in sorted(filenames):
+            if name.endswith(".tmp"):
+                continue
+            full = root_path / name
+            try:
+                st = full.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            rel = full.relative_to(config.model).as_posix()
+            entries.append((rel, int(st.st_size), int(st.st_mtime_ns), int(st.st_ino)))
+    entries.sort(key=lambda item: item[0])
+    return tuple(entries)
+
+
+def _file_stat_signature(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (int(st.st_size), int(st.st_mtime_ns), int(st.st_ino))
 
 
 def _canonical_project_key(path: Path) -> str:
@@ -1102,6 +1163,11 @@ class WebService:
         self._active_readers: dict[str, int] = {}
         self._readers_drained = threading.Condition(self._lock)
         self._active_trash_paths: set[str] = set()
+        self._model_identity_cache: dict[tuple[str, str, tuple[tuple[str, int, int, int], ...]], str] = {}
+        self._voice_catalog_hint_cache: dict[
+            tuple[str, str, tuple[tuple[str, int, int, int], ...], tuple[int, int, int] | None],
+            tuple[bool, frozenset[str]],
+        ] = {}
         self._delete_drain_timeout_seconds = max(0.05, float(delete_drain_timeout))
         self.cleanup_pending_deletions()
 
@@ -1514,6 +1580,7 @@ class WebService:
                     project_info = {
                         "id": project_id,
                         "title": project_library.project_display_title(project),
+                        "active_run_number": self._project_bound_run_number(project),
                         "ai_source": eff.ai_source,
                         "consent_granted": bool(cfg is not None and project.has_consent(cfg.base_url)),
                         "consent_endpoint": cfg.base_url if cfg is not None else "",
@@ -1595,6 +1662,7 @@ class WebService:
                 status=400,
                 code="missing_project_id",
             )
+        expected_run = parse_optional_expected_run(payload)
         also_save_global = payload.get("also_save_global") is True
 
         raw_ai = payload.get("ai")
@@ -1640,32 +1708,40 @@ class WebService:
         consent_required_for_project = False
         machine_updates: dict[str, str] = {}
 
-        if validated_ai is not None and scope == "project":
+        if scope == "project" and (validated_ai is not None or expected_run is not None):
             assert project_id is not None
             root = self._resolve_project_root(project_id)
             with self._exclusive_write(project_id):
                 project = self._open_writable_project(root)
                 try:
-                    if validated_ai.base_url:
-                        try:
-                            if validated_ai.clear_api_key:
-                                self._set_secret(validated_ai.base_url, "")
-                            elif validated_ai.api_key:
-                                self._set_secret(validated_ai.base_url, validated_ai.api_key)
-                        except (ValueError, ChatError) as exc:
-                            raise WebServiceError(
-                                t("Không lưu được khóa API vào Windows Credential Manager: {detail}", detail=exc),
-                                status=500,
-                                code="credential_error",
-                            ) from exc
-                    for key, value in validated_ai.to_settings_dict().items():
-                        project.set_setting(key, value)
-                    consent_required_for_project = bool(
-                        validated_ai.base_url and not project.has_consent(validated_ai.base_url)
-                    )
+                    if expected_run is not None:
+                        _assert_expected_run(project, expected_run)
+                    if validated_ai is not None:
+                        ai_settings = validated_ai.to_settings_dict()
+                        with project.script_transaction():
+                            for key, value in ai_settings.items():
+                                project.set_setting(key, value)
+                            if validated_ai.base_url:
+                                try:
+                                    if validated_ai.clear_api_key:
+                                        self._set_secret(validated_ai.base_url, "")
+                                    elif validated_ai.api_key:
+                                        self._set_secret(validated_ai.base_url, validated_ai.api_key)
+                                except (ValueError, ChatError) as exc:
+                                    raise WebServiceError(
+                                        t(
+                                            "Không lưu được khóa API vào Windows Credential Manager: {detail}",
+                                            detail=exc,
+                                        ),
+                                        status=500,
+                                        code="credential_error",
+                                    ) from exc
+                        consent_required_for_project = bool(
+                            validated_ai.base_url and not project.has_consent(validated_ai.base_url)
+                        )
                 finally:
                     project.close()
-            if also_save_global:
+            if validated_ai is not None and also_save_global:
                 for key, value in validated_ai.to_settings_dict().items():
                     machine_updates[f"quick/{key}"] = value
         elif validated_ai is not None:
@@ -1891,17 +1967,10 @@ class WebService:
             profile = resolve_engine_tts_profile(
                 self.machine, self._installed_tts_fn, target_engine
             )
-        python_str = profile.get("python", "").strip()
-        model_str = profile.get("model", "").strip()
-        device = profile.get("device", "cpu").strip() or "cpu"
-        hf_cache_str = profile.get("hf_cache", "").strip()
-        return TtsConfig(
-            engine=target_engine,
-            python=Path(python_str or "."),
-            model=Path(model_str or "."),
-            device=device,
-            hf_cache=Path(hf_cache_str) if target_engine == "vieneu" and hf_cache_str else None,
-            voice_dir=self.omni_voice_dir if target_engine == "omnivoice" else None,
+        return build_tts_config_from_profile(
+            target_engine,
+            profile,
+            omni_voice_dir=self.omni_voice_dir,
         )
 
     def discover_engine_voices(
@@ -2393,6 +2462,15 @@ class WebService:
             profile = resolve_engine_tts_profile(
                 self.machine, self._installed_tts_fn, target_engine
             )
+            verified_sig = str(self.machine.value("readiness/tts_verified", "") or "").strip()
+        profile_sig = tts_signature(
+            target_engine,
+            profile.get("python", ""),
+            profile.get("model", ""),
+            profile.get("device", "cpu"),
+            profile.get("hf_cache", ""),
+        )
+        probed_verified = bool(verified_sig and verified_sig == profile_sig)
         try:
             desc = self._describe_tts_install(
                 target_engine,
@@ -2419,11 +2497,23 @@ class WebService:
                 return job.to_dict()
             if not desc["needed"]:
                 ready_from_job = job is not None and job.state == "ready"
-                ready_msg = (
-                    localize_tts_install_reason(desc["reason"])
-                    or (job.localized_message() if ready_from_job and job is not None and job.message else "")
-                    or t("Bộ đọc {engine} đã sẵn sàng trên máy.", engine=target_engine)
-                )
+                is_probed = ready_from_job or probed_verified
+                raw_reason = desc["reason"]
+                if is_probed and "chưa kiểm tra nạp" in raw_reason.lower():
+                    ready_msg = (
+                        (job.localized_message() if ready_from_job and job is not None and job.message else "")
+                        or t("Bộ đọc {engine} đã kiểm tra hoạt động và sẵn sàng trên máy.", engine=target_engine)
+                    )
+                else:
+                    ready_msg = (
+                        localize_tts_install_reason(raw_reason)
+                        or (job.localized_message() if ready_from_job and job is not None and job.message else "")
+                        or (
+                            t("Bộ đọc {engine} đã kiểm tra hoạt động và sẵn sàng trên máy.", engine=target_engine)
+                            if is_probed
+                            else t("Đã tìm thấy bộ đọc {engine} trên máy; chưa kiểm tra nạp trực tiếp.", engine=target_engine)
+                        )
+                    )
                 return {
                     "engine": target_engine,
                     "state": "ready",
@@ -2591,7 +2681,7 @@ class WebService:
                 ) from exc
 
             lock_path = self.tts_runtime_dir / f".web-install-{target_engine}.lock"
-            file_lock = _acquire_tts_install_lock(lock_path)
+            file_lock: BinaryIO | None = _acquire_tts_install_lock(lock_path)
             try:
                 with self._lock:
                     if self._closed:
@@ -2841,6 +2931,7 @@ class WebService:
                     current_audio_count = 0
                     target_lang = TARGET
                     schema_warning = ""
+                    persisted_job: dict[str, Any] | None = None
                     try:
                         with self._readonly_project(project_id, root) as project:
                             target_lang = project.setting("target_language", TARGET) or TARGET
@@ -2852,6 +2943,16 @@ class WebService:
                                 for ch in chapters
                                 if project.audio_current_path(ch.id, target_lang) is not None
                             )
+                            with self._lock:
+                                has_live_job = project_id in self._jobs
+                            if not has_live_job:
+                                active_run_number = self._project_bound_run_number(project)
+                                persisted_job = self._resolve_persisted_job_dict(
+                                    project_id,
+                                    root,
+                                    project,
+                                    active_run_number=active_run_number,
+                                )
                     except (OSError, sqlite3.Error, ValueError):
                         schema_warning = t("Dự án có cấu trúc cũ hoặc chưa hoàn chỉnh.")
             except WebServiceError as exc:
@@ -2861,9 +2962,18 @@ class WebService:
 
             with self._lock:
                 job = self._jobs.get(project_id)
-                job_status = job.status if job is not None else "idle"
-                job_active = job.active if job is not None else False
-                job_message = job.localized_message() if job is not None else ""
+                if job is not None:
+                    job_status = job.status
+                    job_active = job.active
+                    job_message = job.localized_message()
+                elif persisted_job is not None:
+                    job_status = str(persisted_job["status"])
+                    job_active = bool(persisted_job["active"])
+                    job_message = str(persisted_job.get("message", ""))
+                else:
+                    job_status = "idle"
+                    job_active = False
+                    job_message = ""
 
             items.append(
                 {
@@ -2930,30 +3040,42 @@ class WebService:
         chapters: list[Chapter],
         volume_id: int | None,
         target_lang: str,
+        *,
+        expected_fingerprints: Mapping[int, str | None] | None = None,
+        _fingerprints_supplied: bool = False,
     ) -> Path | None:
         scoped = included_chapters(chapters, volume_id)
         if not scoped:
             return None
         volumes = project.volumes()
+        scoped_ids = [ch.id for ch in scoped]
+        eff_fps = (
+            expected_fingerprints
+            if _fingerprints_supplied or expected_fingerprints is not None
+            else self._compute_expected_audio_fingerprints(
+                project,
+                scoped,
+                target_lang,
+                self._read_tts_catalog_snapshot(target_lang),
+            )
+        )
 
         def _resolve_for_scope(scope: str) -> Path | None:
-            first_export = project.audio_export_path(
-                scoped[0].id, target_lang, current=True, scope=scope
+            resolved = project.scope_audio_export_path(
+                target_lang,
+                scope,
+                current=True,
+                chapters=scoped_ids,
+                expected_fingerprints=eff_fps,
             )
-            if first_export is None or not first_export.is_file():
-                return None
-            if not all(
-                project.audio_export_path(ch.id, target_lang, current=True, scope=scope)
-                == first_export
-                for ch in scoped
-            ):
+            if resolved is None or not resolved.is_file():
                 return None
             try:
-                if first_export.stat().st_size <= 0:
+                if resolved.stat().st_size <= 0:
                     return None
             except OSError:
                 return None
-            return _ensure_within(project.root, first_export)
+            return _ensure_within(project.root, resolved)
 
         if volume_id is None:
             direct = _resolve_for_scope("all")
@@ -2970,24 +3092,144 @@ class WebService:
             return _resolve_for_scope("all")
         return None
 
-    def _read_tts_catalog_hint(self, target_lang: str) -> tuple[str, bool, set[str]]:
-        """Read-only TTS model identity and cached base voice IDs without spawning TTS subprocesses."""
+    def _cached_model_identity(
+        self,
+        tts_cfg: TtsConfig,
+        *,
+        model_stat_sig: tuple[tuple[str, int, int, int], ...] | None = None,
+    ) -> str:
+        sig = model_stat_sig if model_stat_sig is not None else _model_dir_stat_signature(tts_cfg)
+        cache_key = (tts_cfg.engine, str(tts_cfg.model), sig)
+        with self._lock:
+            cached = self._model_identity_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        identity = model_identity(tts_cfg)
+        with self._lock:
+            if len(self._model_identity_cache) >= 16:
+                self._model_identity_cache.pop(next(iter(self._model_identity_cache)), None)
+            self._model_identity_cache[cache_key] = identity
+        return identity
+
+    def _read_tts_catalog_snapshot(self, target_lang: str) -> _TtsCatalogSnapshot:
+        """Read-only TTS model identity and voice metadata without hashing weights or spawning TTS on every poll."""
         try:
             tts_cfg = resolve_tts_config(
                 self.machine,
                 self._installed_tts_fn,
                 omni_voice_dir=self.omni_voice_dir,
             )
-            identity = model_identity(tts_cfg)
+            model_stat_sig = _model_dir_stat_signature(tts_cfg)
+            identity = self._cached_model_identity(tts_cfg, model_stat_sig=model_stat_sig)
         except (ValueError, OSError):
-            return "", False, set()
+            return _TtsCatalogSnapshot("", "", False, frozenset(), {}, {})
+
+        if tts_cfg.engine == "omnivoice":
+            try:
+                entries = discover_voice_catalog(
+                    "omnivoice",
+                    voice_dir=tts_cfg.voice_dir,
+                    language=target_lang,
+                )
+            except (ValueError, OSError):
+                entries = None
+            if entries is None:
+                return _TtsCatalogSnapshot(identity, tts_cfg.engine, False, frozenset(), {}, {})
+            return _TtsCatalogSnapshot(
+                identity=identity,
+                engine=tts_cfg.engine,
+                catalog_loaded=True,
+                base_voice_ids=frozenset(v.id for v in entries if not v.base_voice_id and not v.emotion),
+                emotion_voices=Runner.emotion_voices(entries),
+                voice_revisions=Runner.voice_revisions(entries),
+            )
+
+        cache_sig = _file_stat_signature(self.voice_cache_path)
+        hint_key = (identity, target_lang, model_stat_sig, cache_sig)
+        with self._lock:
+            cached_hint = self._voice_catalog_hint_cache.get(hint_key)
+        if cached_hint is not None:
+            loaded, base_ids = cached_hint
+            return _TtsCatalogSnapshot(identity, tts_cfg.engine, loaded, base_ids, {}, {})
+
         try:
             cached = fast_voice_catalog(tts_cfg, target_lang, cache_path=self.voice_cache_path)
         except (ValueError, OSError):
             cached = None
         if cached is None:
-            return identity, False, set()
-        return identity, True, {v.id for v in cached if not v.base_voice_id and not v.emotion}
+            result = (False, frozenset[str]())
+        else:
+            result = (True, frozenset(v.id for v in cached if not v.base_voice_id and not v.emotion))
+        with self._lock:
+            if len(self._voice_catalog_hint_cache) >= 16:
+                self._voice_catalog_hint_cache.pop(next(iter(self._voice_catalog_hint_cache)), None)
+            self._voice_catalog_hint_cache[hint_key] = result
+        return _TtsCatalogSnapshot(identity, tts_cfg.engine, result[0], result[1], {}, {})
+
+    def _compute_expected_audio_fingerprints(
+        self,
+        project: Project,
+        chapters: Sequence[Chapter],
+        target_lang: str,
+        snapshot: _TtsCatalogSnapshot,
+    ) -> dict[int, str | None] | None:
+        """Compute authoritative expected audio fingerprints for current=1 recipe-backed chapters.
+
+        Returns None when TTS configuration is unavailable (preserving legacy playable archives).
+        """
+        if not snapshot.identity:
+            return None
+        if not chapters:
+            return {}
+        chapter_ids = [c.id for c in chapters]
+        audio_rows: dict[int, str] = {}
+        for offset in range(0, len(chapter_ids), 900):
+            chunk = chapter_ids[offset:offset + 900]
+            placeholders = ",".join("?" * len(chunk))
+            for cid, fp in project.db.execute(
+                f"SELECT chapter, fingerprint FROM audio WHERE version=? AND current=1 AND chapter IN ({placeholders})",
+                (target_lang, *chunk),
+            ).fetchall():
+                audio_rows[int(cid)] = str(fp or "")
+        if not audio_rows:
+            return {}
+        assignments = project.voice_assignments(target_lang, snapshot.engine)
+        voices_arg: set[str] | None = set(snapshot.base_voice_ids) if snapshot.catalog_loaded else None
+        emotions_arg = snapshot.emotion_voices if snapshot.engine == "omnivoice" else None
+        revisions_arg = snapshot.voice_revisions if snapshot.engine == "omnivoice" else None
+        reading_lang = _language_for_role(target_lang, project.setting("source_language", "en") or "en")
+        expected: dict[int, str | None] = {}
+        for ch in chapters:
+            stored_fp = audio_rows.get(ch.id)
+            if not stored_fp or not is_recipe_fingerprint(stored_fp):
+                continue
+            expected[ch.id] = expected_chapter_audio_fingerprint(
+                project,
+                ch,
+                target_lang,
+                snapshot.identity,
+                reading_lang,
+                voices_arg,
+                emotion_voices=emotions_arg,
+                voice_revisions=revisions_arg,
+                assignments=assignments,
+            )
+        return expected
+
+    def _expected_chapter_audio_fingerprint(
+        self,
+        project: Project,
+        chapter: Chapter,
+        target_lang: str,
+    ) -> dict[int, str | None] | None:
+        """Compute recipe expectation map for a single chapter (None when TTS config is unavailable)."""
+        snapshot = self._read_tts_catalog_snapshot(target_lang)
+        return self._compute_expected_audio_fingerprints(project, [chapter], target_lang, snapshot)
+
+    def _read_tts_catalog_hint(self, target_lang: str) -> tuple[str, bool, set[str]]:
+        """Read-only TTS model identity and cached base voice IDs without spawning TTS subprocesses."""
+        snapshot = self._read_tts_catalog_snapshot(target_lang)
+        return snapshot.identity, snapshot.catalog_loaded, set(snapshot.base_voice_ids)
 
     @staticmethod
     def _make_audio_revision(
@@ -2998,6 +3240,113 @@ class WebService:
     ) -> str:
         raw = f"{active_run_number}:{file_size}:{file_mtime_ns}:{fingerprint}".encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:24]
+
+    @staticmethod
+    def _is_project_externally_locked(root: Path) -> bool:
+        """Non-mutating check for whether another open handle currently holds .project.lock."""
+        lock_path = root / ".project.lock"
+        if _is_reparse_or_symlink(lock_path) or not lock_path.is_file():
+            return False
+        try:
+            resolved_lock = lock_path.resolve()
+            resolved_root = root.resolve()
+            if resolved_lock.parent != resolved_root or resolved_lock.name != ".project.lock":
+                return False
+            handle = lock_path.open("rb")
+        except OSError:
+            return False
+        with handle:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    try:
+                        return False
+                    finally:
+                        try:
+                            handle.seek(0)
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                        except OSError:
+                            pass
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        return False
+                    finally:
+                        try:
+                            fcntl.flock(handle, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+            except OSError as exc:
+                if sys.platform == "win32":
+                    return exc.errno in {errno.EACCES, errno.EDEADLK, errno.EAGAIN} or isinstance(
+                        exc, (PermissionError, BlockingIOError)
+                    )
+                return exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES} or isinstance(
+                    exc, BlockingIOError
+                )
+
+    def _resolve_persisted_job_dict(
+        self,
+        project_id: str,
+        root: Path,
+        project: Project,
+        *,
+        active_run_number: int,
+    ) -> dict[str, Any]:
+        """Resolve read-only studio_job state consistently without mutating disk or racing active locks."""
+        with self._lock:
+            live_job = self._jobs.get(project_id)
+            if live_job is not None:
+                return live_job.to_dict()
+        persisted: dict[str, Any] | None = None
+        try:
+            persisted = project.get_studio_job()
+        except (OSError, sqlite3.Error, ValueError):
+            persisted = None
+        if persisted is None:
+            return _ProjectJob(project_id).to_dict()
+
+        raw_state = str(persisted.get("state") or "idle").strip().lower() or "idle"
+        effective_state = raw_state
+        if raw_state in {"running", "pausing"}:
+            with self._lock:
+                live_job = self._jobs.get(project_id)
+                if live_job is not None:
+                    return live_job.to_dict()
+            if not self._is_project_externally_locked(root):
+                effective_state = "paused"
+
+        raw_intent: Any = persisted.get("intent")
+        intent: dict[str, Any] = dict(raw_intent) if is_dict(raw_intent) else {}
+        empty_chapters: list[int] = []
+        empty_logs: list[dict[str, str]] = []
+        return {
+            "job_id": persisted["job_id"],
+            "status": effective_state,
+            "active": False,
+            "mode": str(intent.get("mode", "")),
+            "phase": persisted["current_phase"] or None,
+            "rerun": bool(intent.get("rerun", False)),
+            "volume_id": intent.get("volume_id"),
+            "chapter_id": intent.get("chapter_id"),
+            "run_number": active_run_number,
+            "voice_strategy": str(intent.get("voice_strategy", "ai")),
+            "progress_done": 0,
+            "progress_total": 0,
+            "changed_chapter_ids": empty_chapters,
+            "message": "",
+            "error": "",
+            "recovery_hint": "",
+            "uncertain": effective_state == "uncertain",
+            "started_at": None,
+            "updated_at": persisted["updated_at"],
+            "recent_logs": empty_logs,
+        }
 
     def get_project_job(
         self,
@@ -3010,59 +3359,48 @@ class WebService:
         root = self._resolve_project_root(project_id)
         try:
             with self._project_read_lease(root):
-                active_run_number = _read_active_run_number(root)
-                if validated_run is not None and active_run_number != validated_run:
-                    raise WebServiceError(
-                        t(
-                            "Tab này đang hiển thị phiên bản #{expected_run_number}, nhưng dự án hiện đang ở phiên bản #{active_run_number}.",
-                            expected_run_number=validated_run,
-                            active_run_number=active_run_number,
-                        ),
-                        status=409,
-                        code="stale_run",
-                        details={
-                            "active_run_number": active_run_number,
-                            "expected_run_number": validated_run,
-                        },
-                    )
                 with self._lock:
                     job = self._jobs.get(project_id)
                     job_dict = job.to_dict() if job is not None else None
-                if job_dict is None:
-                    persisted: dict[str, Any] | None = None
-                    try:
-                        with self._readonly_project(project_id, root) as ro:
-                            persisted = ro.get_studio_job()
-                    except (OSError, sqlite3.Error, ValueError):
-                        persisted = None
-                    if persisted is not None:
-                        raw_intent: Any = persisted.get("intent")
-                        intent: dict[str, Any] = dict(raw_intent) if is_dict(raw_intent) else {}
-                        empty_chapters: list[int] = []
-                        empty_logs: list[dict[str, str]] = []
-                        job_dict = {
-                            "job_id": persisted["job_id"],
-                            "status": persisted["state"],
-                            "active": False,
-                            "mode": str(intent.get("mode", "")),
-                            "phase": persisted["current_phase"] or None,
-                            "volume_id": intent.get("volume_id"),
-                            "chapter_id": intent.get("chapter_id"),
-                            "run_number": active_run_number,
-                            "voice_strategy": str(intent.get("voice_strategy", "ai")),
-                            "progress_done": 0,
-                            "progress_total": 0,
-                            "changed_chapter_ids": empty_chapters,
-                            "message": "",
-                            "error": "",
-                            "recovery_hint": "",
-                            "uncertain": persisted["state"] == "uncertain",
-                            "started_at": None,
-                            "updated_at": persisted["updated_at"],
-                            "recent_logs": empty_logs,
-                        }
-                    else:
-                        job_dict = _ProjectJob(project_id).to_dict()
+                if job_dict is not None:
+                    active_run_number = _read_active_run_number(root)
+                    if validated_run is not None and active_run_number != validated_run:
+                        raise WebServiceError(
+                            t(
+                                "Tab này đang hiển thị phiên bản #{expected_run_number}, nhưng dự án hiện đang ở phiên bản #{active_run_number}.",
+                                expected_run_number=validated_run,
+                                active_run_number=active_run_number,
+                            ),
+                            status=409,
+                            code="stale_run",
+                            details={
+                                "active_run_number": active_run_number,
+                                "expected_run_number": validated_run,
+                            },
+                        )
+                else:
+                    with self._readonly_project(project_id, root) as ro:
+                        active_run_number = self._project_bound_run_number(ro)
+                        if validated_run is not None and active_run_number != validated_run:
+                            raise WebServiceError(
+                                t(
+                                    "Tab này đang hiển thị phiên bản #{expected_run_number}, nhưng dự án hiện đang ở phiên bản #{active_run_number}.",
+                                    expected_run_number=validated_run,
+                                    active_run_number=active_run_number,
+                                ),
+                                status=409,
+                                code="stale_run",
+                                details={
+                                    "active_run_number": active_run_number,
+                                    "expected_run_number": validated_run,
+                                },
+                            )
+                        job_dict = self._resolve_persisted_job_dict(
+                            project_id,
+                            root,
+                            ro,
+                            active_run_number=active_run_number,
+                        )
                 return {
                     "project_id": project_id,
                     "active_run_number": active_run_number,
@@ -3087,8 +3425,8 @@ class WebService:
         root = self._resolve_project_root(project_id)
         try:
             with self._project_read_lease(root):
-                active_run_number = _read_active_run_number(root)
                 with self._readonly_project(project_id, root) as project:
+                    active_run_number = self._project_bound_run_number(project)
                     title = project_library.project_display_title(project)
                     target_lang = project.setting("target_language", TARGET) or TARGET
                     source_lang = project.setting("source_language", "")
@@ -3113,7 +3451,7 @@ class WebService:
 
                     with self._lock:
                         job = self._jobs.get(project_id)
-                        job_dict = job.to_dict() if job is not None else _ProjectJob(project_id).to_dict()
+                        live_job_dict = job.to_dict() if job is not None else None
                         job_active = job.active if job is not None else False
                         (
                             active_phase,
@@ -3126,6 +3464,30 @@ class WebService:
                             volumes_count=len(volumes),
                             all_chapters=all_chapters,
                         )
+                    if live_job_dict is not None:
+                        job_dict = live_job_dict
+                    else:
+                        job_dict = self._resolve_persisted_job_dict(
+                            project_id,
+                            root,
+                            project,
+                            active_run_number=active_run_number,
+                        )
+
+                    tts_snapshot = self._read_tts_catalog_snapshot(target_lang)
+                    tts_identity = tts_snapshot.identity
+                    catalog_loaded = tts_snapshot.catalog_loaded
+                    base_voice_ids = set(tts_snapshot.base_voice_ids)
+                    all_included = included_chapters(all_chapters, None)
+                    expected_audio_fingerprints = self._compute_expected_audio_fingerprints(
+                        project, all_included, target_lang, tts_snapshot
+                    )
+                    all_export_scopes = [str(v.id) for v in volumes] + ["all"]
+                    valid_export_cids = project.valid_export_chapters(
+                        target_lang,
+                        all_export_scopes,
+                        expected_fingerprints=expected_audio_fingerprints,
+                    )
 
                     volume_titles = {v.id: v.title for v in volumes}
                     volume_summaries: list[dict[str, Any]] = []
@@ -3135,7 +3497,14 @@ class WebService:
                         vol_audio = sum(
                             1
                             for c in vol_inc
-                            if project.audio_current_path(c.id, target_lang) is not None
+                            if project.audio_current_path(
+                                c.id,
+                                target_lang,
+                                allow_export=False,
+                                expected_fingerprints=expected_audio_fingerprints,
+                            )
+                            is not None
+                            or c.id in valid_export_cids
                         )
                         volume_summaries.append(
                             {
@@ -3147,32 +3516,82 @@ class WebService:
                             }
                         )
 
+                    merged_run_number = self._project_bound_run_number(project)
                     merged_path = self._resolve_current_merged_audio(
-                        project, all_chapters, selected_volume, target_lang
+                        project,
+                        all_chapters,
+                        selected_volume,
+                        target_lang,
+                        expected_fingerprints=expected_audio_fingerprints,
+                        _fingerprints_supplied=True,
                     )
                     merged_rev = ""
                     if merged_path is not None:
-                        try:
-                            mst = merged_path.stat()
-                            merged_rev = self._make_audio_revision(
-                                active_run_number, mst.st_size, mst.st_mtime_ns, merged_path.name
-                            )
-                        except OSError:
-                            merged_rev = ""
+                        merged_scope = self._merged_scope_for_path(merged_path, selected_volume)
+                        merged_digest = project.merged_export_digest(target_lang, merged_scope)
+                        resolved_merged = self._resolve_verified_audio_revision(
+                            merged_path,
+                            run_number=merged_run_number,
+                            base_fingerprint=merged_path.name,
+                            persisted_digest=merged_digest,
+                        )
+                        if resolved_merged is None:
+                            merged_path = None
+                        else:
+                            _, merged_rev = resolved_merged
                     merged_query = (
                         f"?volume_id={selected_volume}" if selected_volume is not None else "?volume_id=all"
                     )
-                    merged_pin = f"&run={active_run_number}&rev={merged_rev}" if merged_rev else f"&run={active_run_number}"
+                    merged_pin = f"&run={merged_run_number}&rev={merged_rev}"
                     merged_scope_label = (
                         volume_titles.get(selected_volume, t("Tập {volume_id}", volume_id=selected_volume))
                         if selected_volume is not None
                         else t("Toàn bộ truyện")
                     )
-                    all_merged_path = (
-                        self._resolve_current_merged_audio(project, all_chapters, None, target_lang)
-                        if selected_volume is not None and merged_path is None
-                        else (merged_path if selected_volume is None else None)
+                    whole_book_path = (
+                        merged_path
+                        if selected_volume is None
+                        else self._resolve_current_merged_audio(
+                            project,
+                            all_chapters,
+                            None,
+                            target_lang,
+                            expected_fingerprints=expected_audio_fingerprints,
+                            _fingerprints_supplied=True,
+                        )
                     )
+                    whole_book_rev = ""
+                    if whole_book_path is not None:
+                        if selected_volume is None and whole_book_path == merged_path and merged_rev:
+                            whole_book_rev = merged_rev
+                        else:
+                            wb_scope = self._merged_scope_for_path(whole_book_path, None)
+                            wb_digest = project.merged_export_digest(target_lang, wb_scope)
+                            resolved_wb = self._resolve_verified_audio_revision(
+                                whole_book_path,
+                                run_number=merged_run_number,
+                                base_fingerprint=whole_book_path.name,
+                                persisted_digest=wb_digest,
+                            )
+                            if resolved_wb is None:
+                                whole_book_path = None
+                            else:
+                                _, whole_book_rev = resolved_wb
+                    whole_book: dict[str, Any] | None = None
+                    if whole_book_path is not None and whole_book_rev:
+                        whole_book_pin = f"&run={merged_run_number}&rev={whole_book_rev}"
+                        whole_book = {
+                            "filename": whole_book_path.name,
+                            "audio_revision": whole_book_rev,
+                            "stream_url": f"/api/projects/{project_id}/audio/merged?volume_id=all{whole_book_pin}",
+                            "download_url": (
+                                f"/api/projects/{project_id}/audio/merged?volume_id=all&download=1{whole_book_pin}"
+                            ),
+                            "timeline_url": (
+                                f"/api/projects/{project_id}/audio/merged/timeline?volume_id=all{whole_book_pin}"
+                            ),
+                            "scope_label": t("Toàn bộ truyện"),
+                        }
                     merged_audio: dict[str, Any] = {
                         "available": merged_path is not None,
                         "filename": merged_path.name if merged_path is not None else "",
@@ -3193,10 +3612,10 @@ class WebService:
                             else None
                         ),
                         "scope_label": merged_scope_label,
-                        "all_scope_available": all_merged_path is not None,
+                        "all_scope_available": whole_book is not None,
+                        "whole_book": whole_book,
                     }
 
-                    tts_identity, catalog_loaded, base_voice_ids = self._read_tts_catalog_hint(target_lang)
                     chat_cfg = self._chat_config_for(project)
                     plan = evaluate_pipeline_plan(
                         project,
@@ -3215,6 +3634,7 @@ class WebService:
                         merged_audio_available=merged_path is not None,
                         active_phase_skip_if_complete=active_phase_skip_if_complete,
                         busy_message=busy_message,
+                        expected_audio_fingerprints=expected_audio_fingerprints,
                     )
 
                     uncertain_by_chapter: dict[int, dict[str, Any]] = {}
@@ -3253,40 +3673,45 @@ class WebService:
                             translation_state = "none"
 
                         chapter_audio_path = (
-                            project.audio_current_path(ch.id, target_lang, allow_export=False)
+                            project.audio_current_path(
+                                ch.id,
+                                target_lang,
+                                allow_export=False,
+                                expected_fingerprints=expected_audio_fingerprints,
+                            )
                             if included
                             else None
                         )
-                        any_current_path = (
-                            chapter_audio_path
-                            if chapter_audio_path is not None
-                            else (
-                                project.audio_current_path(ch.id, target_lang, allow_export=True)
-                                if included
-                                else None
-                            )
+                        has_any_current = bool(
+                            included and (chapter_audio_path is not None or ch.id in valid_export_cids)
                         )
-                        merged_only = included and chapter_audio_path is None and any_current_path is not None
+                        merged_only = included and chapter_audio_path is None and has_any_current
                         own_path = project.audio_path(ch.id, target_lang)
                         stale_audio = (
                             included
-                            and any_current_path is None
+                            and not has_any_current
                             and own_path.is_file()
                             and own_path.stat().st_size > 0
                         )
                         audio_rev = ""
                         duration_ms: int | None = None
                         if chapter_audio_path is not None:
-                            try:
-                                cst = chapter_audio_path.stat()
-                                audio_row = project.db.execute(
-                                    "SELECT fingerprint FROM audio WHERE chapter=? AND version=?",
-                                    (ch.id, target_lang),
-                                ).fetchone()
-                                audio_fp = str(audio_row[0]) if audio_row else ""
-                                audio_rev = self._make_audio_revision(
-                                    active_run_number, cst.st_size, cst.st_mtime_ns, audio_fp
-                                )
+                            audio_row = project.db.execute(
+                                "SELECT fingerprint FROM audio WHERE chapter=? AND version=?",
+                                (ch.id, target_lang),
+                            ).fetchone()
+                            audio_fp = str(audio_row[0]) if audio_row else ""
+                            ch_digest = project.chapter_audio_digest(ch.id, target_lang)
+                            resolved_ch = self._resolve_verified_audio_revision(
+                                chapter_audio_path,
+                                run_number=merged_run_number,
+                                base_fingerprint=audio_fp,
+                                persisted_digest=ch_digest,
+                            )
+                            if resolved_ch is None:
+                                chapter_audio_path = None
+                            else:
+                                cst, audio_rev = resolved_ch
                                 idx_row = project.get_chapter_audio_index(ch.id, target_lang)
                                 if (
                                     idx_row is not None
@@ -3296,15 +3721,13 @@ class WebService:
                                     and idx_row["sample_rate"] > 0
                                 ):
                                     duration_ms = int(round(idx_row["frame_count"] * 1000 / idx_row["sample_rate"]))
-                            except OSError:
-                                audio_rev = ""
 
                         if included:
                             if plan.chapter_analyzed.get(ch.id, False):
                                 analyzed_chapter_count += 1
                             if plan.chapter_translated.get(ch.id, False):
                                 translated_chapter_count += 1
-                            if any_current_path is not None:
+                            if has_any_current:
                                 current_audio_count += 1
                             if chapter_audio_path is not None:
                                 chapter_audio_count += 1
@@ -3332,7 +3755,7 @@ class WebService:
                                 "kind": u_item["kind"],
                             }
 
-                        pin = f"run={active_run_number}&rev={audio_rev}" if audio_rev else f"run={active_run_number}"
+                        pin = f"run={merged_run_number}&rev={audio_rev}" if audio_rev else f"run={merged_run_number}"
                         audio_url = (
                             f"/api/projects/{project_id}/chapters/{ch.id}/audio?{pin}"
                             if chapter_audio_path is not None
@@ -3523,9 +3946,12 @@ class WebService:
         project_id: str,
         original_filename: str,
         temp_path: Path,
+        *,
+        expected_run_number: int | None = None,
     ) -> dict[str, Any]:
         """Append a new EPUB/PDF volume to an existing local project."""
         sanitize_upload_filename(original_filename)
+        validated_run = _validate_optional_expected_run(expected_run_number)
         root = self._resolve_project_root(project_id)
         try:
             if temp_path.suffix.lower() == ".epub":
@@ -3542,6 +3968,8 @@ class WebService:
         with self._exclusive_write(project_id):
             project = self._open_writable_project(root)
             try:
+                if validated_run is not None:
+                    _assert_expected_run(project, validated_run)
                 first = not project.volumes()
                 volume_id = project.append_volume(
                     temp_path,
@@ -3550,20 +3978,23 @@ class WebService:
                 )
                 if first:
                     defaults = MachineDefaults(self.machine)
-                    for key, value in defaults.quick_initial_settings().items():
-                        if value and not project.setting(key):
-                            project.set_setting(key, value)
-                    if raw_source and not project.setting("source_language"):
-                        try:
-                            code = language_code(raw_source)
-                        except ValueError:
-                            pass
-                        else:
-                            project.set_setting("source_language", code)
-                    if not project.setting("target_language"):
-                        project.set_setting("target_language", TARGET)
-                    if project.setting("target_language") == TARGET:
-                        project.set_setting("quick_import_state", "ready")
+                    with project.script_transaction():
+                        for key, value in defaults.quick_initial_settings().items():
+                            if value and not project.setting(key):
+                                project.set_setting(key, value)
+                        if raw_source and not project.setting("source_language"):
+                            try:
+                                code = language_code(raw_source)
+                            except ValueError:
+                                pass
+                            else:
+                                project.set_setting("source_language", code)
+                        if not project.setting("target_language"):
+                            project.set_setting("target_language", TARGET)
+                        if project.setting("target_language") == TARGET:
+                            project.set_setting("quick_import_state", "ready")
+            except WebServiceError:
+                raise
             except (ValueError, sqlite3.Error, OSError) as exc:
                 raise WebServiceError(
                     localize_known_core_error(str(exc)),
@@ -3973,8 +4404,21 @@ class WebService:
                 which_fn=self._which_fn,
             )
             cur_cfg = self._chat_config_for(owner)
-            tts_identity, catalog_loaded, base_voice_ids = self._read_tts_catalog_hint(target_lang)
-            merged_path = self._resolve_current_merged_audio(owner, all_chapters, volume_id, target_lang)
+            tts_snapshot = self._read_tts_catalog_snapshot(target_lang)
+            tts_identity = tts_snapshot.identity
+            catalog_loaded = tts_snapshot.catalog_loaded
+            base_voice_ids = set(tts_snapshot.base_voice_ids)
+            expected_audio_fingerprints = self._compute_expected_audio_fingerprints(
+                owner, scoped, target_lang, tts_snapshot
+            )
+            merged_path = self._resolve_current_merged_audio(
+                owner,
+                all_chapters,
+                volume_id,
+                target_lang,
+                expected_fingerprints=expected_audio_fingerprints,
+                _fingerprints_supplied=True,
+            )
 
             plan = evaluate_pipeline_plan(
                 owner,
@@ -3992,6 +4436,7 @@ class WebService:
                 catalog_base_voice_ids=base_voice_ids,
                 merged_audio_available=merged_path is not None,
                 voice_strategy=clean_strategy,
+                expected_audio_fingerprints=expected_audio_fingerprints,
             )
 
             if clean_scope_rev is not None and plan.scope_revision != clean_scope_rev:
@@ -4219,9 +4664,9 @@ class WebService:
                 ]
             retry_work_keys: set[tuple[int, str, str, int]] = set()
             allow_voice_retry = False
+            ep_str = cur_cfg.base_url if cur_cfg is not None else ""
+            model_str = cur_cfg.model if cur_cfg is not None else ""
             if relevant_uncertain:
-                ep_str = cur_cfg.base_url if cur_cfg is not None else ""
-                model_str = cur_cfg.model if cur_cfg is not None else ""
                 if clean_retry_token is None:
                     token_str = self._issue_uncertain_token(
                         project_id=project_id,
@@ -4260,9 +4705,20 @@ class WebService:
                     items=relevant_uncertain,
                 )
             elif clean_retry_token is not None:
-                with self._lock:
-                    self._uncertain_tokens.pop(clean_retry_token, None)
-                    self._invalidate_project_uncertain_tokens_locked(project_id)
+                self._consume_uncertain_token(
+                    clean_retry_token,
+                    project_id=project_id,
+                    active_run_number=active_run_number,
+                    scope_revision=plan.scope_revision,
+                    endpoint=ep_str,
+                    model=model_str,
+                    items=[],
+                )
+                raise WebServiceError(
+                    t("Mã xác nhận gửi lại (retry_token) không hợp lệ, đã được sử dụng hoặc đã hết hạn."),
+                    status=409,
+                    code="invalid_retry_token",
+                )
 
             setup_blocker = missing_setup_info(
                 readiness_report,
@@ -4989,7 +5445,18 @@ class WebService:
                         pass
             raise exc
 
-        shutil.rmtree(staged_path, onexc=_on_exc)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(staged_path, onexc=_on_exc)
+        else:
+
+            def _on_error(
+                func: Callable[[str], Any],
+                path_str: str,
+                exc_info: tuple[Any, BaseException, Any],
+            ) -> None:
+                _on_exc(func, path_str, exc_info[1])
+
+            shutil.rmtree(staged_path, onerror=_on_error)
 
     def cleanup_pending_deletions(self) -> int:
         """Best-effort cleanup of previously detached project trees left in hidden staging."""
@@ -5205,48 +5672,501 @@ class WebService:
     # Audio resolution (strictly current MP3 inside project root)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _project_bound_run_number(project: Project) -> int:
+        root = project.root.resolve()
+        out = project.output_root.resolve()
+        if out == root:
+            return 1
+        runs_dir = root / ".project-runs"
+        if out.parent == runs_dir and out.name.startswith("run-"):
+            suffix = out.name[4:]
+            if suffix.isascii() and suffix.isdigit() and int(suffix) >= 2:
+                return int(suffix)
+        raise ValueError("Không xác định được phiên bản dự án từ thư mục đầu ra.")
+
+    @staticmethod
+    def _validate_optional_audio_revision(raw_rev: object) -> str | None:
+        if raw_rev is None:
+            return None
+        if not isinstance(raw_rev, str):
+            raise WebServiceError(
+                t("Mã phiên bản dữ liệu ({key}) không hợp lệ.", key="rev"),
+                status=400,
+                code="invalid_revision",
+            )
+        cleaned = raw_rev.strip()
+        if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+            raise WebServiceError(
+                t("Mã phiên bản dữ liệu ({key}) không hợp lệ.", key="rev"),
+                status=400,
+                code="invalid_revision",
+            )
+        return cleaned
+
+    @staticmethod
+    def _stale_audio_run_error(
+        *,
+        expected_run_number: int,
+        active_run_number: int,
+        resource: str,
+        extra_details: dict[str, Any] | None = None,
+    ) -> WebServiceError:
+        details: dict[str, Any] = {
+            "resource": resource,
+            "active_run_number": active_run_number,
+            "expected_run_number": expected_run_number,
+        }
+        if extra_details:
+            details.update(extra_details)
+        return WebServiceError(
+            t(
+                "Dữ liệu đang xem thuộc phiên bản #{expected_run_number}, nhưng dự án hiện ở phiên bản #{active_run_number}.",
+                expected_run_number=expected_run_number,
+                active_run_number=active_run_number,
+            ),
+            status=409,
+            code="stale_run",
+            details=details,
+        )
+
+    @staticmethod
+    def _stale_audio_revision_error(
+        *,
+        expected_revision: str,
+        current_revision: str,
+        active_run_number: int,
+        resource: str,
+        extra_details: dict[str, Any] | None = None,
+    ) -> WebServiceError:
+        details: dict[str, Any] = {
+            "resource": resource,
+            "active_run_number": active_run_number,
+            "current_revision": current_revision,
+            "expected_revision": expected_revision,
+        }
+        if extra_details:
+            details.update(extra_details)
+        return WebServiceError(
+            t("Tệp âm thanh đã thay đổi so với phiên bản đang hiển thị. Hãy tải lại dự án để đồng bộ."),
+            status=409,
+            code="stale_revision",
+            details=details,
+        )
+
+    @staticmethod
+    def _validate_media_pins(
+        expected_run_number: int | None,
+        expected_audio_revision: object,
+    ) -> tuple[int | None, str | None]:
+        return (
+            _validate_optional_expected_run(expected_run_number),
+            WebService._validate_optional_audio_revision(expected_audio_revision),
+        )
+
+    @staticmethod
+    def _ensure_media_path_within(project: Project, candidate: Path) -> Path:
+        if _is_reparse_or_symlink(candidate):
+            raise WebServiceError(
+                t("Đường dẫn tài nguyên nằm ngoài thư mục dự án."),
+                status=403,
+                code="forbidden_path",
+            )
+        safe_path = _ensure_within(project.output_root, candidate)
+        return _ensure_within(project.root, safe_path)
+
+    @classmethod
+    def _assert_media_active_run(
+        cls,
+        root: Path,
+        *,
+        expected_run_number: int | None,
+        resource: str,
+        extra_details: dict[str, Any] | None = None,
+    ) -> int:
+        active_run_number = _read_active_run_number(root)
+        if expected_run_number is not None and active_run_number != expected_run_number:
+            raise cls._stale_audio_run_error(
+                expected_run_number=expected_run_number,
+                active_run_number=active_run_number,
+                resource=resource,
+                extra_details=extra_details,
+            )
+        return active_run_number
+
+    @classmethod
+    def _assert_project_bound_run(
+        cls,
+        root: Path,
+        project: Project,
+        *,
+        active_run_number: int,
+        expected_run_number: int | None,
+        resource: str,
+        extra_details: dict[str, Any] | None = None,
+    ) -> int:
+        project_run_number = cls._project_bound_run_number(project)
+        if expected_run_number is not None and project_run_number != expected_run_number:
+            raise cls._stale_audio_run_error(
+                expected_run_number=expected_run_number,
+                active_run_number=project_run_number,
+                resource=resource,
+                extra_details=extra_details,
+            )
+        if project_run_number != active_run_number:
+            current_run = _read_active_run_number(root)
+            raise cls._stale_audio_run_error(
+                expected_run_number=active_run_number,
+                active_run_number=current_run,
+                resource=resource,
+                extra_details=extra_details,
+            )
+        return project_run_number
+
+    @staticmethod
+    def _merged_scope_for_path(path: Path, volume_id: int | None) -> str:
+        name = path.name
+        if name == "toan-bo.mp3":
+            return "all"
+        if name.startswith("tap-") and name.endswith(".mp3"):
+            digits = name[4:-4]
+            if digits.isascii() and digits.isdigit() and int(digits) > 0:
+                return str(int(digits))
+        return "all" if volume_id is None else str(volume_id)
+
+    @staticmethod
+    def _audio_identity_fingerprint(base_fingerprint: str, content_digest: str) -> str:
+        return f"{base_fingerprint}:{content_digest}"
+
+    def _resolve_verified_audio_revision(
+        self,
+        path: Path,
+        *,
+        run_number: int,
+        base_fingerprint: str,
+        persisted_digest: str | None,
+    ) -> tuple[os.stat_result, str] | None:
+        """Compute run+stat+content-digest revision for a current audio file without writing to disk."""
+        if _is_reparse_or_symlink(path):
+            return None
+        if persisted_digest is not None:
+            if not is_valid_sha256(persisted_digest):
+                return None
+            try:
+                st = path.stat()
+            except OSError:
+                return None
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+                return None
+            eff_fp = self._audio_identity_fingerprint(base_fingerprint, persisted_digest)
+            return st, self._make_audio_revision(run_number, st.st_size, st.st_mtime_ns, eff_fp)
+
+        try:
+            with path.open("rb") as handle:
+                st = os.fstat(handle.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+                    return None
+                observed_digest = audio_content_digest(handle)
+        except (OSError, ValueError):
+            return None
+        if not is_valid_sha256(observed_digest):
+            return None
+        eff_fp = self._audio_identity_fingerprint(base_fingerprint, observed_digest)
+        return st, self._make_audio_revision(run_number, st.st_size, st.st_mtime_ns, eff_fp)
+
+    def _verify_opened_audio_unchanged(
+        self,
+        *,
+        root: Path,
+        safe_path: Path,
+        f_stat: os.stat_result,
+        project_run_number: int,
+        fingerprint: str,
+        audio_revision: str,
+        expected_run_number: int | None,
+        expected_audio_revision: str | None,
+        resource: str,
+        extra_details: dict[str, Any] | None = None,
+        handle: BinaryIO | None = None,
+        expected_sha256: str | None = None,
+    ) -> None:
+        current_run = _read_active_run_number(root)
+        if current_run != project_run_number:
+            raise self._stale_audio_run_error(
+                expected_run_number=expected_run_number or project_run_number,
+                active_run_number=current_run,
+                resource=resource,
+                extra_details=extra_details,
+            )
+        if expected_run_number is not None and project_run_number != expected_run_number:
+            raise self._stale_audio_run_error(
+                expected_run_number=expected_run_number,
+                active_run_number=project_run_number,
+                resource=resource,
+                extra_details=extra_details,
+            )
+        try:
+            p_stat = safe_path.stat()
+        except OSError as exc:
+            raise WebServiceError(
+                t("Tệp âm thanh đã thay đổi so với phiên bản đang hiển thị. Hãy tải lại dự án để đồng bộ."),
+                status=409,
+                code="stale_revision",
+                details={
+                    "resource": resource,
+                    "active_run_number": project_run_number,
+                    **(extra_details or {}),
+                },
+            ) from exc
+        if not (
+            os.path.samestat(f_stat, p_stat)
+            and f_stat.st_size == p_stat.st_size
+            and f_stat.st_mtime_ns == p_stat.st_mtime_ns
+            and (sys.platform == "win32" or f_stat.st_ctime_ns == p_stat.st_ctime_ns)
+        ):
+            current_rev = self._make_audio_revision(
+                project_run_number,
+                p_stat.st_size,
+                p_stat.st_mtime_ns,
+                fingerprint,
+            )
+            raise self._stale_audio_revision_error(
+                expected_revision=expected_audio_revision or audio_revision,
+                current_revision=current_rev,
+                active_run_number=project_run_number,
+                resource=resource,
+                extra_details=extra_details,
+            )
+        if handle is not None:
+            try:
+                cur_f_stat = os.fstat(handle.fileno())
+            except OSError as exc:
+                raise self._stale_audio_revision_error(
+                    expected_revision=expected_audio_revision or audio_revision,
+                    current_revision="",
+                    active_run_number=project_run_number,
+                    resource=resource,
+                    extra_details=extra_details,
+                ) from exc
+            if (
+                cur_f_stat.st_size != f_stat.st_size
+                or cur_f_stat.st_mtime_ns != f_stat.st_mtime_ns
+                or cur_f_stat.st_ctime_ns != f_stat.st_ctime_ns
+            ):
+                current_rev = self._make_audio_revision(
+                    project_run_number,
+                    cur_f_stat.st_size,
+                    cur_f_stat.st_mtime_ns,
+                    fingerprint,
+                )
+                raise self._stale_audio_revision_error(
+                    expected_revision=expected_audio_revision or audio_revision,
+                    current_revision=current_rev,
+                    active_run_number=project_run_number,
+                    resource=resource,
+                    extra_details=extra_details,
+                )
+        if expected_sha256 is not None:
+            if handle is None or not matches_audio_digest(handle, expected_sha256):
+                raise self._stale_audio_revision_error(
+                    expected_revision=expected_audio_revision or audio_revision,
+                    current_revision="",
+                    active_run_number=project_run_number,
+                    resource=resource,
+                    extra_details=extra_details,
+                )
+
+    def _open_verified_audio_handle(
+        self,
+        *,
+        root: Path,
+        safe_path: Path,
+        project_run_number: int,
+        fingerprint: str,
+        expected_run_number: int | None,
+        expected_audio_revision: str | None,
+        resource: str,
+        extra_details: dict[str, Any] | None = None,
+        expected_sha256: str | None = None,
+    ) -> tuple[BinaryIO, os.stat_result, str, str]:
+        try:
+            handle: BinaryIO = safe_path.open("rb")
+        except OSError as exc:
+            raise WebServiceError(
+                t("Tệp âm thanh không còn tồn tại trên đĩa."),
+                status=404,
+                code="audio_missing",
+            ) from exc
+
+        try:
+            f_stat = os.fstat(handle.fileno())
+            if not stat.S_ISREG(f_stat.st_mode) or f_stat.st_size <= 0:
+                raise WebServiceError(
+                    t("Tệp âm thanh không còn tồn tại trên đĩa."),
+                    status=404,
+                    code="audio_missing",
+                )
+            if expected_sha256 is not None:
+                effective_digest = expected_sha256
+            else:
+                try:
+                    observed_digest = audio_content_digest(handle)
+                except (OSError, ValueError) as exc:
+                    raise self._stale_audio_revision_error(
+                        expected_revision=expected_audio_revision or "",
+                        current_revision="",
+                        active_run_number=project_run_number,
+                        resource=resource,
+                        extra_details=extra_details,
+                    ) from exc
+                if not is_valid_sha256(observed_digest):
+                    raise self._stale_audio_revision_error(
+                        expected_revision=expected_audio_revision or "",
+                        current_revision="",
+                        active_run_number=project_run_number,
+                        resource=resource,
+                        extra_details=extra_details,
+                    )
+                effective_digest = observed_digest
+
+            effective_fp = self._audio_identity_fingerprint(fingerprint, effective_digest)
+            actual_rev = self._make_audio_revision(
+                project_run_number,
+                f_stat.st_size,
+                f_stat.st_mtime_ns,
+                effective_fp,
+            )
+            self._verify_opened_audio_unchanged(
+                root=root,
+                safe_path=safe_path,
+                f_stat=f_stat,
+                project_run_number=project_run_number,
+                fingerprint=effective_fp,
+                audio_revision=actual_rev,
+                expected_run_number=expected_run_number,
+                expected_audio_revision=expected_audio_revision,
+                resource=resource,
+                extra_details=extra_details,
+                handle=handle,
+                expected_sha256=effective_digest,
+            )
+            if expected_audio_revision is not None and actual_rev != expected_audio_revision:
+                raise self._stale_audio_revision_error(
+                    expected_revision=expected_audio_revision,
+                    current_revision=actual_rev,
+                    active_run_number=project_run_number,
+                    resource=resource,
+                    extra_details=extra_details,
+                )
+            return handle, f_stat, actual_rev, effective_digest
+        except BaseException:
+            handle.close()
+            raise
+
     @contextmanager
     def open_chapter_audio_stream(
         self,
         project_id: str,
         chapter_id: int,
-    ) -> Generator[tuple[Path, str], None, None]:
-        """Resolve chapter MP3 and hold an in-process read lease until streaming finishes."""
+        *,
+        expected_run_number: int | None = None,
+        expected_audio_revision: str | None = None,
+    ) -> Generator[OpenedAudioStream, None, None]:
+        """Resolve and atomically open chapter MP3 under a read lease, enforcing optional run/rev pins."""
         if chapter_id <= 0:
             raise WebServiceError(t("Mã chương không hợp lệ."), status=400, code="invalid_chapter")
+        validated_run, validated_rev = self._validate_media_pins(expected_run_number, expected_audio_revision)
         root = self._resolve_project_root(project_id)
+        extra_details = {"chapter_id": chapter_id}
         with self._project_read_lease(root):
-            with self._readonly_project(project_id, root) as project:
-                target_lang = project.setting("target_language", TARGET) or TARGET
-                chapter = next((c for c in project.chapters() if c.id == chapter_id), None)
-                if chapter is None:
-                    raise WebServiceError(t("Không tìm thấy chương."), status=404, code="chapter_not_found")
-                path = project.audio_current_path(chapter.id, target_lang, allow_export=False)
-                if path is None:
-                    has_merged = (
-                        project.audio_current_path(chapter.id, target_lang, allow_export=True)
-                        is not None
+            active_run_number = self._assert_media_active_run(
+                root,
+                expected_run_number=validated_run,
+                resource="chapter_audio",
+                extra_details=extra_details,
+            )
+            handle: BinaryIO | None = None
+            try:
+                with self._readonly_project(project_id, root) as project:
+                    project_run_number = self._assert_project_bound_run(
+                        root,
+                        project,
+                        active_run_number=active_run_number,
+                        expected_run_number=validated_run,
+                        resource="chapter_audio",
+                        extra_details=extra_details,
                     )
-                    raise WebServiceError(
-                        (
-                            t(
-                                "Chương này không còn tệp MP3 riêng (dự án hiện chỉ lưu tệp MP3 gộp). "
-                                "Hãy nghe hoặc tải tệp MP3 gộp theo phạm vi."
-                            )
-                            if has_merged
-                            else t("Chương này chưa có tệp MP3 hiện hành.")
-                        ),
-                        status=404,
-                        code="audio_not_available",
+                    target_lang = project.setting("target_language", TARGET) or TARGET
+                    chapter = next((c for c in project.chapters() if c.id == chapter_id), None)
+                    if chapter is None:
+                        raise WebServiceError(t("Không tìm thấy chương."), status=404, code="chapter_not_found")
+                    path = project.audio_current_path(chapter.id, target_lang, allow_export=False)
+                    if path is None:
+                        has_merged = (
+                            project.audio_current_path(chapter.id, target_lang, allow_export=True)
+                            is not None
+                        )
+                        raise WebServiceError(
+                            (
+                                t(
+                                    "Chương này không còn tệp MP3 riêng (dự án hiện chỉ lưu tệp MP3 gộp). "
+                                    "Hãy nghe hoặc tải tệp MP3 gộp theo phạm vi."
+                                )
+                                if has_merged
+                                else t("Chương này chưa có tệp MP3 hiện hành.")
+                            ),
+                            status=404,
+                            code="audio_not_available",
+                        )
+                    safe_path = self._ensure_media_path_within(project, path)
+                    audio_row = project.db.execute(
+                        "SELECT fingerprint FROM audio WHERE chapter=? AND version=?",
+                        (chapter.id, target_lang),
+                    ).fetchone()
+                    audio_fp = str(audio_row[0]) if audio_row else ""
+                    expected_sha256 = project.chapter_audio_digest(chapter.id, target_lang)
+                    safe_title = _INVALID_FILENAME_CHARS_RE.sub("_", chapter.title).strip(" .")[:80]
+                    download_name = f"{chapter.id:04d}-{safe_title}.mp3" if safe_title else safe_path.name
+                    handle, f_stat, actual_rev, _ = self._open_verified_audio_handle(
+                        root=root,
+                        safe_path=safe_path,
+                        project_run_number=project_run_number,
+                        fingerprint=audio_fp,
+                        expected_run_number=validated_run,
+                        expected_audio_revision=validated_rev,
+                        resource="chapter_audio",
+                        extra_details=extra_details,
+                        expected_sha256=expected_sha256,
                     )
-                safe_path = _ensure_within(project.root, path)
-                safe_title = _INVALID_FILENAME_CHARS_RE.sub("_", chapter.title).strip(" .")[:80]
-                download_name = f"{chapter.id:04d}-{safe_title}.mp3" if safe_title else safe_path.name
-            yield safe_path, download_name
+                assert handle is not None
+                yield OpenedAudioStream(
+                    path=safe_path,
+                    download_name=download_name,
+                    handle=handle,
+                    file_size=f_stat.st_size,
+                    file_mtime_ns=f_stat.st_mtime_ns,
+                    active_run_number=project_run_number,
+                    audio_revision=actual_rev,
+                )
+            finally:
+                if handle is not None:
+                    handle.close()
 
-    def resolve_chapter_audio(self, project_id: str, chapter_id: int) -> tuple[Path, str]:
-        with self.open_chapter_audio_stream(project_id, chapter_id) as result:
-            return result
+    def resolve_chapter_audio(
+        self,
+        project_id: str,
+        chapter_id: int,
+        *,
+        expected_run_number: int | None = None,
+        expected_audio_revision: str | None = None,
+    ) -> tuple[Path, str]:
+        with self.open_chapter_audio_stream(
+            project_id,
+            chapter_id,
+            expected_run_number=expected_run_number,
+            expected_audio_revision=expected_audio_revision,
+        ) as stream:
+            return stream.path, stream.download_name
 
     @contextmanager
     def open_merged_audio_stream(
@@ -5254,38 +6174,91 @@ class WebService:
         project_id: str,
         *,
         volume_id: int | None = None,
-    ) -> Generator[tuple[Path, str], None, None]:
-        """Resolve merged MP3 and hold an in-process read lease until streaming finishes."""
+        expected_run_number: int | None = None,
+        expected_audio_revision: str | None = None,
+    ) -> Generator[OpenedAudioStream, None, None]:
+        """Resolve and atomically open merged MP3 under a read lease, enforcing optional run/rev pins."""
+        validated_run, validated_rev = self._validate_media_pins(expected_run_number, expected_audio_revision)
         root = self._resolve_project_root(project_id)
+        extra_details: dict[str, Any] = {"volume_id": volume_id}
         with self._project_read_lease(root):
-            with self._readonly_project(project_id, root) as project:
-                target_lang = project.setting("target_language", TARGET) or TARGET
-                volumes = project.volumes()
-                if volume_id is not None and volume_id not in {v.id for v in volumes}:
-                    raise WebServiceError(t("Tập không tồn tại."), status=404, code="volume_not_found")
-                path = self._resolve_current_merged_audio(
-                    project, project.chapters(), volume_id, target_lang
-                )
-                if path is None:
-                    raise WebServiceError(
-                        t("Chưa có tệp MP3 gộp hiện hành cho phạm vi này."),
-                        status=404,
-                        code="merged_audio_not_available",
+            active_run_number = self._assert_media_active_run(
+                root,
+                expected_run_number=validated_run,
+                resource="merged_audio",
+                extra_details=extra_details,
+            )
+            handle: BinaryIO | None = None
+            try:
+                with self._readonly_project(project_id, root) as project:
+                    project_run_number = self._assert_project_bound_run(
+                        root,
+                        project,
+                        active_run_number=active_run_number,
+                        expected_run_number=validated_run,
+                        resource="merged_audio",
+                        extra_details=extra_details,
                     )
-                title = project_library.project_display_title(project)
-                safe_title = _INVALID_FILENAME_CHARS_RE.sub("_", title).strip(" .")[:80] or "sach-noi"
-                suffix = f"-tap-{volume_id:04d}" if volume_id is not None else "-toan-bo"
-                result = (path, f"{safe_title}{suffix}.mp3")
-            yield result
+                    target_lang = project.setting("target_language", TARGET) or TARGET
+                    volumes = project.volumes()
+                    if volume_id is not None and volume_id not in {v.id for v in volumes}:
+                        raise WebServiceError(t("Tập không tồn tại."), status=404, code="volume_not_found")
+                    path = self._resolve_current_merged_audio(
+                        project, project.chapters(), volume_id, target_lang
+                    )
+                    if path is None:
+                        raise WebServiceError(
+                            t("Chưa có tệp MP3 gộp hiện hành cho phạm vi này."),
+                            status=404,
+                            code="merged_audio_not_available",
+                        )
+                    safe_path = self._ensure_media_path_within(project, path)
+                    merged_scope = self._merged_scope_for_path(safe_path, volume_id)
+                    expected_sha256 = project.merged_export_digest(target_lang, merged_scope)
+                    title = project_library.project_display_title(project)
+                    safe_title = _INVALID_FILENAME_CHARS_RE.sub("_", title).strip(" .")[:80] or "sach-noi"
+                    suffix = f"-tap-{volume_id:04d}" if volume_id is not None else "-toan-bo"
+                    download_name = f"{safe_title}{suffix}.mp3"
+                    handle, f_stat, actual_rev, _ = self._open_verified_audio_handle(
+                        root=root,
+                        safe_path=safe_path,
+                        project_run_number=project_run_number,
+                        fingerprint=safe_path.name,
+                        expected_run_number=validated_run,
+                        expected_audio_revision=validated_rev,
+                        resource="merged_audio",
+                        extra_details=extra_details,
+                        expected_sha256=expected_sha256,
+                    )
+                assert handle is not None
+                yield OpenedAudioStream(
+                    path=safe_path,
+                    download_name=download_name,
+                    handle=handle,
+                    file_size=f_stat.st_size,
+                    file_mtime_ns=f_stat.st_mtime_ns,
+                    active_run_number=project_run_number,
+                    audio_revision=actual_rev,
+                )
+            finally:
+                if handle is not None:
+                    handle.close()
 
     def resolve_merged_audio(
         self,
         project_id: str,
         *,
         volume_id: int | None = None,
+        expected_run_number: int | None = None,
+        expected_audio_revision: str | None = None,
     ) -> tuple[Path, str]:
-        with self.open_merged_audio_stream(project_id, volume_id=volume_id) as result:
-            return result
+        with self.open_merged_audio_stream(
+            project_id,
+            volume_id=volume_id,
+            expected_run_number=expected_run_number,
+            expected_audio_revision=expected_audio_revision,
+        ) as stream:
+            return stream.path, stream.download_name
 
     def _resolve_project_audio_folder(
         self,
@@ -5407,6 +6380,55 @@ class WebService:
             "mp3_count": mp3_count,
             "message": t("Đã mở thư mục MP3 cục bộ ({count} tệp MP3).", count=mp3_count),
         }
+
+
+def parse_optional_media_pins(
+    query: Mapping[str, Sequence[str]],
+) -> tuple[int | None, str | None]:
+    """Parse optional `run` and `rev` media pinning query parameters strictly."""
+    expected_run: int | None = None
+    raw_runs = query.get("run")
+    if raw_runs is not None:
+        if len(raw_runs) != 1:
+            raise WebServiceError(
+                t("Số phiên bản phải là số nguyên dương."),
+                status=400,
+                code="invalid_expected_run",
+            )
+        cleaned_run = raw_runs[0].strip()
+        if not cleaned_run or not cleaned_run.isascii() or not cleaned_run.isdigit() or int(cleaned_run) <= 0:
+            raise WebServiceError(
+                t("Số phiên bản phải là số nguyên dương."),
+                status=400,
+                code="invalid_expected_run",
+            )
+        expected_run = int(cleaned_run)
+
+    expected_rev: str | None = None
+    raw_revs = query.get("rev")
+    if raw_revs is not None:
+        if len(raw_revs) != 1:
+            raise WebServiceError(
+                t("Mã phiên bản dữ liệu ({key}) không hợp lệ.", key="rev"),
+                status=400,
+                code="invalid_revision",
+            )
+        expected_rev = WebService._validate_optional_audio_revision(raw_revs[0])  # pyright: ignore[reportPrivateUsage]
+
+    return expected_run, expected_rev
+
+
+@dataclass(frozen=True)
+class OpenedAudioStream:
+    """Atomically opened and pin-validated audio file handle with stream metadata."""
+
+    path: Path
+    download_name: str
+    handle: BinaryIO
+    file_size: int
+    file_mtime_ns: int
+    active_run_number: int
+    audio_revision: str
 
 
 def resolve_tts_config_engine(

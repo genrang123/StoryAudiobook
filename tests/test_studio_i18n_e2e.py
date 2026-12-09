@@ -459,6 +459,8 @@ def test_studio_i18n_server_locale_and_busy_smoke(tmp_path: Path) -> None:
     svc = WebService(
         lib_dir,
         machine=machine,
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
         installed_tts_fn=lambda _engine: {},
         which_fn=lambda cmd: "ffmpeg.exe" if cmd == "ffmpeg" else None,
         analyze_fn=gated_analyze,

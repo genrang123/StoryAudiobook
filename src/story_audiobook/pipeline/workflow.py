@@ -1,7 +1,7 @@
 """Five-phase audiobook workflow: analyze, translate, assign_voices, synthesize_audio, merge_export."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import hashlib
 import inspect
 from pathlib import Path
@@ -269,6 +269,7 @@ def uncertain_work(
     ),
 ) -> set[tuple[int, str, str, int]]:
     keys: set[tuple[int, str, str, int]] = set()
+    kinds_set = set(kinds)
     for chapter in chapters:
         for kind, version in kinds:
             rows = project.db.execute(
@@ -277,7 +278,27 @@ def uncertain_work(
                 (chapter.id, kind, version),
             ).fetchall()
             keys.update((chapter.id, kind, version, int(unit)) for (unit,) in rows)
-    if ('prescan', '') in kinds:
+    if table_exists(project.db, 'script_chunks'):
+        for chapter in chapters:
+            for row_ver, row_unit in project.db.execute(
+                '''SELECT version,unit FROM script_chunks WHERE chapter=? AND state='uncertain' ''',
+                (chapter.id,),
+            ).fetchall():
+                ver = str(row_ver)
+                u_int = int(row_unit)
+                if u_int == -1:
+                    if ('reconcile', ver) in kinds_set:
+                        keys.add((chapter.id, 'reconcile', ver, 0))
+                elif u_int <= -2:
+                    if ('script', ver) in kinds_set:
+                        keys.add((chapter.id, 'script', ver, -2 - u_int))
+                elif ('script_translation', ver) in kinds_set:
+                    if not project.db.execute(
+                        "SELECT 1 FROM work WHERE chapter=? AND kind='script' AND version=? AND unit=? AND state='uncertain' LIMIT 1",
+                        (chapter.id, ver, u_int),
+                    ).fetchone():
+                        keys.add((chapter.id, 'script_translation', ver, u_int))
+    if ('prescan', '') in kinds_set:
         src = active_chapters_source(project.db)
         has_volume_col = not (
             src == 'chapters'
@@ -285,16 +306,47 @@ def uncertain_work(
             and 'volume_id' not in table_columns(project.db, 'chapters')
         )
         if has_volume_col:
+            covered_volumes: set[int] = set()
             for volume in {chapter.volume_id for chapter in chapters}:
-                keys.update(
-                    (int(row[0]), str(row[1]), str(row[2]), int(row[3]))
-                    for row in project.db.execute(
-                        f'''SELECT w.chapter,w.kind,w.version,w.unit
-                            FROM work w JOIN {src} c ON c.id=w.chapter
-                            WHERE c.volume_id=? AND w.kind='prescan' AND w.state='uncertain' ''',
-                        (volume,),
+                prescan_work = project.db.execute(
+                    f'''SELECT w.chapter,w.kind,w.version,w.unit
+                        FROM work w JOIN {src} c ON c.id=w.chapter
+                        WHERE c.volume_id=? AND w.kind='prescan' AND w.state='uncertain' ''',
+                    (volume,),
+                ).fetchall()
+                if prescan_work:
+                    covered_volumes.add(volume)
+                    keys.update(
+                        (int(row[0]), str(row[1]), str(row[2]), int(row[3]))
+                        for row in prescan_work
                     )
-                )
+            if table_exists(project.db, 'volume_prescans') and table_exists(project.db, 'volume_runs'):
+                for volume in sorted({chapter.volume_id for chapter in chapters} - covered_volumes):
+                    has_uncertain_vp = project.db.execute(
+                        '''SELECT 1 FROM volume_prescans p
+                           JOIN volume_runs r ON r.volume_id=p.volume_id AND r.number=p.run_number AND r.active=1
+                           WHERE p.volume_id=? AND p.state='uncertain' LIMIT 1''',
+                        (volume,),
+                    ).fetchone()
+                    if not has_uncertain_vp:
+                        continue
+                    anchor_row = project.db.execute(
+                        f"""SELECT id FROM {src}
+                            WHERE volume_id=? AND included=1 AND trim(text, char(9,10,13,32))<>''
+                            ORDER BY id LIMIT 1""",
+                        (volume,),
+                    ).fetchone()
+                    if anchor_row is None:
+                        anchor_row = project.db.execute(
+                            f'SELECT id FROM {src} WHERE volume_id=? ORDER BY id LIMIT 1',
+                            (volume,),
+                        ).fetchone()
+                    anchor_id = (
+                        int(anchor_row[0])
+                        if anchor_row is not None
+                        else min(c.id for c in chapters if c.volume_id == volume)
+                    )
+                    keys.add((anchor_id, 'prescan', '', 0))
     return keys
 
 
@@ -373,11 +425,43 @@ def analyze_book(
         ('scene', ''),
     )
     uncertain_keys = uncertain_work(project, chosen, analyze_kinds)
+    if restart and chapter_id is None:
+        # Full-volume restart resets every chapter and work kind in the active run of each target volume;
+        # require explicit confirmation before discarding any uncertain paid receipt in that active run.
+        target_volumes = sorted({c.volume_id for c in chosen})
+        volume_chapters = [c for c in project.chapters() if c.volume_id in target_volumes]
+        uncertain_keys.update(
+            uncertain_work(
+                project,
+                volume_chapters,
+                (
+                    *analyze_kinds,
+                    ('script_translation', version),
+                    ('translate', version),
+                    ('address', version),
+                ),
+            )
+        )
+        placeholders = ','.join('?' * len(target_volumes))
+        for row in project.db.execute(
+            f'''SELECT w.chapter, w.kind, w.version, w.unit
+                FROM work w JOIN active_chapters c ON c.id=w.chapter
+                WHERE c.volume_id IN ({placeholders}) AND w.state='uncertain' ''',
+            target_volumes,
+        ):
+            uncertain_keys.add((int(row[0]), str(row[1]), str(row[2]), int(row[3])))
     if uncertain_keys and retry_uncertain is not True:
         if not isinstance(retry_uncertain, set) or any(k not in retry_uncertain for k in uncertain_keys):
             raise UncertainError('Yêu cầu phân tích trước có thể đã tính phí. Xác nhận trước khi gửi lại.')
     if pause():
         raise PausedError('Đã tạm dừng quá trình phân tích.')
+
+    if restart:
+        # Preflight AI configuration and endpoint consent before any destructive volume/chapter reset.
+        if chat is None:
+            raise ValueError('Sách còn phần chưa phân tích; cần máy chủ AI đã cấu hình.')
+        if not project.has_consent(chat.config.base_url):
+            raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
 
     if repair_speakers and not restart and not rerun:
         for ch in chosen:
@@ -865,7 +949,8 @@ def merge_export(
     restart: bool = False,
     rerun: bool = False,
     export_txt: bool = True,
-    merge: Callable[[list[Path], Path], None] | None = None,
+    merge: Callable[[list[Path], Path], Any] | None = None,
+    expected_fingerprints: Mapping[int, str | None] | None = None,
 ) -> Path:
     """Phase 5: Merge per-chapter MP3s into final audiobook output (keep_chapter_files=True) and export TXT."""
     chapters = included_chapters(project.chapters(), volume_id)
@@ -875,24 +960,52 @@ def merge_export(
         raise PausedError('Đã tạm dừng trước khi ghép audio.')
 
     expected_scope = 'all' if volume_id is None else str(volume_id)
+    chapter_ids = [c.id for c in chapters]
     output = project.audio_path(chapters[0].id, version).with_name(
         'toan-bo.mp3' if volume_id is None else f'tap-{volume_id:04d}.mp3'
     )
     volumes_count = len(project.volumes())
 
-    # Accept an already-valid current export (including legacy merged-only exports).
+    # Accept an already-valid current export (including legacy merged-only exports), verifying the receipt once.
     if not restart and not rerun:
         existing: Path | None = None
-        if all(project.audio_export_path(c.id, version, current=True, scope=expected_scope) == output for c in chapters):
+        if (
+            project.scope_audio_export_path(
+                version,
+                expected_scope,
+                current=True,
+                chapters=chapter_ids,
+                expected_fingerprints=expected_fingerprints,
+            )
+            == output
+        ):
             existing = output
         elif volume_id is None and volumes_count == 1:
             alt_scope = str(chapters[0].volume_id)
             alt_out = project.audio_path(chapters[0].id, version).with_name(f'tap-{chapters[0].volume_id:04d}.mp3')
-            if all(project.audio_export_path(c.id, version, current=True, scope=alt_scope) == alt_out for c in chapters):
+            if (
+                project.scope_audio_export_path(
+                    version,
+                    alt_scope,
+                    current=True,
+                    chapters=chapter_ids,
+                    expected_fingerprints=expected_fingerprints,
+                )
+                == alt_out
+            ):
                 existing = alt_out
         elif volume_id is not None and volumes_count == 1:
             alt_out = project.audio_path(chapters[0].id, version).with_name('toan-bo.mp3')
-            if all(project.audio_export_path(c.id, version, current=True, scope='all') == alt_out for c in chapters):
+            if (
+                project.scope_audio_export_path(
+                    version,
+                    'all',
+                    current=True,
+                    chapters=chapter_ids,
+                    expected_fingerprints=expected_fingerprints,
+                )
+                == alt_out
+            ):
                 existing = alt_out
         if existing is not None and existing.is_file() and existing.stat().st_size > 0:
             if export_txt and (volume_id is None or volumes_count == 1):
@@ -905,7 +1018,12 @@ def merge_export(
 
     missing_audio = [
         c.title for c in chapters
-        if project.audio_current_path(c.id, version, allow_export=False) is None
+        if project.audio_current_path(
+            c.id,
+            version,
+            allow_export=False,
+            expected_fingerprints=expected_fingerprints,
+        ) is None
     ]
     if missing_audio:
         raise ValueError('Còn chương chưa có tệp MP3 riêng để ghép: ' + ', '.join(missing_audio[:8]))
@@ -915,9 +1033,9 @@ def merge_export(
 
     raw_merge: Any = merge or merge_chapters
     if _accepts_kwarg(raw_merge, 'pause'):
-        def _merge_with_pause(paths: list[Path], out: Path) -> None:
-            raw_merge(paths, out, pause=pause)
-        effective_merge: Callable[[list[Path], Path], None] = _merge_with_pause
+        def _merge_with_pause(paths: list[Path], out: Path) -> Any:
+            return raw_merge(paths, out, pause=pause)
+        effective_merge: Callable[[list[Path], Path], Any] = _merge_with_pause
     else:
         effective_merge = raw_merge
 

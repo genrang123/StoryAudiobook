@@ -1245,13 +1245,30 @@ def analyze_chapter(
     version = language_code(version)
     if pause():
         return False
-    uncertain = project.db.execute(
-        '''SELECT chapter,kind,version,unit FROM work WHERE chapter=?
-           AND state='uncertain' AND kind IN ('script','reconcile','analyze','scene')''',
-        (chapter.id,),
-    ).fetchall()
+    uncertain: list[tuple[int, str, str, int]] = [
+        (int(ch), str(k), str(v), int(u))
+        for ch, k, v, u in project.db.execute(
+            '''SELECT chapter,kind,version,unit FROM work WHERE chapter=?
+               AND state='uncertain' AND kind IN ('script','reconcile','analyze','scene')''',
+            (chapter.id,),
+        ).fetchall()
+    ]
+    if table_exists(project.db, 'script_chunks'):
+        for row_ver, row_unit in project.db.execute(
+            '''SELECT version,unit FROM script_chunks WHERE chapter=?
+               AND state='uncertain' AND unit<0''',
+            (chapter.id,),
+        ).fetchall():
+            u_int = int(row_unit)
+            key = (
+                (chapter.id, 'reconcile', str(row_ver), 0)
+                if u_int == -1
+                else (chapter.id, 'script', str(row_ver), -2 - u_int)
+            )
+            if key not in uncertain:
+                uncertain.append(key)
     if retry_uncertain is not True and any(
-        not isinstance(retry_uncertain, set) or tuple(key) not in retry_uncertain for key in uncertain
+        not isinstance(retry_uncertain, set) or key not in retry_uncertain for key in uncertain
     ):
         raise UncertainError('Yêu cầu phân tích trước có thể đã tính phí. Xác nhận trước khi gửi lại.')
     protected = protected_ranges(project, chapter.id)
@@ -1892,14 +1909,32 @@ def translate_chapter(
     version = language_code(version)
     if pause():
         return False
-    uncertain = project.db.execute(
-        '''SELECT chapter,kind,version,unit FROM work WHERE chapter=?
-           AND state='uncertain' AND kind IN ('script_translation','translate','address')
-           AND (version=? OR version='')''',
-        (chapter.id, version),
-    ).fetchall()
+    uncertain: list[tuple[int, str, str, int]] = [
+        (int(ch), str(k), str(v), int(u))
+        for ch, k, v, u in project.db.execute(
+            '''SELECT chapter,kind,version,unit FROM work WHERE chapter=?
+               AND state='uncertain' AND kind IN ('script_translation','translate','address')
+               AND (version=? OR version='')''',
+            (chapter.id, version),
+        ).fetchall()
+    ]
+    if table_exists(project.db, 'script_chunks'):
+        for (row_unit,) in project.db.execute(
+            '''SELECT unit FROM script_chunks WHERE chapter=? AND version=?
+               AND state='uncertain' AND unit>=0''',
+            (chapter.id, version),
+        ).fetchall():
+            u_int = int(row_unit)
+            if project.db.execute(
+                "SELECT 1 FROM work WHERE chapter=? AND kind='script' AND version=? AND unit=? AND state='uncertain' LIMIT 1",
+                (chapter.id, version, u_int),
+            ).fetchone():
+                continue
+            key = (chapter.id, 'script_translation', version, u_int)
+            if key not in uncertain:
+                uncertain.append(key)
     if retry_uncertain is not True and any(
-        not isinstance(retry_uncertain, set) or tuple(key) not in retry_uncertain for key in uncertain
+        not isinstance(retry_uncertain, set) or key not in retry_uncertain for key in uncertain
     ):
         raise UncertainError('Yêu cầu dịch trước có thể đã tính phí. Xác nhận trước khi gửi lại.')
 

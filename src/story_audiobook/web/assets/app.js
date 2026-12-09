@@ -176,6 +176,7 @@
     primaryRequestBusy: false,
     folderOpenBusy: false,
     pendingAppendProjectId: null,
+    pendingAppendRunNumber: null,
     pollTimer: null,
     pollSeq: 0,
     lastJobPhase: null,
@@ -200,6 +201,7 @@
     ownedPrimaryRuns: new Map(),
     completedPrimaryRuns: new Set(),
     drawerOpener: null,
+    lastStaleAudioRefreshKey: "",
     // Top-level view & dedicated Settings page state & draft preservation
     activeView: "studio",
     settingsLoadSeq: 0,
@@ -208,6 +210,8 @@
     settingsTab: "ai",
     settingsScope: "global",
     settingsProjectId: null,
+    settingsProjectRunNumber: null,
+    settingsFormTarget: { scope: "global", projectId: null, runNumber: null },
     settingsData: null,
     settingsAiDrafts: { global: null, projects: {} },
     settingsTtsEngine: "vieneu",
@@ -315,7 +319,12 @@
     primaryActionLabel: document.getElementById("primary-action-label"),
     phaseAutoToggle: document.getElementById("phase-auto-toggle"),
     openAudioFolderBtn: document.getElementById("open-audio-folder-btn"),
+    outputMergedActions: document.getElementById("output-merged-actions"),
+    downloadMergedAction: document.getElementById("download-merged-action"),
+    downloadMergedLink: document.getElementById("download-merged-link"),
+    playMergedAction: document.getElementById("play-merged-action"),
     playMergedBtn: document.getElementById("play-merged-btn"),
+    playerDownloadLink: document.getElementById("player-download-link"),
     jobStatusBox: document.getElementById("job-status-box"),
     jobStatusText: document.getElementById("job-status-text"),
     jobStatusActions: document.getElementById("job-status-actions"),
@@ -1223,9 +1232,193 @@
   // Responsive Drawers (Tablet 768..1019 & Mobile <= 767)
   // ------------------------------------------------------------------
 
+  const DELEGATING_SHADOW_TAGS = new Set([
+    "SAKUGA-BUTTON",
+    "SAKUGA-TOGGLE",
+    "SAKUGA-SELECT",
+    "SAKUGA-INPUT",
+    "SAKUGA-CHECKBOX",
+    "SAKUGA-SLIDER",
+    "SAKUGA-TABS",
+  ]);
+
+  function isNodeRenderedVisible(node) {
+    if (!node || node.isConnected === false || node.hidden) return false;
+    if (typeof node.closest === "function" && (node.closest("[hidden]") || node.closest("[inert]"))) {
+      return false;
+    }
+    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      try {
+        const cs = window.getComputedStyle(node);
+        if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+      } catch (_err) {
+        // Ignore stub DOMs.
+      }
+    }
+    if (typeof node.getClientRects === "function") {
+      const rects = node.getClientRects();
+      if (!rects || rects.length === 0) return false;
+    } else if (typeof node.getBoundingClientRect === "function") {
+      const rect = node.getBoundingClientRect();
+      if (rect && rect.width === 0 && rect.height === 0) return false;
+    }
+    return true;
+  }
+
+  function isTabbableControl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (
+      el.disabled === true ||
+      (typeof el.hasAttribute === "function" && el.hasAttribute("disabled")) ||
+      (typeof el.getAttribute === "function" && el.getAttribute("aria-disabled") === "true")
+    ) {
+      return false;
+    }
+    const tag = String(el.tagName || "").toUpperCase();
+    if (DELEGATING_SHADOW_TAGS.has(tag)) {
+      if (!isNodeRenderedVisible(el)) return false;
+      if (el.shadowRoot && typeof el.shadowRoot.querySelector === "function") {
+        const inner = el.shadowRoot.querySelector('button, input, select, textarea, [tabindex]:not([tabindex="-1"])');
+        if (
+          inner &&
+          (inner.disabled ||
+            (typeof inner.getAttribute === "function" && inner.getAttribute("aria-disabled") === "true"))
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (tag === "A") {
+      if (typeof el.hasAttribute === "function" && !el.hasAttribute("href")) return false;
+      if (typeof el.getAttribute === "function" && el.getAttribute("tabindex") === "-1") return false;
+      return isNodeRenderedVisible(el);
+    }
+    if (tag === "BUTTON" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
+      if (tag === "INPUT" && String(el.type || "").toLowerCase() === "hidden") return false;
+      if (
+        (typeof el.getAttribute === "function" && el.getAttribute("tabindex") === "-1") ||
+        (typeof el.tabIndex === "number" && el.tabIndex < 0)
+      ) {
+        return false;
+      }
+      return isNodeRenderedVisible(el);
+    }
+    if (tag === "SUMMARY") {
+      return isNodeRenderedVisible(el);
+    }
+    if (typeof el.hasAttribute === "function" && el.hasAttribute("tabindex")) {
+      const ti = Number(el.getAttribute("tabindex"));
+      if (!Number.isNaN(ti) && ti >= 0) return isNodeRenderedVisible(el);
+    }
+    return false;
+  }
+
+  function getDrawerTabbables(drawerEl) {
+    if (!drawerEl || typeof drawerEl.querySelectorAll !== "function") return [];
+    const selector = [
+      "a[href]",
+      "button",
+      "input",
+      "select",
+      "textarea",
+      "summary",
+      "[tabindex]",
+      "sakuga-button",
+      "sakuga-toggle",
+      "sakuga-select",
+      "sakuga-input",
+      "sakuga-checkbox",
+      "sakuga-slider",
+      "sakuga-tabs",
+    ].join(",");
+    const candidates = drawerEl.querySelectorAll(selector);
+    const out = [];
+    for (const el of candidates) {
+      if (isTabbableControl(el)) out.push(el);
+    }
+    return out;
+  }
+
+  function getActiveDrawer() {
+    if (els.libraryDrawer && els.libraryDrawer.classList && els.libraryDrawer.classList.contains("is-drawer-open")) {
+      return els.libraryDrawer;
+    }
+    if (els.outputPane && els.outputPane.classList && els.outputPane.classList.contains("is-drawer-open")) {
+      return els.outputPane;
+    }
+    return null;
+  }
+
+  function hasTopLayerOverlayOverDrawer() {
+    if (typeof document.querySelector === "function" && document.querySelector("dialog[open]")) {
+      return true;
+    }
+    if (els.projectContextMenu && !els.projectContextMenu.hidden) {
+      return true;
+    }
+    return false;
+  }
+
+  function setDrawerBackgroundInert(activeDrawer) {
+    const isLib = activeDrawer === els.libraryDrawer;
+    const isOut = activeDrawer === els.outputPane;
+    const hasDrawer = isLib || isOut;
+
+    const setElInert = (el, shouldBeInert) => {
+      if (!el) return;
+      try {
+        el.inert = Boolean(shouldBeInert);
+      } catch (_err) {
+        // Ignore stub DOMs.
+      }
+      if (typeof el.setAttribute === "function" && typeof el.removeAttribute === "function") {
+        if (shouldBeInert) {
+          el.setAttribute("aria-hidden", "true");
+        } else {
+          el.removeAttribute("aria-hidden");
+        }
+      }
+    };
+
+    setElInert(els.skipLink, hasDrawer);
+    setElInert(els.mobileTopbar, hasDrawer);
+    setElInert(els.readerPane, hasDrawer);
+    setElInert(els.libraryDrawer, isOut);
+    setElInert(els.projectRail, isOut);
+    setElInert(els.chapterPane, isOut);
+    setElInert(els.outputPane, isLib);
+
+    const setDialogAttrs = (el, isOpenModal) => {
+      if (!el || typeof el.setAttribute !== "function" || typeof el.removeAttribute !== "function") return;
+      if (isOpenModal) {
+        el.setAttribute("role", "dialog");
+        el.setAttribute("aria-modal", "true");
+        if (!el.hasAttribute("tabindex")) el.setAttribute("tabindex", "-1");
+      } else {
+        el.removeAttribute("role");
+        el.removeAttribute("aria-modal");
+        el.removeAttribute("tabindex");
+      }
+    };
+    setDialogAttrs(els.libraryDrawer, isLib);
+    setDialogAttrs(els.outputPane, isOut);
+  }
+
+  function focusFirstInDrawer(drawerEl) {
+    if (!drawerEl) return;
+    const tabbables = getDrawerTabbables(drawerEl);
+    if (tabbables.length > 0) {
+      safeFocus(tabbables[0]);
+    } else {
+      safeFocus(drawerEl);
+    }
+  }
+
   function closeDrawers({ restoreFocus = false } = {}) {
     if (els.libraryDrawer) els.libraryDrawer.classList.remove("is-drawer-open");
     if (els.outputPane) els.outputPane.classList.remove("is-drawer-open");
+    setDrawerBackgroundInert(null);
     if (els.drawerBackdrop) els.drawerBackdrop.hidden = true;
     if (els.railToggleBtn) els.railToggleBtn.setAttribute("aria-expanded", "false");
     if (els.mobileOutputBtn) els.mobileOutputBtn.setAttribute("aria-expanded", "false");
@@ -1240,25 +1433,37 @@
   function toggleLibraryDrawer(opener) {
     if (!els.libraryDrawer) return;
     const willOpen = !els.libraryDrawer.classList.contains("is-drawer-open");
-    closeDrawers();
+    const player = playerApi();
+    if (willOpen && player && typeof player.setVolumePopoverOpen === "function") {
+      player.setVolumePopoverOpen(false);
+    }
+    closeDrawers({ restoreFocus: !willOpen });
     if (willOpen) {
       state.drawerOpener = opener || els.railToggleBtn;
       els.libraryDrawer.classList.add("is-drawer-open");
       if (els.drawerBackdrop) els.drawerBackdrop.hidden = false;
       if (els.railToggleBtn) els.railToggleBtn.setAttribute("aria-expanded", "true");
+      setDrawerBackgroundInert(els.libraryDrawer);
+      focusFirstInDrawer(els.libraryDrawer);
     }
   }
 
   function toggleOutputDrawer(opener) {
     if (!els.outputPane) return;
     const willOpen = !els.outputPane.classList.contains("is-drawer-open");
-    closeDrawers();
+    const player = playerApi();
+    if (willOpen && player && typeof player.setVolumePopoverOpen === "function") {
+      player.setVolumePopoverOpen(false);
+    }
+    closeDrawers({ restoreFocus: !willOpen });
     if (willOpen) {
       state.drawerOpener = opener || els.outputToggleBtn || els.mobileOutputBtn;
       els.outputPane.classList.add("is-drawer-open");
       if (els.drawerBackdrop) els.drawerBackdrop.hidden = false;
       if (els.outputToggleBtn) els.outputToggleBtn.setAttribute("aria-expanded", "true");
       if (els.mobileOutputBtn) els.mobileOutputBtn.setAttribute("aria-expanded", "true");
+      setDrawerBackgroundInert(els.outputPane);
+      focusFirstInDrawer(els.outputPane);
     }
   }
 
@@ -4176,6 +4381,57 @@
     };
   }
 
+  function resolveMergedAudioDescriptor(detail) {
+    const merged = detail && detail.merged_audio;
+    if (!merged || typeof merged !== "object") return null;
+
+    if (merged.available && (merged.stream_url || merged.download_url)) {
+      const scope = detail.selected_volume_id === null ? "all" : String(detail.selected_volume_id);
+      const scopeLabel = detail.selected_volume_id === null
+        ? t("Toàn bộ truyện")
+        : (merged.scope_label || describeScope(detail, detail.selected_volume_id));
+      return {
+        isWholeBookFallback: false,
+        scope,
+        scopeLabel,
+        filename: merged.filename || "",
+        audioRevision: merged.audio_revision || "",
+        streamUrl: merged.stream_url || null,
+        downloadUrl: merged.download_url || null,
+        timelineUrl: merged.timeline_url || null,
+        key: `merged:${detail.id}:${scope}`,
+      };
+    }
+
+    const wb = merged.whole_book;
+    if (
+      detail.selected_volume_id !== null &&
+      merged.all_scope_available &&
+      wb &&
+      typeof wb === "object" &&
+      wb.available !== false &&
+      (wb.stream_url || wb.download_url)
+    ) {
+      const rawLabel = typeof wb.scope_label === "string" ? wb.scope_label.trim() : "";
+      const scopeLabel = (!rawLabel || rawLabel === "Toàn bộ truyện" || rawLabel === "Entire book")
+        ? t("Toàn bộ truyện")
+        : rawLabel;
+      return {
+        isWholeBookFallback: true,
+        scope: "all",
+        scopeLabel,
+        filename: wb.filename || "",
+        audioRevision: wb.audio_revision || "",
+        streamUrl: wb.stream_url || null,
+        downloadUrl: wb.download_url || null,
+        timelineUrl: wb.timeline_url || null,
+        key: `merged:${detail.id}:all`,
+      };
+    }
+
+    return null;
+  }
+
   function renderAudioFolderButton(detail) {
     const btn = els.openAudioFolderBtn;
     if (!btn) return;
@@ -4189,7 +4445,7 @@
     const hasAudioFolder = folderInfo
       ? Boolean(folderInfo.available)
       : Boolean(
-          (detail.merged_audio && detail.merged_audio.available) ||
+          (detail.merged_audio && (detail.merged_audio.available || detail.merged_audio.all_scope_available)) ||
           (detail.stats && (Number(detail.stats.chapter_audio_chapters || 0) > 0 || Number(detail.stats.current_audio_chapters || 0) > 0)),
         );
     const mp3Count = folderInfo ? Number(folderInfo.mp3_count || 0) : 0;
@@ -4238,6 +4494,20 @@
     renderAudioFolderButton(detail);
 
     if (!detail) {
+      if (els.outputMergedActions) els.outputMergedActions.hidden = true;
+      if (els.downloadMergedAction) els.downloadMergedAction.hidden = true;
+      if (els.downloadMergedLink) {
+        els.downloadMergedLink.hidden = true;
+        if (typeof els.downloadMergedLink.removeAttribute === "function") {
+          els.downloadMergedLink.removeAttribute("href");
+          els.downloadMergedLink.removeAttribute("download");
+        }
+        if (els.downloadMergedLink.dataset) {
+          delete els.downloadMergedLink.dataset.mergedScope;
+          delete els.downloadMergedLink.dataset.audioRevision;
+        }
+      }
+      if (els.playMergedAction) els.playMergedAction.hidden = true;
       if (els.playMergedBtn) els.playMergedBtn.hidden = true;
       renderJobStatusBox(null, null, action);
       if (els.voicesHeading) els.voicesHeading.textContent = t("Giọng đọc");
@@ -4251,19 +4521,64 @@
     }
 
     const nextBlockerInfo = inspectNextPhaseBlocker(detail);
-    const merged = detail.merged_audio;
+    const mergedDesc = resolveMergedAudioDescriptor(detail);
+    const showMergedDownload = Boolean(mergedDesc && mergedDesc.downloadUrl);
+    const showMergedListen = Boolean(
+      mergedDesc &&
+      mergedDesc.streamUrl &&
+      (mergedDesc.isWholeBookFallback || (detail.stats && detail.stats.merged_only_chapters > 0)),
+    );
 
-    // Show merged listen button only when merged-only chapters exist
-    if (els.playMergedBtn) {
-      const showMergedListen = Boolean(
-        merged && merged.available && merged.stream_url &&
-        detail.stats && detail.stats.merged_only_chapters > 0,
-      );
-      els.playMergedBtn.hidden = !showMergedListen;
-      if (showMergedListen) {
-        const scopeLabel = merged.scope_label || describeScope(detail, detail.selected_volume_id);
-        els.playMergedBtn.textContent = t("Nghe MP3 gộp ({scope})", { scope: scopeLabel });
+    if (els.downloadMergedLink) {
+      els.downloadMergedLink.hidden = !showMergedDownload;
+      if (els.downloadMergedAction) els.downloadMergedAction.hidden = !showMergedDownload;
+      if (showMergedDownload) {
+        els.downloadMergedLink.href = mergedDesc.downloadUrl;
+        if (typeof els.downloadMergedLink.setAttribute === "function") {
+          els.downloadMergedLink.setAttribute("download", mergedDesc.filename || "");
+          els.downloadMergedLink.setAttribute(
+            "aria-label",
+            t("Tải tệp MP3 gộp ({scope})", { scope: mergedDesc.scopeLabel }),
+          );
+          els.downloadMergedLink.setAttribute(
+            "title",
+            t("Tải tệp MP3 gộp ({scope})", { scope: mergedDesc.scopeLabel }),
+          );
+        }
+        els.downloadMergedLink.textContent = t("Tải MP3 gộp ({scope})", { scope: mergedDesc.scopeLabel });
+        if (els.downloadMergedLink.dataset) {
+          els.downloadMergedLink.dataset.mergedScope = mergedDesc.scope;
+          els.downloadMergedLink.dataset.audioRevision = mergedDesc.audioRevision;
+        }
+      } else {
+        if (typeof els.downloadMergedLink.removeAttribute === "function") {
+          els.downloadMergedLink.removeAttribute("href");
+          els.downloadMergedLink.removeAttribute("download");
+        }
+        if (els.downloadMergedLink.dataset) {
+          delete els.downloadMergedLink.dataset.mergedScope;
+          delete els.downloadMergedLink.dataset.audioRevision;
+        }
       }
+    }
+
+    if (els.playMergedBtn) {
+      els.playMergedBtn.hidden = !showMergedListen;
+      if (els.playMergedAction) els.playMergedAction.hidden = !showMergedListen;
+      if (showMergedListen) {
+        els.playMergedBtn.textContent = t("Nghe MP3 gộp ({scope})", { scope: mergedDesc.scopeLabel });
+        if (els.playMergedBtn.dataset) {
+          els.playMergedBtn.dataset.mergedScope = mergedDesc.scope;
+          els.playMergedBtn.dataset.audioRevision = mergedDesc.audioRevision;
+        }
+      } else if (els.playMergedBtn.dataset) {
+        delete els.playMergedBtn.dataset.mergedScope;
+        delete els.playMergedBtn.dataset.audioRevision;
+      }
+    }
+
+    if (els.outputMergedActions) {
+      els.outputMergedActions.hidden = !(showMergedDownload || showMergedListen);
     }
 
     // Compact Job / Blocker Status Box (strictly hidden at rest!)
@@ -4575,11 +4890,44 @@
   // Chapter Selection & Sync with Reader + Player
   // ------------------------------------------------------------------
 
-  function syncPlayerForChapter(detail, chapter, { autoplay = false } = {}) {
+  function buildMergedPlayerTrack(detail, mergedDesc) {
+    return {
+      kind: "merged",
+      key: mergedDesc.key,
+      projectId: detail.id,
+      chapterId: null,
+      scope: mergedDesc.scope,
+      scopeLabel: mergedDesc.scopeLabel,
+      isWholeBookFallback: mergedDesc.isWholeBookFallback,
+      filename: mergedDesc.filename || "",
+      title: t("MP3 gộp · {scope}", { scope: mergedDesc.scopeLabel }),
+      audioUrl: mergedDesc.streamUrl,
+      downloadUrl: mergedDesc.downloadUrl,
+      timelineUrl: mergedDesc.timelineUrl,
+      audioRevision: mergedDesc.audioRevision || "",
+    };
+  }
+
+  function syncPlayerForChapter(detail, chapter, { autoplay = false, preferChapter = false } = {}) {
     const player = playerApi();
     if (!player) return;
     if (!detail || !chapter) {
       player.clearTrack();
+      return;
+    }
+    const mergedDesc = resolveMergedAudioDescriptor(detail);
+    const curTrack = player.getState().track;
+    const keepingActiveMerged = Boolean(
+      !preferChapter &&
+      mergedDesc &&
+      mergedDesc.streamUrl &&
+      curTrack &&
+      curTrack.kind === "merged" &&
+      curTrack.projectId === detail.id &&
+      curTrack.key === mergedDesc.key,
+    );
+    if (keepingActiveMerged) {
+      player.loadTrack(buildMergedPlayerTrack(detail, mergedDesc), { autoplay });
       return;
     }
     if (chapter.audio_ready && chapter.audio_url && !chapter.audio_stale) {
@@ -4590,6 +4938,7 @@
           projectId: detail.id,
           chapterId: chapter.id,
           title: chapter.title,
+          filename: "",
           audioUrl: chapter.audio_url,
           downloadUrl: chapter.download_url,
           timelineUrl: chapter.timeline_url,
@@ -4599,30 +4948,8 @@
       );
       return;
     }
-    const merged = detail.merged_audio;
-    const mergedAvailable = Boolean(merged && merged.available && merged.stream_url);
-    const scope = detail.selected_volume_id === null ? "all" : String(detail.selected_volume_id);
-    const mergedKey = `merged:${detail.id}:${scope}`;
-    const curTrack = player.getState().track;
-    if (
-      mergedAvailable &&
-      (chapter.audio_merged_only || (curTrack && curTrack.kind === "merged" && curTrack.projectId === detail.id && curTrack.key === mergedKey))
-    ) {
-      const scopeLabel = merged.scope_label || describeScope(detail, detail.selected_volume_id);
-      player.loadTrack(
-        {
-          kind: "merged",
-          key: mergedKey,
-          projectId: detail.id,
-          chapterId: null,
-          title: t("MP3 gộp · {scope}", { scope: scopeLabel }),
-          audioUrl: merged.stream_url,
-          downloadUrl: merged.download_url,
-          timelineUrl: merged.timeline_url,
-          audioRevision: merged.audio_revision || "",
-        },
-        { autoplay },
-      );
+    if (mergedDesc && mergedDesc.streamUrl && chapter.audio_merged_only) {
+      player.loadTrack(buildMergedPlayerTrack(detail, mergedDesc), { autoplay });
       return;
     }
     player.clearTrack();
@@ -4648,7 +4975,7 @@
 
     renderReaderHeader(detail, ch);
     syncChapterInclusionBars(detail, ch);
-    syncPlayerForChapter(detail, ch, { autoplay: false });
+    syncPlayerForChapter(detail, ch, { autoplay: false, preferChapter: true });
 
     const reader = readerApi();
     if (reader && (forceReaderReload || prevChapterId !== state.selectedChapterId || reader.getState().chapterId !== state.selectedChapterId)) {
@@ -4662,28 +4989,103 @@
   }
 
   function playMergedAudio(detail) {
-    const merged = detail && detail.merged_audio;
+    const mergedDesc = resolveMergedAudioDescriptor(detail);
     const player = playerApi();
-    if (!player || !merged || !merged.available || !merged.stream_url) {
+    if (!player || !mergedDesc || !mergedDesc.streamUrl) {
       showToast(t("Chưa có tệp MP3 gộp hiện hành cho phạm vi này."), "error");
       return;
     }
-    const scope = detail.selected_volume_id === null ? "all" : String(detail.selected_volume_id);
-    const scopeLabel = merged.scope_label || describeScope(detail, detail.selected_volume_id);
-    player.loadTrack(
-      {
-        kind: "merged",
-        key: `merged:${detail.id}:${scope}`,
-        projectId: detail.id,
-        chapterId: null,
-        title: t("MP3 gộp · {scope}", { scope: scopeLabel }),
-        audioUrl: merged.stream_url,
-        downloadUrl: merged.download_url,
-        timelineUrl: merged.timeline_url,
-        audioRevision: merged.audio_revision || "",
-      },
-      { autoplay: true },
-    );
+    player.loadTrack(buildMergedPlayerTrack(detail, mergedDesc), { autoplay: true });
+  }
+
+  async function handleGuardedAudioDownloadClick(anchorEl, event) {
+    if (!anchorEl || !event) return;
+    if (
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey ||
+      (typeof event.button === "number" && event.button !== 0)
+    ) {
+      return;
+    }
+    if (anchorEl.dataset && anchorEl.dataset.bypassDownloadGuard === "1") {
+      return;
+    }
+    const href = typeof anchorEl.getAttribute === "function" ? anchorEl.getAttribute("href") : anchorEl.href;
+    if (
+      !href ||
+      anchorEl.hidden ||
+      (typeof anchorEl.getAttribute === "function" && anchorEl.getAttribute("aria-disabled") === "true")
+    ) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      return;
+    }
+    if (typeof fetch !== "function") {
+      return;
+    }
+    if (typeof event.preventDefault === "function") event.preventDefault();
+    try {
+      const resp = await fetch(href, {
+        method: "HEAD",
+        credentials: "same-origin",
+        headers: { "X-Studio-Locale": uiLocale() },
+      });
+      if (resp.ok || resp.status === 405) {
+        const contentType = String(resp.headers && resp.headers.get ? (resp.headers.get("content-type") || "") : "").toLowerCase();
+        if (resp.status !== 405 && contentType.includes("application/json")) {
+          throw Object.assign(new Error("stale"), { status: 409 });
+        }
+        if (anchorEl.dataset) anchorEl.dataset.bypassDownloadGuard = "1";
+        try {
+          anchorEl.click();
+        } finally {
+          if (anchorEl.dataset) delete anchorEl.dataset.bypassDownloadGuard;
+        }
+        return;
+      }
+      if (resp.status === 409 || resp.status === 404) {
+        showToast(t("Liên kết MP3 đã cũ hoặc không còn hiệu lực. Đang tải lại trạng thái mới nhất…"), "error");
+        if (state.selectedProjectId) {
+          loadProject(state.selectedProjectId, state.selectedVolumeId, { silent: true, preserveView: true }).catch(() => {});
+        }
+        return;
+      }
+      showToast(t("Không thể tải tệp MP3 lúc này."), "error");
+    } catch (_err) {
+      showToast(t("Liên kết MP3 đã cũ hoặc không còn hiệu lực. Đang tải lại trạng thái mới nhất…"), "error");
+      if (state.selectedProjectId) {
+        loadProject(state.selectedProjectId, state.selectedVolumeId, { silent: true, preserveView: true }).catch(() => {});
+      }
+    }
+  }
+
+  async function handleStaleOrBrokenAudioTrack(track, { isAudioError = false } = {}) {
+    const key = track ? `${track.projectId || ""}:${track.key || ""}:${track.audioRevision || ""}:${track.audioUrl || ""}` : "";
+    let isStale = !isAudioError;
+    if (isAudioError && track && track.audioUrl && typeof fetch === "function") {
+      try {
+        const resp = await fetch(track.audioUrl, {
+          method: "HEAD",
+          credentials: "same-origin",
+          headers: { "X-Studio-Locale": uiLocale() },
+        });
+        if (resp.status === 409 || resp.status === 404) {
+          isStale = true;
+        }
+      } catch (_err) {
+        // Network error — keep default playback error message.
+      }
+    }
+    if (isStale) {
+      showToast(t("Liên kết MP3 đã cũ hoặc không còn hiệu lực. Đang tải lại trạng thái mới nhất…"), "error");
+      if (key && state.lastStaleAudioRefreshKey !== key && state.selectedProjectId) {
+        state.lastStaleAudioRefreshKey = key;
+        loadProject(state.selectedProjectId, state.selectedVolumeId, { silent: true, preserveView: true }).catch(() => {});
+      }
+      return;
+    }
+    showToast(t("Không phát được tệp MP3 này."), "error");
   }
 
   // ------------------------------------------------------------------
@@ -5227,6 +5629,14 @@
     const targetPid = (state.projectDetail && state.projectDetail.id) || state.selectedProjectId;
     if (state.busyUpload || !targetPid || !els.appendFileInput) return;
     state.pendingAppendProjectId = targetPid;
+    state.pendingAppendRunNumber = (
+      state.projectDetail &&
+      state.projectDetail.id === targetPid &&
+      Number.isInteger(state.projectDetail.active_run_number) &&
+      state.projectDetail.active_run_number > 0
+    )
+      ? state.projectDetail.active_run_number
+      : null;
     els.appendFileInput.click();
   }
 
@@ -5244,6 +5654,22 @@
       showToast(t("Chưa xác định được dự án để thêm tập."), "error");
       return;
     }
+    const appendRunNumber = mode === "append"
+      ? (
+        Number.isInteger(state.pendingAppendRunNumber) &&
+        state.pendingAppendRunNumber > 0 &&
+        (!explicitAppendProjectId || explicitAppendProjectId === state.pendingAppendProjectId)
+          ? state.pendingAppendRunNumber
+          : (
+            state.projectDetail &&
+            state.projectDetail.id === appendProjectId &&
+            Number.isInteger(state.projectDetail.active_run_number) &&
+            state.projectDetail.active_run_number > 0
+              ? state.projectDetail.active_run_number
+              : null
+          )
+      )
+      : null;
 
     state.busyUpload = true;
     closeModalAndRestoreFocus(els.createDialog, { restoreFocus: false });
@@ -5256,9 +5682,12 @@
     );
 
     try {
+      const appendRunQuery = Number.isInteger(appendRunNumber) && appendRunNumber > 0
+        ? `?expected_run_number=${encodeURIComponent(String(appendRunNumber))}`
+        : "";
       const targetUrl = mode === "import"
         ? "/api/projects/import"
-        : `/api/projects/${encodeURIComponent(appendProjectId)}/volumes`;
+        : `/api/projects/${encodeURIComponent(appendProjectId)}/volumes${appendRunQuery}`;
       const detail = await apiRequest(targetUrl, {
         method: "POST",
         headers: {
@@ -5284,6 +5713,7 @@
       await refreshStatus().catch(() => {});
       state.busyUpload = false;
       state.pendingAppendProjectId = null;
+      state.pendingAppendRunNumber = null;
       if (els.importFileInput) els.importFileInput.value = "";
       if (els.appendFileInput) els.appendFileInput.value = "";
       await loadProject(detail.id, detail.selected_volume_id, { silent: true });
@@ -5303,6 +5733,7 @@
     } finally {
       state.busyUpload = false;
       state.pendingAppendProjectId = null;
+      state.pendingAppendRunNumber = null;
       if (els.importFileInput) els.importFileInput.value = "";
       if (els.appendFileInput) els.appendFileInput.value = "";
       renderVolumeAndChapters(state.projectDetail);
@@ -9801,7 +10232,13 @@
       if (state.settingsSavedTtsEngine) loadTtsEngineFields(state.settingsSavedTtsEngine);
       state.settingsData = null;
       state.settingsProjectId = state.selectedProjectId || null;
+      state.settingsProjectRunNumber = resolveSettingsProjectRunNumber(null, state.settingsProjectId);
       state.settingsScope = state.settingsProjectId ? "project" : "global";
+      state.settingsFormTarget = {
+        scope: state.settingsScope,
+        projectId: state.settingsScope === "project" ? state.settingsProjectId : null,
+        runNumber: state.settingsScope === "project" ? state.settingsProjectRunNumber : null,
+      };
       setButtonDisabled(els.settingsSaveBtn, true);
       state.settingsReturnSnapshot = syncHistory === "replace" ? null : captureStudioReturnSnapshot(opener);
       if (els.studioShell) els.studioShell.hidden = true;
@@ -9977,32 +10414,109 @@
     renderSettingsVoicePreviewControls();
   }
 
-  function getAiDraftBucket(scope, projectId = state.settingsProjectId, { create = false } = {}) {
+  function normalizePositiveRunNumber(value) {
+    return Number.isInteger(value) && value > 0 ? value : null;
+  }
+
+  function resolveSettingsProjectRunNumber(data, fallbackProjectId = null) {
+    const pid = (data && data.project && data.project.id) || fallbackProjectId || null;
+    if (!pid) return null;
+    if (data && data.project && data.project.id === pid) {
+      const fromSettings = normalizePositiveRunNumber(data.project.active_run_number);
+      if (fromSettings !== null) return fromSettings;
+    }
+    if (state.projectDetail && state.projectDetail.id === pid) {
+      const fromDetail = normalizePositiveRunNumber(state.projectDetail.active_run_number);
+      if (fromDetail !== null) return fromDetail;
+    }
+    return null;
+  }
+
+  function makeProjectAiDraftKey(projectId, runNumber) {
+    const pid = typeof projectId === "string" ? projectId.trim() : "";
+    if (!pid) return null;
+    const run = normalizePositiveRunNumber(runNumber);
+    return run !== null ? `${pid}\u0000run:${run}` : `${pid}\u0000run:unpinned`;
+  }
+
+  function getActiveProjectDraftIdentity() {
+    const formTarget = state.settingsFormTarget;
+    const projectId = (
+      formTarget && formTarget.scope === "project" && formTarget.projectId
+    )
+      ? formTarget.projectId
+      : (state.settingsProjectId || null);
+    const runNumber = (
+      formTarget && formTarget.scope === "project" && formTarget.projectId === projectId
+    )
+      ? normalizePositiveRunNumber(formTarget.runNumber)
+      : normalizePositiveRunNumber(state.settingsProjectRunNumber);
+    return { projectId, runNumber };
+  }
+
+  function getAiDraftBucket(
+    scope,
+    projectId = state.settingsProjectId,
+    { create = false, runNumber = state.settingsProjectRunNumber } = {},
+  ) {
     if (scope === "project" && projectId) {
-      if (!state.settingsAiDrafts.projects[projectId] && create) {
-        state.settingsAiDrafts.projects[projectId] = {
-          dirty: new Set(), values: {}, apiKey: "", apiKeyEndpoint: "", clearApiKey: false, dirtyApiKey: false,
+      const key = makeProjectAiDraftKey(projectId, runNumber);
+      if (!key) return null;
+      if (!state.settingsAiDrafts.projects[key] && create) {
+        state.settingsAiDrafts.projects[key] = {
+          projectId,
+          runNumber: normalizePositiveRunNumber(runNumber),
+          dirty: new Set(),
+          values: {},
+          apiKey: "",
+          apiKeyEndpoint: "",
+          clearApiKey: false,
+          clearApiKeyEndpoint: "",
+          dirtyApiKey: false,
         };
       }
-      return state.settingsAiDrafts.projects[projectId] || null;
+      return state.settingsAiDrafts.projects[key] || null;
     }
     if (!state.settingsAiDrafts.global && create) {
       state.settingsAiDrafts.global = {
-        dirty: new Set(), values: {}, apiKey: "", apiKeyEndpoint: "", clearApiKey: false, dirtyApiKey: false,
+        dirty: new Set(),
+        values: {},
+        apiKey: "",
+        apiKeyEndpoint: "",
+        clearApiKey: false,
+        clearApiKeyEndpoint: "",
+        dirtyApiKey: false,
       };
     }
     return state.settingsAiDrafts.global || null;
   }
 
   function clearInMemorySettingsSecrets() {
-    if (els.settingsApiKey) els.settingsApiKey.value = "";
+    if (els.settingsApiKey) {
+      els.settingsApiKey.value = "";
+      els.settingsApiKey.disabled = false;
+    }
     if (els.settingsClearApiKey) els.settingsClearApiKey.checked = false;
     if (state.settingsAiDrafts.global) {
-      Object.assign(state.settingsAiDrafts.global, { apiKey: "", apiKeyEndpoint: "", clearApiKey: false, dirtyApiKey: false });
+      Object.assign(state.settingsAiDrafts.global, {
+        apiKey: "",
+        apiKeyEndpoint: "",
+        clearApiKey: false,
+        clearApiKeyEndpoint: "",
+        dirtyApiKey: false,
+      });
     }
     for (const key of Object.keys(state.settingsAiDrafts.projects)) {
       const b = state.settingsAiDrafts.projects[key];
-      if (b) Object.assign(b, { apiKey: "", apiKeyEndpoint: "", clearApiKey: false, dirtyApiKey: false });
+      if (b) {
+        Object.assign(b, {
+          apiKey: "",
+          apiKeyEndpoint: "",
+          clearApiKey: false,
+          clearApiKeyEndpoint: "",
+          dirtyApiKey: false,
+        });
+      }
     }
   }
 
@@ -10014,29 +10528,47 @@
   }
 
   function markAiFieldDirty(fieldName, value) {
-    const bucket = getAiDraftBucket(state.settingsScope, state.settingsProjectId, { create: true });
+    const scope = state.settingsScope;
+    const target = getActiveProjectDraftIdentity();
+    const bucket = getAiDraftBucket(scope, target.projectId, {
+      create: true,
+      runNumber: target.runNumber,
+    });
     if (!bucket) return;
     if (fieldName === "base_url") {
       const nextNorm = normalizeEndpoint(value);
       if (bucket.apiKey && bucket.apiKeyEndpoint && bucket.apiKeyEndpoint !== nextNorm) {
         bucket.apiKey = "";
         bucket.apiKeyEndpoint = "";
-        bucket.dirtyApiKey = false;
         if (els.settingsApiKey) els.settingsApiKey.value = "";
       }
+      if (bucket.clearApiKey && bucket.clearApiKeyEndpoint && bucket.clearApiKeyEndpoint !== nextNorm) {
+        bucket.clearApiKey = false;
+        bucket.clearApiKeyEndpoint = "";
+        if (els.settingsClearApiKey) els.settingsClearApiKey.checked = false;
+        if (els.settingsApiKey) els.settingsApiKey.disabled = false;
+      }
+      bucket.dirtyApiKey = Boolean(bucket.clearApiKey || bucket.apiKey);
     }
     bucket.dirty.add(fieldName);
     bucket.values[fieldName] = value;
   }
 
   function markAiSecretDirty() {
-    const bucket = getAiDraftBucket(state.settingsScope, state.settingsProjectId, { create: true });
+    const scope = state.settingsScope;
+    const target = getActiveProjectDraftIdentity();
+    const bucket = getAiDraftBucket(scope, target.projectId, {
+      create: true,
+      runNumber: target.runNumber,
+    });
     if (!bucket) return;
     const clearChecked = Boolean(els.settingsClearApiKey && els.settingsClearApiKey.checked);
     const typedKey = clearChecked ? "" : String((els.settingsApiKey && els.settingsApiKey.value) || "");
+    const currentNormEndpoint = normalizeEndpoint(els.settingsBaseUrl ? els.settingsBaseUrl.value : "");
     bucket.clearApiKey = clearChecked;
+    bucket.clearApiKeyEndpoint = clearChecked ? currentNormEndpoint : "";
     bucket.apiKey = typedKey;
-    bucket.apiKeyEndpoint = typedKey ? normalizeEndpoint(els.settingsBaseUrl ? els.settingsBaseUrl.value : "") : "";
+    bucket.apiKeyEndpoint = typedKey ? currentNormEndpoint : "";
     bucket.dirtyApiKey = Boolean(clearChecked || typedKey);
   }
 
@@ -10151,12 +10683,27 @@
   function applySettingsScope(scope) {
     const data = state.settingsData;
     if (!data) {
-      state.settingsScope = state.settingsProjectId && scope === "project" ? "project" : "global";
+      const effectiveScope = state.settingsProjectId && scope === "project" ? "project" : "global";
+      state.settingsScope = effectiveScope;
+      state.settingsFormTarget = {
+        scope: effectiveScope,
+        projectId: effectiveScope === "project" ? state.settingsProjectId : null,
+        runNumber: effectiveScope === "project" ? normalizePositiveRunNumber(state.settingsProjectRunNumber) : null,
+      };
       return;
     }
     const hasProject = Boolean(data.project && data.project.id);
     const effectiveScope = hasProject && scope === "project" ? "project" : "global";
+    const activeProjectId = hasProject ? data.project.id : null;
+    const activeRunNumber = hasProject ? resolveSettingsProjectRunNumber(data, activeProjectId) : null;
     state.settingsScope = effectiveScope;
+    state.settingsProjectId = activeProjectId;
+    state.settingsProjectRunNumber = activeRunNumber;
+    state.settingsFormTarget = {
+      scope: effectiveScope,
+      projectId: effectiveScope === "project" ? activeProjectId : null,
+      runNumber: effectiveScope === "project" ? activeRunNumber : null,
+    };
 
     if (els.settingsScopeBox) els.settingsScopeBox.hidden = !hasProject;
     if (hasProject) {
@@ -10169,11 +10716,15 @@
     }
 
     const ai = (effectiveScope === "project" ? data.ai : data.global_ai) || {};
-    const draft = getAiDraftBucket(effectiveScope, state.settingsProjectId, { create: false });
+    const draft = getAiDraftBucket(effectiveScope, activeProjectId, {
+      create: false,
+      runNumber: activeRunNumber,
+    });
     const dirty = draft && draft.dirty instanceof Set ? draft.dirty : new Set();
     const pick = (key, fallbackVal) => (dirty.has(key) ? draft.values[key] : fallbackVal);
 
     const resolvedBaseUrl = pick("base_url", ai.base_url || "");
+    const normResolvedBaseUrl = normalizeEndpoint(resolvedBaseUrl);
     els.settingsBaseUrl.value = resolvedBaseUrl;
     els.settingsModel.value = pick("model", ai.model || "");
     els.settingsMode.value = pick("mode", ai.mode || "prompt");
@@ -10184,9 +10735,15 @@
     els.settingsOutputRate.value = String(pick("output_rate", ai.output_rate !== undefined ? ai.output_rate : 0));
 
     const sameEndpoint = Boolean(
-      draft && draft.apiKey && draft.apiKeyEndpoint && draft.apiKeyEndpoint === normalizeEndpoint(resolvedBaseUrl),
+      draft && draft.apiKey && draft.apiKeyEndpoint && draft.apiKeyEndpoint === normResolvedBaseUrl,
     );
-    const clearChecked = Boolean(draft && draft.dirtyApiKey && draft.clearApiKey);
+    const sameClearEndpoint = Boolean(
+      draft &&
+      draft.dirtyApiKey &&
+      draft.clearApiKey &&
+      (!draft.clearApiKeyEndpoint || draft.clearApiKeyEndpoint === normResolvedBaseUrl),
+    );
+    const clearChecked = sameClearEndpoint;
     els.settingsClearApiKey.checked = clearChecked;
     els.settingsApiKey.disabled = clearChecked;
     els.settingsApiKey.value = (!clearChecked && sameEndpoint) ? draft.apiKey : "";
@@ -10298,13 +10855,38 @@
     data,
     { preferredTab = null, preserveScope = false, preserveDrafts = false, initialOpen = false, syncRoute = false } = {},
   ) {
+    const prevProjectId = state.settingsProjectId;
+    const prevRunNumber = normalizePositiveRunNumber(state.settingsProjectRunNumber);
+    const prevProjectKey = makeProjectAiDraftKey(prevProjectId, prevRunNumber);
+    const nextProjectId = data.project ? data.project.id : null;
+    const nextRunNumber = resolveSettingsProjectRunNumber(data, nextProjectId);
+    const nextProjectKey = makeProjectAiDraftKey(nextProjectId, nextRunNumber);
+    const projectRunChanged = Boolean(
+      prevProjectId &&
+      nextProjectId &&
+      prevProjectId === nextProjectId &&
+      prevRunNumber !== null &&
+      nextRunNumber !== null &&
+      prevRunNumber !== nextRunNumber,
+    );
+    const projectTargetChanged = Boolean(prevProjectKey && prevProjectKey !== nextProjectKey);
+
     state.settingsData = data;
-    state.settingsProjectId = data.project ? data.project.id : null;
+    state.settingsProjectId = nextProjectId;
+    state.settingsProjectRunNumber = nextRunNumber;
     setButtonDisabled(els.settingsSaveBtn, state.settingsBusy);
     if (els.settingsLegacyBadge) els.settingsLegacyBadge.hidden = !data.migrated_from_legacy;
 
     if (!preserveDrafts) {
       resetAllSettingsDrafts();
+    } else if (projectTargetChanged) {
+      // Drop stale project/run drafts (including secrets, clear flag, and also_global)
+      // when the hydrated project or run changed, keeping the global draft independent.
+      for (const key of Object.keys(state.settingsAiDrafts.projects)) {
+        if (key !== nextProjectKey) {
+          delete state.settingsAiDrafts.projects[key];
+        }
+      }
     }
 
     const profiles = (data.tts && data.tts.profiles) || {};
@@ -10376,6 +10958,11 @@
         setSettingsTab("ai", { syncRoute: false });
       }
     }
+    return {
+      projectRunChanged,
+      projectTargetChanged,
+      activeRunNumber: nextRunNumber,
+    };
   }
 
   async function openSettingsPage(
@@ -10401,17 +10988,25 @@
     }
 
     const reqSeq = ++state.settingsLoadSeq;
-    const pid = state.selectedProjectId || null;
+    const pid = state.selectedProjectId || (isRefresh ? state.settingsProjectId : null) || null;
     if (!state.settingsData && pid && !state.settingsProjectId) {
       // A direct Settings URL can render before Studio resolves its first project.
       state.settingsProjectId = pid;
-      if (!getAiDraftBucket("global")) state.settingsScope = "project";
+      state.settingsProjectRunNumber = resolveSettingsProjectRunNumber(null, pid);
+      if (!getAiDraftBucket("global")) {
+        state.settingsScope = "project";
+        state.settingsFormTarget = {
+          scope: "project",
+          projectId: pid,
+          runNumber: state.settingsProjectRunNumber,
+        };
+      }
     }
     const query = pid ? `?project_id=${encodeURIComponent(pid)}` : "";
     try {
       const data = await apiRequest(`/api/settings${query}`);
       if (reqSeq !== state.settingsLoadSeq || !isSettingsPageVisible()) return;
-      hydrateSettingsPage(data, {
+      const hydrated = hydrateSettingsPage(data, {
         preferredTab: isRefresh || state.settingsUserSelectedTab ? state.settingsTab : preferredTab,
         preserveScope: true,
         preserveDrafts: true,
@@ -10420,7 +11015,15 @@
       });
       await refreshStatus().catch(() => {});
       if (isRefresh && reqSeq === state.settingsLoadSeq && isSettingsPageVisible()) {
-        setFooterStatus("", "info", { i18nKey: "Đã cập nhật trạng thái (giữ nguyên các ô bạn đang sửa)." });
+        if (hydrated && hydrated.projectRunChanged && state.settingsScope === "project") {
+          setFooterStatus("", "info", {
+            i18nKey:
+              "Đã cập nhật theo phiên bản #{run}. Bản nháp chưa lưu của phiên bản trước không được áp dụng sang phiên bản mới.",
+            i18nParams: { run: hydrated.activeRunNumber },
+          });
+        } else {
+          setFooterStatus("", "info", { i18nKey: "Đã cập nhật trạng thái (giữ nguyên các ô bạn đang sửa)." });
+        }
       }
     } catch (err) {
       if (reqSeq !== state.settingsLoadSeq || !isSettingsPageVisible()) return;
@@ -10490,10 +11093,36 @@
   async function handleSaveSettings(event) {
     if (event && typeof event.preventDefault === "function") event.preventDefault();
     if (state.settingsBusy || !state.settingsData) return;
-    const scope = state.settingsScope === "project" && state.settingsProjectId ? "project" : "global";
+    const target = state.settingsFormTarget || {
+      scope: state.settingsScope === "project" && state.settingsProjectId ? "project" : "global",
+      projectId: state.settingsProjectId || null,
+      runNumber: resolveSettingsProjectRunNumber(state.settingsData, state.settingsProjectId),
+    };
+    const scope = target.scope === "project" && target.projectId ? "project" : "global";
+    const targetProjectId = scope === "project" ? target.projectId : state.settingsProjectId;
+    const settingsRunNumber = scope === "project"
+      ? (
+        normalizePositiveRunNumber(target.runNumber) ??
+        resolveSettingsProjectRunNumber(state.settingsData, targetProjectId)
+      )
+      : null;
+    if (
+      scope === "project" &&
+      state.settingsData &&
+      state.settingsData.project &&
+      state.settingsData.project.id === targetProjectId
+    ) {
+      const liveRun = normalizePositiveRunNumber(state.settingsData.project.active_run_number);
+      if (liveRun !== null && settingsRunNumber !== null && liveRun !== settingsRunNumber) {
+        setFooterStatus("", "error", {
+          i18nKey: "Cài đặt dự án đã chuyển phiên bản. Hãy bấm Làm mới trước khi lưu.",
+        });
+        return;
+      }
+    }
     const payload = {
       scope,
-      project_id: state.settingsProjectId,
+      project_id: targetProjectId,
       also_save_global: scope === "project" && Boolean(els.settingsAlsoGlobal.checked),
       ai: collectAiFormValues(),
       tts: {
@@ -10501,6 +11130,10 @@
         profiles: serializeTtsProfiles(),
       },
     };
+    if (settingsRunNumber !== null) {
+      payload.expected_run_number = settingsRunNumber;
+    }
+    const saveSeq = ++state.settingsLoadSeq;
     setSettingsBusy(true);
     setFooterStatus("", "info", { i18nKey: "Đang lưu cài đặt…" });
     try {
@@ -10509,13 +11142,15 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      hydrateSettingsPage(updated, {
-        preferredTab: state.settingsTab,
-        preserveScope: true,
-        preserveDrafts: false,
-        initialOpen: false,
-        syncRoute: false,
-      });
+      if (saveSeq === state.settingsLoadSeq && isSettingsPageVisible()) {
+        hydrateSettingsPage(updated, {
+          preferredTab: state.settingsTab,
+          preserveScope: true,
+          preserveDrafts: false,
+          initialOpen: false,
+          syncRoute: false,
+        });
+      }
       await refreshStatus().catch(() => {});
       await refreshProjects().catch(() => {});
       if (state.selectedProjectId) {
@@ -10771,7 +11406,27 @@
 
   function applyLocalizedSettingsRefresh(data, fetchEpoch) {
     if (!data || !isSettingsPageVisible()) return;
+    const prevProjectId = state.settingsProjectId;
+    const prevRunNumber = normalizePositiveRunNumber(state.settingsProjectRunNumber);
+    const nextProjectId = data.project ? data.project.id : null;
+    const nextRunNumber = resolveSettingsProjectRunNumber(data, nextProjectId);
+    const targetChanged = Boolean(
+      prevProjectId !== nextProjectId ||
+      (prevRunNumber !== null && nextRunNumber !== null && prevRunNumber !== nextRunNumber),
+    );
+    if (targetChanged) {
+      hydrateSettingsPage(data, {
+        preferredTab: state.settingsTab,
+        preserveScope: true,
+        preserveDrafts: true,
+        initialOpen: false,
+        syncRoute: false,
+      });
+      return;
+    }
     state.settingsData = data;
+    state.settingsProjectId = nextProjectId;
+    state.settingsProjectRunNumber = nextRunNumber;
     if (els.settingsLegacyBadge) els.settingsLegacyBadge.hidden = !data.migrated_from_legacy;
     renderSettingsScopeHints();
     const activeEngine = state.settingsTtsEngine || (els.settingsTtsEngine && els.settingsTtsEngine.value) || "vieneu";
@@ -11188,6 +11843,16 @@
     if (els.playMergedBtn) {
       els.playMergedBtn.addEventListener("click", () => {
         if (state.projectDetail) playMergedAudio(state.projectDetail);
+      });
+    }
+    if (els.downloadMergedLink) {
+      els.downloadMergedLink.addEventListener("click", (event) => {
+        handleGuardedAudioDownloadClick(els.downloadMergedLink, event);
+      });
+    }
+    if (els.playerDownloadLink) {
+      els.playerDownloadLink.addEventListener("click", (event) => {
+        handleGuardedAudioDownloadClick(els.playerDownloadLink, event);
       });
     }
 
@@ -11801,6 +12466,29 @@
 
     if (typeof document.addEventListener === "function") {
       document.addEventListener("keydown", (event) => {
+        if (event.key === "Tab" && !event.defaultPrevented) {
+          if (isSettingsPageVisible()) return;
+          const activeDrawer = getActiveDrawer();
+          if (!activeDrawer || hasTopLayerOverlayOverDrawer()) return;
+          const tabbables = getDrawerTabbables(activeDrawer);
+          if (tabbables.length === 0) {
+            event.preventDefault();
+            safeFocus(activeDrawer);
+            return;
+          }
+          const active = document.activeElement;
+          const idx = tabbables.indexOf(active);
+          if (!event.shiftKey) {
+            if (idx === -1 || idx === tabbables.length - 1) {
+              event.preventDefault();
+              safeFocus(tabbables[0]);
+            }
+          } else if (idx <= 0) {
+            event.preventDefault();
+            safeFocus(tabbables[tabbables.length - 1]);
+          }
+          return;
+        }
         if (event.key === "Escape" && !event.defaultPrevented) {
           if (isSettingsPageVisible()) return;
           if (els.projectContextMenu && !els.projectContextMenu.hidden) {
@@ -11825,12 +12513,32 @@
           }
         }
       });
+      document.addEventListener("focusin", (event) => {
+        if (isSettingsPageVisible()) return;
+        const activeDrawer = getActiveDrawer();
+        if (!activeDrawer || hasTopLayerOverlayOverDrawer()) return;
+        const target = event && event.target ? event.target : null;
+        if (!target || typeof activeDrawer.contains !== "function") return;
+        if (activeDrawer.contains(target)) return;
+        if (els.toastBanner && typeof els.toastBanner.contains === "function" && els.toastBanner.contains(target)) {
+          return;
+        }
+        focusFirstInDrawer(activeDrawer);
+      });
     }
     if (typeof window.matchMedia === "function") {
       const desktopMq = window.matchMedia("(min-width: 1020px)");
       if (typeof desktopMq.addEventListener === "function") {
         desktopMq.addEventListener("change", (evt) => {
           if (evt.matches) closeDrawers();
+        });
+      }
+      const tabletMq = window.matchMedia("(min-width: 768px)");
+      if (typeof tabletMq.addEventListener === "function") {
+        tabletMq.addEventListener("change", (evt) => {
+          if (evt.matches && els.libraryDrawer && els.libraryDrawer.classList.contains("is-drawer-open")) {
+            closeDrawers();
+          }
         });
       }
     }
@@ -12052,7 +12760,16 @@
         apiRequest,
         onPlaySpan: (spanId) => {
           const player = playerApi();
-          if (player) player.playSpan(spanId);
+          if (!player) return;
+          const curTrack = player.getState().track;
+          if (curTrack && curTrack.kind === "merged" && state.projectDetail) {
+            const activeCh = getSelectedChapter(state.projectDetail);
+            if (activeCh && activeCh.audio_ready && activeCh.audio_url && !activeCh.audio_stale) {
+              syncPlayerForChapter(state.projectDetail, activeCh, { autoplay: true, preferChapter: true });
+              return;
+            }
+          }
+          player.playSpan(spanId);
         },
         onRunContinue: () => handlePrimaryAction(),
         onRepairSpeakers: (projectId, chapterId) => runSpeakerRepair(projectId, chapterId),
@@ -12069,10 +12786,19 @@
           if (r) r.setActiveCue(cue, opts);
         },
         onTimelineLoaded: (meta) => {
+          if (!meta || meta.kind !== "chapter" || meta.chapterId === null || meta.chapterId === undefined) {
+            return;
+          }
           const r = readerApi();
           if (r) r.setTimelineMeta(meta);
         },
         onError: (msg) => showToast(msg, "error"),
+        onStaleTrack: (track) => {
+          handleStaleOrBrokenAudioTrack(track, { isAudioError: false });
+        },
+        onAudioError: (track) => {
+          handleStaleOrBrokenAudioTrack(track, { isAudioError: true });
+        },
       });
     }
 

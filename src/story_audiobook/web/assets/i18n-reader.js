@@ -54,6 +54,12 @@
     "Sách nói": "Audiobook",
     "Chưa chọn chương phát": "No chapter selected for playback",
     "Không phát được tệp MP3 này.": "Could not play this MP3 file.",
+    "Tải MP3 chương hiện tại": "Download current chapter MP3",
+    "Tải MP3 chương": "Download chapter MP3",
+    "Tải tệp MP3 gộp": "Download merged MP3",
+    "Tải MP3 gộp ({scope})": "Download merged MP3 ({scope})",
+    "MP3 gộp · {scope}": "Merged MP3 · {scope}",
+    "Toàn bộ truyện": "Entire book",
 
     // phase-translation.js
     "So sánh bản gốc và bản dịch": "Compare original and translation",

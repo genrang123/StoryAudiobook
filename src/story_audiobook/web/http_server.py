@@ -46,6 +46,7 @@ from .service import (
     WebServiceError,
     parse_optional_expected_ai,
     parse_optional_expected_run,
+    parse_optional_media_pins,
     sanitize_upload_filename,
 )
 
@@ -197,6 +198,39 @@ def _parse_optional_volume_id(raw: object) -> tuple[int | None, bool]:
         if cleaned.isdigit() and int(cleaned) > 0:
             return int(cleaned), False
     raise WebServiceError(t("Mã tập không hợp lệ."), status=400, code="invalid_volume")
+
+
+def _parse_optional_query_expected_run(query: dict[str, list[str]]) -> int | None:
+    raw_values = query.get("expected_run_number")
+    if raw_values is None:
+        return None
+    if len(raw_values) != 1:
+        raise WebServiceError(
+            t("Mã phiên bản (expected_run_number) không hợp lệ."),
+            status=400,
+            code="invalid_expected_run",
+        )
+    cleaned = raw_values[0].strip()
+    if not cleaned or not cleaned.isascii() or not cleaned.isdigit() or int(cleaned) <= 0:
+        raise WebServiceError(
+            t("Mã phiên bản (expected_run_number) không hợp lệ."),
+            status=400,
+            code="invalid_expected_run",
+        )
+    return int(cleaned)
+
+
+def _parse_optional_header_expected_run(raw_header: str | None) -> int | None:
+    if raw_header is None:
+        return None
+    cleaned = raw_header.strip()
+    if not cleaned or not cleaned.isascii() or not cleaned.isdigit() or int(cleaned) <= 0:
+        raise WebServiceError(
+            t("Mã phiên bản (expected_run_number) không hợp lệ."),
+            status=400,
+            code="invalid_expected_run",
+        )
+    return int(cleaned)
 
 
 def _content_disposition_attachment(filename: str) -> str:
@@ -546,6 +580,50 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                 details=exc.details,
             ) from exc
 
+    def _serve_audio_handle(
+        self,
+        handle: BinaryIO,
+        download_name: str,
+        *,
+        download: bool,
+        content_type: str = "audio/mpeg",
+        file_size: int | None = None,
+    ) -> None:
+        actual_size = os.fstat(handle.fileno()).st_size if file_size is None else file_size
+        range_header = self.headers.get("Range")
+        start, length = 0, actual_size
+        content_range = None
+        status = HTTPStatus.OK
+        if range_header:
+            parsed_range = _parse_byte_range(range_header, actual_size)
+            if parsed_range is None:
+                status = HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE
+                content_range = f"bytes */{actual_size}"
+                length = 0
+            else:
+                start, end = parsed_range
+                status = HTTPStatus.PARTIAL_CONTENT
+                content_range = f"bytes {start}-{end}/{actual_size}"
+                length = end - start + 1
+
+        try:
+            self.send_response(status)
+            self._send_security_headers()
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if content_range is not None:
+                self.send_header("Content-Range", content_range)
+            if status != HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE:
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "no-store")
+                if download:
+                    self.send_header("Content-Disposition", _content_disposition_attachment(download_name))
+            self.end_headers()
+            if self.command != "HEAD" and length:
+                self._stream_file_slice(handle, start, length)
+        except OSError:
+            self.close_connection = True
+
     def _serve_audio_file(
         self,
         path: Path,
@@ -564,40 +642,12 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
             ) from exc
 
         with handle:
-            file_size = os.fstat(handle.fileno()).st_size
-            range_header = self.headers.get("Range")
-            start, length = 0, file_size
-            content_range = None
-            status = HTTPStatus.OK
-            if range_header:
-                parsed_range = _parse_byte_range(range_header, file_size)
-                if parsed_range is None:
-                    status = HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE
-                    content_range = f"bytes */{file_size}"
-                    length = 0
-                else:
-                    start, end = parsed_range
-                    status = HTTPStatus.PARTIAL_CONTENT
-                    content_range = f"bytes {start}-{end}/{file_size}"
-                    length = end - start + 1
-
-            try:
-                self.send_response(status)
-                self._send_security_headers()
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Content-Length", str(length))
-                if content_range is not None:
-                    self.send_header("Content-Range", content_range)
-                if status != HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE:
-                    self.send_header("Content-Type", content_type)
-                    self.send_header("Cache-Control", "no-store")
-                    if download:
-                        self.send_header("Content-Disposition", _content_disposition_attachment(download_name))
-                self.end_headers()
-                if self.command != "HEAD" and length:
-                    self._stream_file_slice(handle, start, length)
-            except OSError:
-                self.close_connection = True
+            self._serve_audio_handle(
+                handle,
+                download_name,
+                download=download,
+                content_type=content_type,
+            )
 
     def _serve_audio_bytes(self, content: bytes, content_type: str) -> None:
         total_size = len(content)
@@ -815,11 +865,19 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                 project_id = unquote(chapter_match.group(1))
                 chapter_id = int(chapter_match.group(2))
                 download = query.get("download", ["0"])[0] in {"1", "true", "yes"}
-                with self.server.service.open_chapter_audio_stream(project_id, chapter_id) as (
-                    audio_path,
-                    download_name,
-                ):
-                    self._serve_audio_file(audio_path, download_name, download=download)
+                expected_run, expected_rev = parse_optional_media_pins(query)
+                with self.server.service.open_chapter_audio_stream(
+                    project_id,
+                    chapter_id,
+                    expected_run_number=expected_run,
+                    expected_audio_revision=expected_rev,
+                ) as stream:
+                    self._serve_audio_handle(
+                        stream.handle,
+                        stream.download_name,
+                        download=download,
+                        file_size=stream.file_size,
+                    )
                 return
 
             project_match = _PROJECT_SUB_RE.fullmatch(path)
@@ -839,7 +897,7 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                     return
                 if sub == "job":
                     run_param = query.get("expected_run_number")
-                    expected_run: int | None = None
+                    expected_job_run: int | None = None
                     if run_param is not None and run_param[0].strip():
                         raw_r = run_param[0].strip()
                         if not raw_r.isdigit() or int(raw_r) <= 0:
@@ -848,9 +906,9 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                                 status=400,
                                 code="invalid_expected_run",
                             )
-                        expected_run = int(raw_r)
+                        expected_job_run = int(raw_r)
                     job_payload = self.server.service.get_project_job(
-                        project_id, expected_run_number=expected_run
+                        project_id, expected_run_number=expected_job_run
                     )
                     self._send_json(HTTPStatus.OK, job_payload)
                     return
@@ -858,10 +916,19 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                     vol_param = query.get("volume_id")
                     vol_id = _parse_optional_volume_id(vol_param[0])[0] if vol_param is not None else None
                     download = query.get("download", ["0"])[0] in {"1", "true", "yes"}
+                    expected_run, expected_rev = parse_optional_media_pins(query)
                     with self.server.service.open_merged_audio_stream(
-                        project_id, volume_id=vol_id
-                    ) as (audio_path, download_name):
-                        self._serve_audio_file(audio_path, download_name, download=download)
+                        project_id,
+                        volume_id=vol_id,
+                        expected_run_number=expected_run,
+                        expected_audio_revision=expected_rev,
+                    ) as stream:
+                        self._serve_audio_handle(
+                            stream.handle,
+                            stream.download_name,
+                            download=download,
+                            file_size=stream.file_size,
+                        )
                     return
 
             preview_stream = dispatch_studio_voice_preview_get(self.server.studio_controller, path)
@@ -914,12 +981,24 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
 
         parsed = urlsplit(self.path)
         path = parsed.path
+        query = parse_qs(parsed.query, keep_blank_values=True)
 
         try:
             self._check_mutation_guards()
 
             if path == "/api/settings":
                 body = self._read_json_body()
+                query_expected_run = _parse_optional_query_expected_run(query)
+                if query_expected_run is not None:
+                    if "expected_run_number" in body:
+                        body_expected_run = parse_optional_expected_run(body)
+                        if body_expected_run is not None and body_expected_run != query_expected_run:
+                            raise WebServiceError(
+                                t("Mã phiên bản (expected_run_number) không hợp lệ."),
+                                status=400,
+                                code="invalid_expected_run",
+                            )
+                    body["expected_run_number"] = query_expected_run
                 self._send_json(HTTPStatus.OK, self.server.service.save_settings(body))
                 return
 
@@ -994,8 +1073,28 @@ class StoryAudiobookRequestHandler(BaseHTTPRequestHandler):
                 if sub == "volumes":
                     safe_filename, temp_path, _ = self._read_uploaded_file()
                     try:
+                        query_expected_run = _parse_optional_query_expected_run(query)
+                        header_expected_run = _parse_optional_header_expected_run(
+                            self.headers.get("X-Expected-Run-Number")
+                        )
+                        if (
+                            query_expected_run is not None
+                            and header_expected_run is not None
+                            and query_expected_run != header_expected_run
+                        ):
+                            raise WebServiceError(
+                                t("Mã phiên bản (expected_run_number) không hợp lệ."),
+                                status=400,
+                                code="invalid_expected_run",
+                            )
+                        expected_run = (
+                            query_expected_run if query_expected_run is not None else header_expected_run
+                        )
                         detail = self.server.service.append_volume_from_upload(
-                            project_id, safe_filename, temp_path
+                            project_id,
+                            safe_filename,
+                            temp_path,
+                            expected_run_number=expected_run,
                         )
                     finally:
                         self.server.service.cleanup_temp_upload(temp_path)

@@ -1652,3 +1652,112 @@ def test_stream_envelope_handles_usage_only_null_delta_and_empty_data() -> None:
     assert envelope['choices'][0]['finish_reason'] == 'stop'
     assert envelope['usage'] == {'prompt_tokens': 10, 'completion_tokens': 7}
     assert capture.transport['done'] is True
+
+
+@pytest.mark.parametrize(
+    ('declared', 'sent_body', 'cap', 'expect_uncertain', 'expect_reason'),
+    [
+        (2000, b'{"choices":[', 1024, True, 'Connection interrupted while awaiting chat response'),
+        (2000, b'', 1024, True, 'Connection interrupted while awaiting chat response'),
+        (2000, b'{"choices":[]}', 1024, True, 'Connection interrupted while awaiting chat response'),
+        (10000, b'{"choices":[', 64, True, 'Connection interrupted while awaiting chat response'),
+        (10000, b'x' * 200, 64, False, 'Chat response exceeded maximum allowed size'),
+    ],
+)
+def test_nonstream_truncated_content_length_is_uncertain_and_preserves_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    declared: int,
+    sent_body: bytes,
+    cap: int,
+    expect_uncertain: bool,
+    expect_reason: str,
+) -> None:
+    monkeypatch.setattr('story_audiobook.chat.chat_client._MAX_RESPONSE_BYTES', cap)
+    secret = 'sk-truncated-secret'
+    posts = 0
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            nonlocal posts
+            posts += 1
+            _ = _read_json_body(self)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(declared))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            if sent_body:
+                self.wfile.write(sent_body)
+            self.close_connection = True
+
+    with _LoopbackServer(Handler) as srv:
+        client = ChatClient(ChatConfig(srv.url(), 'm', streaming=False), api_key=secret)
+        with pytest.raises(ChatError) as failure:
+            complete_unit(client, 'Analyze', {'text': 'hello'}, {}, kind='script', chapter=1, unit=0)
+
+    assert posts == 1
+    assert failure.value.uncertain is expect_uncertain
+    assert str(failure.value) == expect_reason
+    log = record_failure(tmp_path, failure.value, stage='script')
+    assert log is not None
+    row = json.loads(log.read_text(encoding='utf-8'))
+    assert row['uncertain'] is expect_uncertain
+    assert secret not in log.read_text(encoding='utf-8')
+    if expect_uncertain:
+        assert row['transport']['error'] == {
+            'type': 'IncompleteRead',
+            'partial_bytes': len(sent_body),
+            'expected_bytes': declared - len(sent_body),
+        }
+    else:
+        assert row['transport']['received_bytes'] == cap + 1
+
+
+@pytest.mark.parametrize(
+    ('sent_body', 'cap', 'expect_ok', 'expect_uncertain'),
+    [
+        (b'{"choices":[', 1024, False, True),
+        (b'', 1024, False, True),
+        (b'{"choices":[{"message":{"content":"{\\"ok\\":true}"}}]}', 1024, True, False),
+        (b'x' * 200, 64, False, False),
+    ],
+)
+def test_nonstream_close_delimited_truncation_is_uncertain_and_preserves_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    sent_body: bytes,
+    cap: int,
+    expect_ok: bool,
+    expect_uncertain: bool,
+) -> None:
+    monkeypatch.setattr('story_audiobook.chat.chat_client._MAX_RESPONSE_BYTES', cap)
+    posts = 0
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            nonlocal posts
+            posts += 1
+            _ = _read_json_body(self)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            if sent_body:
+                self.wfile.write(sent_body)
+            self.close_connection = True
+
+    with _LoopbackServer(Handler) as srv:
+        client = ChatClient(ChatConfig(srv.url(), 'm', streaming=False))
+        if expect_ok:
+            assert client.complete('Analyze', {'text': 'hello'}, kind='script') == {'ok': True}
+        else:
+            with pytest.raises(ChatError) as failure:
+                client.complete('Analyze', {'text': 'hello'}, kind='script')
+            assert failure.value.uncertain is expect_uncertain
+    assert posts == 1

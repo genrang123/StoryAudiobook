@@ -933,3 +933,307 @@ def test_assign_voices_respects_locks_and_reuses_returning_character_voices(tmp_
         assert len(asked) == 1
         assert resolve_id(project, 'Alice') == alice
         assert internal_id(project, bob) is not None
+
+
+def test_analyze_book_restart_preflight_and_inactive_run_preservation(tmp_path):
+    from story_audiobook.projects import volume_runs
+
+    with _project(tmp_path, 'Hello.') as project:
+        # Build Run 1 (inactive) and Run 2 (active) with distinct manual edits, audio, and Run 1 uncertain receipt.
+        run_cids: list[int] = []
+        run_mp3s: list[Path] = []
+        for idx in (1, 2):
+            if idx == 2:
+                volume_runs.new_run(project, 1)
+            cid = project.chapters()[0].id
+            run_cids.append(cid)
+            with project.script_transaction():
+                project.apply_analysis(cid, 0, 6, [AnalysisSpan(0, 6, 'narrator', '')], [], {})
+            project.set_translation(project.spans(cid)[0].id, 'vi', f'User edit {idx}')
+            mp3 = project.audio_path(cid, 'vi')
+            mp3.parent.mkdir(parents=True, exist_ok=True)
+            mp3.write_bytes(f'mp3-{idx}'.encode())
+            run_mp3s.append(mp3)
+            with project.script_transaction():
+                project.db.execute("INSERT INTO audio VALUES (?,'vi',?,1)", (cid, f'fp-{idx}'))
+                project.db.execute("INSERT INTO chapter_runs VALUES (?,'analyze','','done')", (cid,))
+            if idx == 1:
+                with project.script_transaction():
+                    project.db.execute("INSERT INTO work VALUES (?,'script','vi',0,'f','uncertain')", (cid,))
+
+        before_edits = list(project.db.execute('SELECT edited FROM translations ORDER BY span'))
+        assert before_edits == [('User edit 1',), ('User edit 2',)]
+
+        # 1) Missing AI config rejects restart before deleting either run's edits, files, or uncertain receipt.
+        with pytest.raises(ValueError, match='máy chủ AI'):
+            analyze_book(project, None, lambda _: None, lambda: False, volume_id=1, restart=True)
+        assert list(project.db.execute('SELECT edited FROM translations ORDER BY span')) == before_edits
+        assert project.db.execute("SELECT count(*) FROM work WHERE state='uncertain'").fetchone() == (1,)
+        assert all(p.exists() for p in run_mp3s)
+
+        # 2) Missing endpoint consent rejects restart before deleting anything.
+        endpoint = _Endpoint()
+        with pytest.raises(ValueError, match='cấp quyền'):
+            analyze_book(project, endpoint, lambda _: None, lambda: False, volume_id=1, restart=True)
+        assert endpoint.calls == 0
+        assert list(project.db.execute('SELECT edited FROM translations ORDER BY span')) == before_edits
+        assert project.db.execute("SELECT count(*) FROM work WHERE state='uncertain'").fetchone() == (1,)
+        assert all(p.exists() for p in run_mp3s)
+
+        # 3) Single-chapter restart with missing AI also preserves chapter_runs and edits.
+        with pytest.raises(ValueError, match='máy chủ AI'):
+            analyze_book(project, None, lambda _: None, lambda: False, volume_id=1, chapter_id=run_cids[1], restart=True)
+        assert project.status(run_cids[1], 'analyze', '') == 'done'
+        assert list(project.db.execute('SELECT edited FROM translations ORDER BY span')) == before_edits
+
+        # 4) Active-run uncertain translation receipt blocks full-volume restart before resetting anything.
+        project.allow_endpoint(endpoint.config.base_url)
+        with project.script_transaction():
+            project.db.execute("INSERT INTO work VALUES (?,'translate','vi',1,'f-tr','uncertain')", (run_cids[1],))
+        with pytest.raises(UncertainError):
+            analyze_book(project, endpoint, lambda _: None, lambda: False, volume_id=1, restart=True)
+        assert endpoint.calls == 0
+        assert list(project.db.execute('SELECT edited FROM translations ORDER BY span')) == before_edits
+        assert project.db.execute("SELECT count(*) FROM work WHERE state='uncertain'").fetchone() == (2,)
+        assert all(p.exists() for p in run_mp3s)
+
+        # Clear only active-run uncertain receipt; keep inactive Run 1's uncertain receipt intact.
+        with project.script_transaction():
+            project.db.execute("DELETE FROM work WHERE chapter=? AND kind='translate'", (run_cids[1],))
+
+        # 5) Valid restart resets ONLY active Run 2 while keeping inactive Run 1's edit, MP3, and uncertain receipt!
+        analyze_book(project, endpoint, lambda _: None, lambda: False, volume_id=1, restart=True)
+        assert endpoint.calls > 0
+        assert not run_mp3s[1].exists()
+        assert run_mp3s[0].read_bytes() == b'mp3-1'
+        assert project.spans(run_cids[0], 'vi')[0].translation == 'User edit 1'
+        assert project.db.execute(
+            "SELECT chapter, kind, state FROM work WHERE state='uncertain'"
+        ).fetchall() == [(run_cids[0], 'script', 'uncertain')]
+        assert len(volume_runs.list_runs(project, 1)) == 2
+
+
+def test_orphan_uncertain_prescan_and_chunks_block_restart_and_allow_explicit_retry(tmp_path: Path) -> None:
+    from story_audiobook.projects.importers import load_epub
+    from test_quick_project import build_epub
+
+    epub = build_epub(tmp_path / 'book.epub', ['en'], [('Ch 1', 'A single sentence.')])
+    endpoint = _Endpoint()
+    with Project(tmp_path / 'proj', create=True) as project:
+        project.import_book(epub, load_epub(epub)[0])
+        project.allow_endpoint(endpoint.config.base_url)
+        ch = project.chapters()[0]
+        with project.script_transaction():
+            project.db.execute(
+                "INSERT INTO volume_prescans(volume_id,run_number,fingerprint,state,result) "
+                "VALUES (1,1,'legacy-fp','uncertain','')"
+            )
+
+        with pytest.raises(UncertainError):
+            analyze_book(project, endpoint, lambda _: None, lambda: False, volume_id=1)
+        assert endpoint.calls == 0
+
+        # Restart must NOT wipe durable uncertain volume_prescans without explicit confirmation.
+        with pytest.raises(UncertainError):
+            analyze_book(project, endpoint, lambda _: None, lambda: False, volume_id=1, restart=True)
+        assert endpoint.calls == 0
+        assert project.db.execute('SELECT state FROM volume_prescans WHERE volume_id=1').fetchone() == ('uncertain',)
+
+        # Explicit retry_uncertain=True succeeds and clears durable uncertain receipt.
+        analyze_book(project, endpoint, lambda _: None, lambda: False, volume_id=1, retry_uncertain=True)
+        assert endpoint.kinds == ['prescan', 'script']
+        assert project.db.execute('SELECT state FROM volume_prescans WHERE volume_id=1').fetchone() == ('done',)
+
+        # Orphan Phase-2 script_chunks uncertain receipt blocks translate restart until explicit retry.
+        endpoint.kinds.clear()
+        with project.script_transaction():
+            project.db.execute(
+                "INSERT INTO script_chunks(chapter,version,unit,end_offset,fingerprint,state,result) "
+                "VALUES (?,'vi',0,?,'fp-tr','uncertain','{}')",
+                (ch.id, len(ch.text)),
+            )
+        with pytest.raises(UncertainError):
+            translate_book(project, endpoint, lambda _: None, lambda: False, volume_id=1, restart=True)
+        assert endpoint.kinds == []
+        assert project.db.execute(
+            "SELECT state FROM script_chunks WHERE chapter=? AND version='vi' AND unit=0", (ch.id,)
+        ).fetchone() == ('uncertain',)
+
+        translate_book(project, endpoint, lambda _: None, lambda: False, volume_id=1, retry_uncertain=True)
+        assert endpoint.kinds == ['script_translation']
+        assert project.db.execute(
+            "SELECT state FROM script_chunks WHERE chapter=? AND version='vi' AND unit=0", (ch.id,)
+        ).fetchone() == ('done',)
+
+
+def test_web_service_blocks_second_continue_after_truncated_http_and_orphan_prescan_until_retry_token(
+    tmp_path: Path,
+) -> None:
+    import http.server
+    import shutil
+    import threading
+    from time import monotonic, sleep
+    from story_audiobook.web import WebService
+    from story_audiobook.web.service import WebServiceError
+    from test_web_studio import _RecordingChat, _ready_machine
+
+    posts = 0
+
+    class _TruncatedThenOkHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            nonlocal posts
+            posts += 1
+            length = int(self.headers.get('Content-Length', '0'))
+            body = json.loads(self.rfile.read(length).decode('utf-8'))
+            if posts == 1:
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', '2000')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.wfile.write(b'{"choices":[')
+                self.close_connection = True
+                return
+            payload = json.loads(body['messages'][1]['content'])
+            sentences = payload['sentences']
+            reply = {
+                'pov_type': 'third_person',
+                'pov_character_id': None,
+                'segments': [
+                    {
+                        'first': 1,
+                        'last': len(sentences),
+                        'type': 'narration',
+                        'speaker_id': 'n',
+                        'emotion': 'neutral',
+                        'pov_type': 'third_person',
+                        'pov_character_id': None,
+                        'addressee_kind': 'unknown',
+                        'addressee_id': None,
+                    }
+                ],
+                'temp_entities': [],
+                'facts': [],
+                'aliases': [],
+                'pauses': [],
+            }
+            encoded = json.dumps({'choices': [{'message': {'content': json.dumps(reply)}}]}).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _TruncatedThenOkHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f'http://127.0.0.1:{server.server_port}/v1'
+        lib = tmp_path / 'lib1'
+        book = lib / 'book'
+        lib.mkdir()
+        src = lib / 'book.txt'
+        src.write_text('Hello.', encoding='utf-8')
+        with Project(book, create=True) as p:
+            p.import_book(src, [DraftChapter('Ch 1', 'Hello.')])
+            for key, value in [('base_url', url), ('model', 'synthetic'), ('streaming', '0'), ('mode', 'prompt')]:
+                p.set_setting(key, value)
+            p.allow_endpoint(url)
+
+        m1 = tmp_path / 'm1'
+        m1.mkdir()
+        service = WebService(
+            lib,
+            machine=_ready_machine(m1, endpoint=url, model='synthetic'),
+            get_secret_fn=lambda _: '',
+            installed_tts_fn=lambda _: {},
+            which_fn=shutil.which,
+        )
+        rc, _ = service.start_run('book', mode='single', phase='analyze', expected_run_number=1)
+        assert rc == 202
+        deadline = monotonic() + 10
+        job = service.get_project_job('book')['job']
+        while job['active'] and monotonic() < deadline:
+            sleep(0.02)
+            job = service.get_project_job('book')['job']
+        assert job['status'] == 'uncertain' and job['uncertain'] is True
+        assert posts == 1
+
+        # Second ordinary Continue without retry_token must be blocked (409) without resending.
+        with pytest.raises(WebServiceError) as blocked:
+            service.start_run('book', mode='continue', expected_run_number=1)
+        assert blocked.value.status == 409
+        assert blocked.value.code == 'uncertain_confirmation_required'
+        retry_token = str(blocked.value.details['retry_token'])
+        assert retry_token and posts == 1
+
+        # Explicit retry with retry_token succeeds.
+        rc2, _ = service.start_run('book', mode='single', phase='analyze', expected_run_number=1, retry_token=retry_token)
+        assert rc2 == 202
+        deadline = monotonic() + 10
+        job = service.get_project_job('book')['job']
+        while job['active'] and monotonic() < deadline:
+            sleep(0.02)
+            job = service.get_project_job('book')['job']
+        assert job['status'] == 'completed'
+        assert posts == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    # Part B: Durable uncertain volume_prescans without matching work row blocks until retry_token, then succeeds.
+    lib2 = tmp_path / 'lib2'
+    book2 = lib2 / 'epub-book'
+    lib2.mkdir()
+    epub_src = lib2 / 'book.epub'
+    epub_src.write_bytes(b'epub fixture')
+    fake_url = 'http://127.0.0.1:19876/v1'
+    with Project(book2, create=True) as p:
+        p.append_volume(epub_src, [DraftChapter('Ch 1', 'A single sentence.')])
+        p.set_setting('source_language', 'en')
+        p.allow_endpoint(fake_url)
+        with p.script_transaction():
+            p.db.execute(
+                "INSERT INTO volume_prescans(volume_id,run_number,fingerprint,state,result) "
+                "VALUES (1,1,'legacy-fp','uncertain','')"
+            )
+    calls: list[tuple[str, dict[str, object]]] = []
+    m2 = tmp_path / 'm2'
+    m2.mkdir()
+    service2 = WebService(
+        lib2,
+        machine=_ready_machine(m2, endpoint=fake_url, model='synthetic'),
+        get_secret_fn=lambda _: '',
+        installed_tts_fn=lambda _: {},
+        which_fn=shutil.which,
+        chat_factory=lambda cfg, *_args: _RecordingChat(cfg, calls),  # type: ignore[arg-type]
+    )
+    with pytest.raises(WebServiceError) as blocked_vp:
+        service2.start_run('epub-book', mode='single', phase='analyze', volume_id=1, expected_run_number=1)
+    assert blocked_vp.value.status == 409
+    assert blocked_vp.value.code == 'uncertain_confirmation_required'
+    vp_token = str(blocked_vp.value.details['retry_token'])
+    assert vp_token and calls == []
+
+    rc3, _ = service2.start_run(
+        'epub-book',
+        mode='single',
+        phase='analyze',
+        volume_id=1,
+        expected_run_number=1,
+        retry_token=vp_token,
+    )
+    assert rc3 == 202
+    deadline = monotonic() + 10
+    job2 = service2.get_project_job('epub-book')['job']
+    while job2['active'] and monotonic() < deadline:
+        sleep(0.02)
+        job2 = service2.get_project_job('epub-book')['job']
+    assert job2['status'] == 'completed'
+    assert [c[0] for c in calls] == ['prescan', 'script']
+    with Project(book2) as p:
+        assert p.db.execute('SELECT state FROM volume_prescans WHERE volume_id=1').fetchone() == ('done',)

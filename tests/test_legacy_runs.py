@@ -231,3 +231,172 @@ def test_pre_volume_project_imports_without_migrating_original(tmp_path):
     with Project(root) as original:
         original.set_setting('later_edit', 'retain')
     assert not adopted_paths([dest])
+
+
+def _web_service(library: Path):
+    from story_audiobook.web import WebService
+    from test_web import _FakeMachine
+
+    return WebService(
+        library,
+        machine=_FakeMachine(),
+        get_secret_fn=lambda _u: '',
+        set_secret_fn=lambda _u, _v: None,
+        installed_tts_fn=lambda _e: {},
+        which_fn=lambda _c: None,
+    )
+
+
+def _make_merged_only(root: Path, payload: bytes) -> Path:
+    from story_audiobook.pipeline.backend import Runner
+
+    with Project(root) as p:
+        ch = p.chapters()[0]
+        audio = p.audio_path(ch.id, 'vi')
+        audio.parent.mkdir(parents=True, exist_ok=True)
+        audio.write_bytes(payload)
+        with p.script_transaction():
+            p.db.execute("INSERT OR REPLACE INTO audio VALUES (?,'vi','fp-merged',1)", (ch.id,))
+
+        def combine(files: list[Path], output: Path) -> None:
+            output.write_bytes(b''.join(f.read_bytes() for f in files))
+
+        Runner(p).merge_audio([ch], 'vi', 1, lambda _: None, merge=combine)
+        playable = p.audio_current_path(ch.id, 'vi')
+        assert playable is not None and playable.name == 'tap-0001.mp3'
+        assert not p.audio_path(ch.id, 'vi').exists()
+        return playable
+
+
+def test_legacy_import_preserves_merged_only_audio_for_main_run_and_remapped_ids(tmp_path):
+    # Case 1: Single legacy run with merged-only tap-0001.mp3
+    lib_single = tmp_path / 'single'
+    lib_single.mkdir()
+    source = old_run(lib_single, 1)
+    old_playable = _make_merged_only(source, b'ID3-local-legacy-audio')
+    before = snapshot(source)
+
+    group, = discover_legacy([source])
+    dest = lib_single / 'adopted'
+    import_legacy(group, source, dest, 'Collection')
+
+    assert snapshot(source) == before
+    assert old_playable.exists()
+    assert import_warnings(dest) == []
+    with Project(dest) as p:
+        ch, = p.chapters()
+        adopted_playable = p.audio_current_path(ch.id, 'vi')
+        assert adopted_playable is not None and adopted_playable.name == 'tap-0001.mp3'
+        assert adopted_playable.read_bytes() == b'ID3-local-legacy-audio'
+
+    svc = _web_service(lib_single)
+    try:
+        listed = svc.list_projects()
+        assert [item['id'] for item in listed] == ['adopted']
+        assert listed[0]['current_audio_chapters'] == 1
+        detail = svc.get_project_detail('adopted')
+        assert detail['merged_audio']['available'] is True
+        with svc.open_merged_audio_stream('adopted', volume_id=1) as stream:
+            assert stream.handle.read() == b'ID3-local-legacy-audio'
+    finally:
+        svc.close()
+
+    # Case 2: Multi-run group where Run 2 is selected as main (chapter ID remaps 1 -> 2) with merged-only audio
+    lib_multi = tmp_path / 'multi'
+    lib_multi.mkdir()
+    run1, run2 = old_run(lib_multi, 1), old_run(lib_multi, 2)
+    _make_merged_only(run2, b'ID3-run2-merged-main')
+    group2, = discover_legacy([run1, run2])
+    dest2 = lib_multi / 'adopted-multi'
+    import_legacy(group2, run2, dest2, 'Multi Merged')
+    with Project(dest2) as p:
+        ch, = p.chapters()
+        assert ch.id == 2
+        adopted_playable = p.audio_current_path(ch.id, 'vi')
+        assert adopted_playable is not None and adopted_playable.name == 'tap-0001.mp3'
+        assert adopted_playable.read_bytes() == b'ID3-run2-merged-main'
+
+
+def test_legacy_import_refuses_non_main_merged_only_audio_without_hiding_original(tmp_path):
+    lib = tmp_path / 'non_main_merged'
+    lib.mkdir()
+    run1, run2 = old_run(lib, 1), old_run(lib, 2)
+    _make_merged_only(run2, b'ID3-run2-only-playable')
+    before1, before2 = snapshot(run1), snapshot(run2)
+
+    group, = discover_legacy([run1, run2])
+    dest = lib / 'adopted'
+    with pytest.raises(ValueError, match='audio gộp'):
+        import_legacy(group, run1, dest, 'Collection')
+
+    assert not dest.exists()
+    assert snapshot(run1) == before1 and snapshot(run2) == before2
+    svc = _web_service(lib)
+    try:
+        assert {item['id'] for item in svc.list_projects()} == {run1.name, run2.name}
+    finally:
+        svc.close()
+
+
+def test_legacy_import_refuses_nested_project_runs_and_keeps_original_visible(tmp_path):
+    from story_audiobook.projects import project_runs
+
+    lib = tmp_path / 'nested'
+    lib.mkdir()
+    source = old_run(lib, 1)
+    # Capture LegacyGroup before adding nested project run to test direct import_legacy refusal too.
+    pre_group, = discover_legacy([source])
+
+    with Project(source) as p:
+        project_runs.new_run(p)
+        ch = p.chapters()[0]
+        with p.script_transaction():
+            p.apply_analysis(
+                ch.id,
+                0,
+                len(ch.text),
+                [AnalysisSpan(0, len(ch.text), 'narrator', '')],
+                [],
+                {},
+            )
+        p.set_translation(p.spans(ch.id)[0].id, 'vi', 'Other version manual edit')
+
+    assert discover_legacy([source]) == []
+
+    dest = lib / 'adopted'
+    with pytest.raises(ValueError, match=r'\.project-runs'):
+        import_legacy(pre_group, source, dest, 'Collection')
+    assert not dest.exists()
+
+    svc = _web_service(lib)
+    try:
+        assert [item['id'] for item in svc.list_projects()] == [source.name]
+    finally:
+        svc.close()
+
+    with Project(source) as p:
+        assert p.spans(p.chapters()[0].id, 'vi')[0].translation == 'Other version manual edit'
+
+    # Also verify that if a previously adopted legacy root later gains a nested .project-runs version,
+    # adopted_paths() stops hiding it so Studio keeps it visible.
+    lib_later = tmp_path / 'later_nested'
+    lib_later.mkdir()
+    orig = old_run(lib_later, 1)
+    grp, = discover_legacy([orig])
+    adopted_dest = lib_later / 'adopted'
+    import_legacy(grp, orig, adopted_dest, 'Adopted')
+    assert adopted_paths([orig, adopted_dest]) == {orig}
+
+    with Project(orig) as p:
+        project_runs.new_run(p)
+        ch = p.chapters()[0]
+        with p.script_transaction():
+            p.apply_analysis(ch.id, 0, len(ch.text), [AnalysisSpan(0, len(ch.text), 'narrator', '')], [], {})
+        p.set_translation(p.spans(ch.id)[0].id, 'vi', 'Later nested edit')
+
+    assert adopted_paths([orig, adopted_dest]) == set()
+    svc2 = _web_service(lib_later)
+    try:
+        assert {item['id'] for item in svc2.list_projects()} == {orig.name, adopted_dest.name}
+    finally:
+        svc2.close()
