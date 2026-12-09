@@ -15,14 +15,23 @@ import stat
 import sys
 import tempfile
 
+from ..json_types import is_dict, is_list
 from .importers import DraftChapter
 from .project_library import checked_title
 from . import registry as character_registry, volume_prescan
 from .store import Project, migrate_v12
 
 _NAME = re.compile(r'([a-f0-9]{24})(?:-run-([1-9][0-9]*))?')
+_VERSION_RE = re.compile(r'[a-z]{2,8}(?:-[a-z0-9]{1,8})*')
 _EPUB = 'source/original.epub'
 _REPORT = 'legacy-import.json'
+_PROJECT_RUNS_DIR = '.project-runs'
+_TRIVIAL_PROJECT_RUN_FILES = frozenset({
+    'catalog.sqlite3',
+    'catalog.sqlite3-wal',
+    'catalog.sqlite3-shm',
+    'catalog.sqlite3-journal',
+})
 _Stamp = tuple[int, int, int, int]
 
 
@@ -59,12 +68,201 @@ def _reader(root: Path) -> sqlite3.Connection:
     return sqlite3.connect((root / 'project.db').as_uri() + '?mode=ro&immutable=1', uri=True)
 
 
+def _project_runs_issue(root: Path) -> str | None:
+    """Return an actionable diagnostic when *root* has nested or non-root .project-runs versions."""
+    runs_dir = root / _PROJECT_RUNS_DIR
+    if not runs_dir.exists() and not runs_dir.is_symlink():
+        return None
+    if runs_dir.is_symlink() or runs_dir.resolve() != runs_dir or not runs_dir.is_dir():
+        return f'Thư mục phiên bản {_PROJECT_RUNS_DIR} không hợp lệ: {root}'
+    for entry in runs_dir.iterdir():
+        if entry.is_symlink() or entry.resolve() != entry:
+            return f'Đường dẫn không an toàn trong {_PROJECT_RUNS_DIR}: {entry}'
+        if entry.name not in _TRIVIAL_PROJECT_RUN_FILES:
+            return (
+                f'Dự án gốc có phiên bản độc lập trong {_PROJECT_RUNS_DIR} ({entry.name}); '
+                f'chưa hỗ trợ nhập tự động để tránh ẩn dữ liệu ở phiên bản khác: {root}'
+            )
+    for name in ('catalog.sqlite3-wal', 'catalog.sqlite3-journal'):
+        sidecar = runs_dir / name
+        if sidecar.exists() and _stamp(sidecar)[2]:
+            raise ValueError(f'Đóng dự án trước khi nhập: {root}')
+    catalog = runs_dir / 'catalog.sqlite3'
+    if not catalog.exists():
+        return None
+    _stamp(catalog)
+    with closing(sqlite3.connect(catalog.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'runs' not in tables:
+            return f'Danh mục {_PROJECT_RUNS_DIR} không hợp lệ: {root}'
+        rows = db.execute('SELECT number, active, main FROM runs ORDER BY number').fetchall()
+        if rows != [(1, 1, 1)]:
+            return (
+                f'Dự án gốc có nhiều phiên bản hoặc đang chọn phiên bản khác trong {_PROJECT_RUNS_DIR}; '
+                f'chưa hỗ trợ nhập tự động để tránh ẩn chỉnh sửa ở phiên bản khác: {root}'
+            )
+        if 'metadata' in tables:
+            row = db.execute("SELECT value FROM metadata WHERE name='project_title'").fetchone()
+            if row and row[0]:
+                return f'Dự án gốc đã có tên hiển thị trong {_PROJECT_RUNS_DIR}: {root}'
+    return None
+
+
+def _parse_audio_export_receipt(
+    raw: str,
+) -> tuple[dict[str, object], list[tuple[int, str]]] | None:
+    if not raw:
+        return None
+    try:
+        saved: object = json.loads(raw)
+    except ValueError:
+        return None
+    if not is_dict(saved):
+        return None
+    raw_chapters = saved.get('chapters')
+    if not is_list(raw_chapters) or not raw_chapters:
+        return None
+    pairs: list[tuple[int, str]] = []
+    for item in raw_chapters:
+        if not is_list(item) or len(item) != 2 or type(item[0]) is not int or not isinstance(item[1], str):
+            return None
+        pairs.append((item[0], item[1]))
+    return dict(saved), pairs
+
+
+def _merged_audio_relpath(version: str, scope: str) -> Path | None:
+    if not _VERSION_RE.fullmatch(version):
+        return None
+    if scope == '1':
+        return Path('audio') / version / 'tap-0001.mp3'
+    if scope == 'all':
+        return Path('audio') / version / 'toan-bo.mp3'
+    return None
+
+
+def _has_unpreserved_merged_only_audio(
+    db: sqlite3.Connection,
+    files: dict[Path, _Stamp],
+) -> list[str]:
+    """Return merged-export relative paths that are the sole playable audio for at least one current chapter."""
+    present = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if 'audio' not in present or 'settings' not in present:
+        return []
+    current_audio = {
+        (int(cid), str(ver))
+        for cid, ver in db.execute('SELECT chapter, version FROM audio WHERE current=1')
+    }
+    if not current_audio:
+        return []
+    merged_only: list[str] = []
+    for name, raw in db.execute("SELECT name, value FROM settings WHERE name LIKE 'audio_export:%'"):
+        parts = str(name).split(':')
+        if len(parts) != 3 or parts[0] != 'audio_export':
+            continue
+        _, version, scope = parts
+        rel = _merged_audio_relpath(version, scope)
+        if rel is None or rel not in files or files[rel][2] <= 0:
+            continue
+        parsed = _parse_audio_export_receipt(str(raw))
+        if parsed is None:
+            continue
+        _, pairs = parsed
+        for cid, _ in pairs:
+            if (cid, version) not in current_audio:
+                continue
+            chapter_rel = Path('audio') / version / f'{cid:04d}.mp3'
+            if chapter_rel not in files or files[chapter_rel][2] <= 0:
+                merged_only.append(rel.as_posix())
+                break
+    return sorted(set(merged_only))
+
+
+def _collect_main_audio_exports(
+    root: Path,
+    project: Project,
+    db: sqlite3.Connection,
+    files: dict[Path, _Stamp],
+    chapters: dict[int, int],
+) -> tuple[set[Path], list[tuple[str, str]], list[tuple[str, str, int]]]:
+    """Copy valid merged exports from main source and build remapped audio_export receipts."""
+    copied: set[Path] = set()
+    receipts: list[tuple[str, str]] = []
+    verified_current: list[tuple[str, str, int]] = []
+    present = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if 'settings' not in present:
+        return copied, receipts, verified_current
+    current_audio: dict[tuple[int, str], str] = (
+        {
+            (int(cid), str(ver)): str(fp)
+            for cid, ver, fp in db.execute('SELECT chapter, version, fingerprint FROM audio WHERE current=1')
+        }
+        if 'audio' in present
+        else {}
+    )
+    included_chapters = [
+        int(cid)
+        for cid, in db.execute(
+            "SELECT id FROM chapters WHERE included AND trim(text, char(9,10,13,32))<>'' ORDER BY id"
+        )
+    ]
+    for name, raw in db.execute("SELECT name, value FROM settings WHERE name LIKE 'audio_export:%'"):
+        key = str(name)
+        parts = key.split(':')
+        if len(parts) != 3 or parts[0] != 'audio_export':
+            continue
+        _, version, scope = parts
+        rel = _merged_audio_relpath(version, scope)
+        if rel is None or rel not in files:
+            continue
+        parsed = _parse_audio_export_receipt(str(raw))
+        if parsed is None:
+            if files[rel][2] > 0 and any(
+                ver == version and (Path('audio') / version / f'{cid:04d}.mp3') not in files
+                for cid, ver in current_audio
+            ):
+                raise ValueError(
+                    f'Không thể ánh xạ biên nhận audio gộp ({rel.as_posix()}) của bản chính: {root}'
+                )
+            continue
+        saved, pairs = parsed
+        if any(cid not in chapters for cid, _ in pairs):
+            if files[rel][2] > 0 and any(
+                (cid, version) in current_audio and (Path('audio') / version / f'{cid:04d}.mp3') not in files
+                for cid, _ in pairs
+            ):
+                raise ValueError(
+                    f'Biên nhận audio gộp ({rel.as_posix()}) tham chiếu chương không hợp lệ: {root}'
+                )
+            continue
+        target = project.output_root / rel
+        target.parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(root / rel, target)
+        copied.add(rel)
+        src_stamp = files[rel]
+        dst_stat = target.stat()
+        remapped = dict(saved)
+        remapped['chapters'] = [[chapters[cid], fp] for cid, fp in pairs]
+        src_matched = saved.get('file') == [src_stamp[2], src_stamp[3]]
+        if src_matched:
+            remapped['file'] = [dst_stat.st_size, dst_stat.st_mtime_ns]
+            if (
+                saved.get('stale') is not True
+                and [cid for cid, _ in pairs] == included_chapters
+                and all(current_audio.get((cid, version)) == fp for cid, fp in pairs)
+            ):
+                verified_current.append((version, scope, chapters[pairs[0][0]]))
+        receipts.append((key, json.dumps(remapped, ensure_ascii=False)))
+    return copied, receipts, verified_current
+
+
 def _inspect(path: Path) -> _Source | None:
     match = _NAME.fullmatch(path.name)
     if not match or path.is_symlink() or path.absolute() != path.resolve():
         return None
     path = path.resolve()
     if (path / '.volume-delete').exists() or (path / _REPORT).exists():
+        return None
+    if _project_runs_issue(path) is not None:
         return None
     stamp = _stamp(path / 'project.db'), _stamp(path / _EPUB)
     if set((path / 'source').iterdir()) != {path / _EPUB}:
@@ -141,9 +339,10 @@ def adopted_paths(project_roots: list[Path]) -> set[Path]:
                     path = Path(original)
                     try:
                         if (tuple(json.loads(db_stamp)) == _stamp(path / 'project.db') and
-                                tuple(json.loads(epub_stamp)) == _stamp(path / _EPUB)):
+                                tuple(json.loads(epub_stamp)) == _stamp(path / _EPUB) and
+                                _project_runs_issue(path) is None):
                             adopted.add(path)
-                    except (OSError, ValueError):
+                    except (OSError, ValueError, sqlite3.Error):
                         continue
         except (OSError, ValueError, sqlite3.Error):
             continue
@@ -345,6 +544,8 @@ def _shared(project: Project, db: sqlite3.Connection, main: sqlite3.Connection, 
             else:
                 warnings.append(f'{name}: trạng thái giọng không hợp lệ; giữ lại trong bản gốc.')
             continue
+        if name.startswith(('audio_export:', 'chapter_audio_receipt:')):
+            continue  # Remapped or regenerated with copied audio exports after selecting the main run.
         if name.startswith('analysis_background:'):
             cid = int(name.split(':')[1])
             if cid in chapters:
@@ -380,13 +581,17 @@ def _shared(project: Project, db: sqlite3.Connection, main: sqlite3.Connection, 
 
 
 def _media(root: Path, project: Project, files: dict[Path, _Stamp], chapters: dict[int, int],
-           is_main: bool) -> list[str]:
+           is_main: bool, *, copied_exports: set[Path] | None = None) -> list[str]:
     warnings: list[str] = []
     skipped: set[str] = set()
+    already_copied = copied_exports or set()
     for path in files:
+        if path in already_copied:
+            continue
         parts = path.parts
-        if path.as_posix() == _EPUB or parts[0] in ('project.db', '.project.lock', 'project.db-shm',
-                                                     'project.db-wal', 'clips'):
+        if (path.as_posix() == _EPUB
+                or parts[0] in ('project.db', '.project.lock', 'project.db-shm', 'project.db-wal', 'clips')
+                or (parts[0] == _PROJECT_RUNS_DIR and len(parts) == 2 and parts[1] in _TRIVIAL_PROJECT_RUN_FILES)):
             continue
         if (len(parts) == 3 and parts[0] == 'audio' and re.fullmatch(r'[0-9]+\.mp3', path.name)
                 and (old := int(path.stem)) in chapters and path.name == f'{old:04d}.mp3'):
@@ -439,6 +644,10 @@ def import_legacy(group: LegacyGroup, main_path: Path, destination: Path, title:
     with ExitStack() as stack:
         for path in sorted(group.paths):
             stack.enter_context(_locked(path))
+        for path in group.paths:
+            issue = _project_runs_issue(path)
+            if issue is not None:
+                raise ValueError(issue)
         if discover_legacy(list(group.paths)) != [group]:
             raise ValueError('Dự án gốc đã thay đổi; chọn lại danh sách trước khi nhập.')
         snapshots = {p: _files(p) for p in group.paths}
@@ -452,10 +661,20 @@ def import_legacy(group: LegacyGroup, main_path: Path, destination: Path, title:
             with (p / _EPUB).open('rb') as stream:
                 if hashlib.file_digest(stream, 'sha256').hexdigest() != group.digest:
                     raise ValueError(f'Nội dung EPUB không khớp SHA-256: {p}')
+            if p != main_path:
+                merged_only = _has_unpreserved_merged_only_audio(db, snapshots[p])
+                if merged_only:
+                    raise ValueError(
+                        'Lượt chạy phụ chỉ còn tệp audio gộp (' + ', '.join(merged_only)
+                        + ') và không còn MP3 từng chương; không thể nhập gộp mà không làm mất audio phát được: '
+                        + str(p)
+                    )
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='.legacy-import-', dir=destination.parent)))
         stage = tmp / 'book'
         warnings: list[str] = []
         origins: list[dict[str, str | int]] = []
+        main_audio_exports: list[tuple[str, str]] = []
+        verified_merged: list[tuple[str, str, int]] = []
         with Project(stage, create=True) as project:
             project.db.execute('CREATE TABLE legacy_origins (original TEXT PRIMARY KEY, volume_id INTEGER NOT NULL '
                                'REFERENCES volumes(id) ON DELETE CASCADE, run INTEGER NOT NULL, '
@@ -480,7 +699,15 @@ def import_legacy(group: LegacyGroup, main_path: Path, destination: Path, title:
                     chapters = dict(zip((r[0] for r in rows), ids, strict=True))
                     characters, spans = _import_rows(project, db, chapters)
                     messages = _shared(project, db, readers[main_path], path == main_path, chapters, characters)
-                    messages += _media(path, project, snapshots[path], chapters, path == main_path)
+                    copied_exports: set[Path] = set()
+                    if path == main_path:
+                        copied_exports, main_audio_exports, verified_merged = _collect_main_audio_exports(
+                            path, project, db, snapshots[path], chapters,
+                        )
+                    messages += _media(
+                        path, project, snapshots[path], chapters, path == main_path,
+                        copied_exports=copied_exports,
+                    )
                     _import_audio_timing(project, db, chapters, spans)
                     warnings.extend(f'{path.name}: {msg}' for msg in messages)
                     project.db.execute('INSERT INTO legacy_origins VALUES (?,1,?,?,?)',
@@ -493,6 +720,8 @@ def import_legacy(group: LegacyGroup, main_path: Path, destination: Path, title:
             volume_runs.set_main(project, 1, main_run)
             with project.db:
                 project.db.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)', saved)
+                if main_audio_exports:
+                    project.db.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)', main_audio_exports)
                 main_source = group.sources[main_run - 1]
                 name = None
                 if main_db.execute("SELECT 1 FROM sqlite_master WHERE name='volumes'").fetchone():
@@ -505,6 +734,11 @@ def import_legacy(group: LegacyGroup, main_path: Path, destination: Path, title:
             from ..pipeline.script_pipeline import audit_saved_scripts
 
             audit_saved_scripts(project)
+            for ver, scope, cid in verified_merged:
+                if project.audio_export_path(cid, ver, current=True, scope=scope) is None:
+                    raise ValueError(
+                        f'Không thể xác minh tệp audio gộp sau khi nhập ({ver}:{scope}); hủy nhập để giữ bản gốc.'
+                    )
             if project.db.execute('PRAGMA foreign_key_check').fetchone():
                 raise ValueError('Bản sao không nhất quán; không nhập dự án.')
         report = {'source_sha256': group.digest, 'main': str(main_path), 'runs': origins, 'warnings': warnings}

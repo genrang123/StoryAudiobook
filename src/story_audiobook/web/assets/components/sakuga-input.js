@@ -31,7 +31,7 @@ class SakugaInput extends fx.Base {
   static formAssociated = true;
   static delegates = true;
   static observedAttributes = [
-    'type', 'name', 'value', 'label', 'placeholder', 'required', 'disabled',
+    'type', 'name', 'value', 'label', 'aria-label', 'placeholder', 'required', 'disabled',
     'readonly', 'autocomplete', 'min', 'max', 'step', 'minlength', 'maxlength', 'pattern',
   ];
 
@@ -109,8 +109,10 @@ class SakugaInput extends fx.Base {
     this.input.required = this.required;
     this.input.readOnly = this.readOnly;
     const lbl = this.getAttribute('label') || '';
+    const ariaLbl = this.getAttribute('aria-label') || '';
     this.labelEl.textContent = lbl;
-    if (lbl) this.input.setAttribute('aria-label', lbl);
+    const accessibleName = ariaLbl || lbl;
+    if (accessibleName) this.input.setAttribute('aria-label', accessibleName);
     else this.input.removeAttribute('aria-label');
     this._syncFormState();
   }

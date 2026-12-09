@@ -493,9 +493,12 @@ def test_install_flow_progress_persistence_and_unrelated_settings_preserved(tmp_
         progress("complete", 4096, 4096)
         return profile
 
+    secret_store: dict[str, str] = {}
     svc = WebService(
         lib,
         machine=machine,
+        get_secret_fn=lambda url: secret_store.get(url, ""),
+        set_secret_fn=lambda url, val: secret_store.__setitem__(url, str(val)),
         installed_tts_fn=lambda _eng: {},
         which_fn=lambda _cmd: None,
         tts_install_fn=_fake_install,
@@ -1357,3 +1360,293 @@ def test_blank_saved_paths_reconcile_across_worker_voices_settings_and_install(t
     assert str(partial_cfg.python) == str(custom_py.resolve())
     assert str(partial_cfg.model) == bundled_vieneu["model"]
     assert partial_cfg.hf_cache is not None and str(partial_cfg.hf_cache) == bundled_vieneu["hf_cache"]
+
+
+def test_resolve_engine_tts_config_rejects_blank_model_without_walking_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cwd = tmp_path / "cwd-with-noise"
+    noise = cwd / "unrelated"
+    noise.mkdir(parents=True)
+    for idx in range(50):
+        (noise / f"noise-{idx:03d}.dat").write_bytes(b"x" * 128)
+    monkeypatch.chdir(cwd)
+
+    hf_cache = tmp_path / "hf"
+    hf_cache.mkdir()
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    machine = _FakeMachine(
+        {
+            "tts/engine": "vieneu",
+            "tts/profiles/vieneu/python": sys.executable,
+            "tts/profiles/vieneu/model": "",
+            "tts/profiles/vieneu/hf_cache": str(hf_cache),
+            "tts/profiles/vieneu/device": "cpu",
+        }
+    )
+    svc = WebService(
+        lib,
+        machine=machine,
+        installed_tts_fn=lambda _eng: {},
+        which_fn=lambda _cmd: "ffmpeg",
+    )
+    try:
+        with pytest.raises(ValueError, match="thư mục mô hình"):
+            svc.resolve_engine_tts_config("vieneu")
+    finally:
+        svc.close()
+
+
+def test_get_tts_install_status_rejects_corrupt_model_and_distinguishes_probed_vs_marker(
+    tmp_path: Path,
+) -> None:
+    from story_audiobook.pipeline.readiness import tts_signature
+    from story_audiobook.speech import tts_installer, tts_manifests
+
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    omni_env = tmp_path / "omni-venv"
+    omni_py = omni_env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    omni_py.parent.mkdir(parents=True)
+    omni_py.write_bytes(b"py")
+    sp = omni_env / ("Lib/site-packages" if os.name == "nt" else "lib/python3.12/site-packages")
+    for pkg in ("omnivoice", "torch", "transformers", "safetensors", "soundfile"):
+        (sp / pkg).mkdir(parents=True)
+        (sp / pkg / "__init__.py").write_text("", encoding="utf-8")
+    (omni_env / tts_installer._READY_MARKER).write_text(  # pyright: ignore[reportPrivateUsage]
+        json.dumps({"engine": "omnivoice", "device": "cpu"}), encoding="utf-8"
+    )
+
+    omni_model = tmp_path / "models" / "OmniVoice"
+    for art in tts_manifests.ENGINE_SPECS["omnivoice"].plans["cpu"].direct_files:
+        dst = omni_model / art.rel_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(b"{}" if dst.suffix == ".json" else b"weights")
+
+    # Seed one valid Vietnamese preset so OmniVoice catalog is non-empty
+    preset_dir = lib / "omnivoice-voices" / ("a" * 32)
+    preset_dir.mkdir(parents=True)
+    (preset_dir / "reference.wav").write_bytes(b"RIFF" + b"\x00" * 64)
+    (preset_dir / "voice.json").write_text(
+        json.dumps({"label": "Lan", "language": "vi", "text": "Xin chào."}),
+        encoding="utf-8",
+    )
+
+    machine = _FakeMachine(
+        {
+            "tts/engine": "omnivoice",
+            "tts/profiles/omnivoice/python": str(omni_py),
+            "tts/profiles/omnivoice/model": str(omni_model),
+            "tts/profiles/omnivoice/device": "cpu",
+        }
+    )
+    svc = WebService(
+        lib,
+        machine=machine,
+        installed_tts_fn=lambda _eng: {},
+        which_fn=lambda _cmd: "ffmpeg",
+    )
+    try:
+        # 1. Valid marker, NOT yet live-probed -> keeps contract, distinguishes unprobed marker in message
+        st_marker = svc.get_tts_install_status(engine="omnivoice")
+        _assert_install_contract(st_marker, expected_engine="omnivoice")
+        assert st_marker["state"] == "ready"
+        assert st_marker["needed"] is False
+        assert "chưa kiểm tra nạp" in st_marker["message"].lower()
+
+        # 2. After explicit live probe records readiness/tts_verified -> upgrades message to verified ready
+        sig = tts_signature("omnivoice", str(omni_py), str(omni_model), "cpu", "")
+        machine.setValue("readiness/tts_verified", sig)
+        st_probed = svc.get_tts_install_status(engine="omnivoice")
+        _assert_install_contract(st_probed, expected_engine="omnivoice")
+        assert st_probed["state"] == "ready"
+        assert "đã kiểm tra hoạt động" in st_probed["message"].lower()
+
+        # 3. Corrupt root config.json -> must NOT report ready even if tts_verified was previously set
+        (omni_model / "config.json").write_text("{", encoding="utf-8")
+        st_corrupt = svc.get_tts_install_status(engine="omnivoice")
+        _assert_install_contract(st_corrupt, expected_engine="omnivoice")
+        assert st_corrupt["state"] == "idle"
+        assert st_corrupt["needed"] is True
+        assert "config.json" in st_corrupt["message"]
+    finally:
+        svc.close()
+
+
+def test_get_project_detail_default_startup_blank_model_never_hashes_cwd_and_allows_complete_alternate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RC-19b: default startup/get_project_detail must never coerce blank model='' to Path('.')/cwd."""
+    from story_audiobook.web.config import evaluate_web_readiness
+
+    # Synthetic cwd filled with unrelated files; any open() inside it proves a cwd walk regression.
+    fake_cwd = tmp_path / "synthetic-cwd"
+    noise_dir = fake_cwd / "unrelated-worktree"
+    noise_dir.mkdir(parents=True)
+    for idx in range(200):
+        (noise_dir / f"file-{idx:04d}.dat").write_bytes(b"z" * 512)
+    monkeypatch.chdir(fake_cwd)
+
+    hf_cache = tmp_path / "hf-cache"
+    hf_cache.mkdir()
+    lib = tmp_path / "library"
+    proj_dir = _create_sample_project(lib)
+
+    unrelated_opens = 0
+    noise_prefix = str(noise_dir)
+
+    def _audit_open(event: str, args: tuple[Any, ...]) -> None:
+        nonlocal unrelated_opens
+        if event == "open" and args and isinstance(args[0], str) and args[0].startswith(noise_prefix):
+            unrelated_opens += 1
+
+    sys.addaudithook(_audit_open)
+
+    class _EmptyReader:
+        def setting(self, _name: str, default: str = "") -> str:
+            return default
+
+    # 1. Default startup: valid VieNeu interpreter + hf_cache, missing/blank model, no complete alternate
+    incomplete_vieneu = {
+        "python": sys.executable,
+        "model": "",
+        "hf_cache": str(hf_cache),
+        "device": "cpu",
+    }
+    machine_default = JsonMachineSettings(lib / "web-settings-default.json")
+    lookup_incomplete = lambda eng: incomplete_vieneu if eng == "vieneu" else {}  # noqa: E731
+
+    with pytest.raises(ValueError, match="thư mục mô hình"):
+        resolve_tts_config(machine_default, lookup_incomplete, omni_voice_dir=lib / "omnivoice-voices")
+
+    readiness_missing = evaluate_web_readiness(
+        _EmptyReader(),
+        machine_default,
+        lookup_incomplete,
+        omni_voice_dir=lib / "omnivoice-voices",
+        which_fn=lambda _cmd: "ffmpeg",
+    )
+    assert readiness_missing.tts_engine == "vieneu"
+    assert readiness_missing.tts.state == "missing"
+
+    svc_incomplete = WebService(
+        lib,
+        machine=machine_default,
+        installed_tts_fn=lookup_incomplete,
+        which_fn=lambda _cmd: "ffmpeg",
+        get_secret_fn=lambda _k: "",
+        set_secret_fn=lambda *_a: None,
+    )
+    try:
+        detail = svc_incomplete.get_project_detail(proj_dir.name)
+        assert detail["id"] == proj_dir.name
+        assert unrelated_opens == 0
+        # No bogus/synthetic voice catalog derived from cwd
+        snap = svc_incomplete._read_tts_catalog_snapshot("vi")  # pyright: ignore[reportPrivateUsage]
+        assert snap.identity == ""
+        assert snap.catalog_loaded is False
+        assert snap.base_voice_ids == frozenset()
+    finally:
+        svc_incomplete.close()
+
+    # Prepare a genuinely complete alternate OmniVoice bundle + one Vietnamese preset
+    omni_model = tmp_path / "models" / "OmniVoice"
+    (omni_model / "audio_tokenizer").mkdir(parents=True)
+    (omni_model / "config.json").write_text("{}", encoding="utf-8")
+    preset_dir = lib / "omnivoice-voices" / ("b" * 32)
+    preset_dir.mkdir(parents=True)
+    (preset_dir / "reference.wav").write_bytes(b"RIFF" + b"\x00" * 64)
+    (preset_dir / "voice.json").write_text(
+        json.dumps({"label": "Minh", "language": "vi", "text": "Xin chào."}),
+        encoding="utf-8",
+    )
+    complete_omni = {
+        "python": sys.executable,
+        "model": str(omni_model),
+        "hf_cache": "",
+        "device": "cpu",
+    }
+
+    def _lookup_with_alternate(eng: str) -> dict[str, str]:
+        if eng == "vieneu":
+            return incomplete_vieneu
+        if eng == "omnivoice":
+            return complete_omni
+        return {}
+
+    # 2. Explicit engine blank profile -> retains VieNeu setup guidance (does not silently switch)
+    machine_explicit_blank = JsonMachineSettings(lib / "web-settings-explicit.json")
+    machine_explicit_blank.set_many({"tts/engine": "vieneu", "tts/python": "", "tts/model": ""})
+    with pytest.raises(ValueError, match="thư mục mô hình"):
+        resolve_tts_config(
+            machine_explicit_blank,
+            _lookup_with_alternate,
+            omni_voice_dir=lib / "omnivoice-voices",
+        )
+    readiness_explicit = evaluate_web_readiness(
+        _EmptyReader(),
+        machine_explicit_blank,
+        _lookup_with_alternate,
+        omni_voice_dir=lib / "omnivoice-voices",
+        which_fn=lambda _cmd: "ffmpeg",
+    )
+    assert readiness_explicit.tts_engine == "vieneu"
+    assert readiness_explicit.tts.state == "missing"
+
+    svc_explicit = WebService(
+        lib,
+        machine=machine_explicit_blank,
+        installed_tts_fn=_lookup_with_alternate,
+        which_fn=lambda _cmd: "ffmpeg",
+        get_secret_fn=lambda _k: "",
+        set_secret_fn=lambda *_a: None,
+    )
+    try:
+        detail_explicit = svc_explicit.get_project_detail(proj_dir.name)
+        assert detail_explicit["id"] == proj_dir.name
+        assert unrelated_opens == 0
+    finally:
+        svc_explicit.close()
+
+    # 3. Default startup autodetection (no explicit tts/engine) -> skips incomplete VieNeu, picks complete OmniVoice
+    machine_auto = JsonMachineSettings(lib / "web-settings-auto.json")
+    auto_cfg = resolve_tts_config(
+        machine_auto,
+        _lookup_with_alternate,
+        omni_voice_dir=lib / "omnivoice-voices",
+    )
+    assert auto_cfg.engine == "omnivoice"
+    assert auto_cfg.model == omni_model.resolve()
+    assert auto_cfg.model != fake_cwd.resolve()
+
+    readiness_auto = evaluate_web_readiness(
+        _EmptyReader(),
+        machine_auto,
+        _lookup_with_alternate,
+        omni_voice_dir=lib / "omnivoice-voices",
+        which_fn=lambda _cmd: "ffmpeg",
+    )
+    assert readiness_auto.tts_engine == "omnivoice"
+    assert readiness_auto.auto_detected_tts is True
+    assert readiness_auto.tts.state == "configured"
+
+    svc_auto = WebService(
+        lib,
+        machine=machine_auto,
+        installed_tts_fn=_lookup_with_alternate,
+        which_fn=lambda _cmd: "ffmpeg",
+        get_secret_fn=lambda _k: "",
+        set_secret_fn=lambda *_a: None,
+    )
+    try:
+        detail_auto = svc_auto.get_project_detail(proj_dir.name)
+        assert detail_auto["id"] == proj_dir.name
+        assert unrelated_opens == 0
+        snap_auto = svc_auto._read_tts_catalog_snapshot("vi")  # pyright: ignore[reportPrivateUsage]
+        assert snap_auto.engine == "omnivoice"
+        assert snap_auto.catalog_loaded is True
+        assert snap_auto.base_voice_ids == frozenset({"b" * 32})
+    finally:
+        svc_auto.close()

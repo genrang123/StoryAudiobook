@@ -15,6 +15,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -58,7 +59,7 @@ _DOWNLOAD_TIMEOUT_SECONDS = 60.0
 _DOWNLOAD_MAX_ATTEMPTS = 4
 _DOWNLOAD_RETRY_BASE_SECONDS = 1.0
 _PROGRESS_INTERVAL_SECONDS = 0.15
-_PROBE_TIMEOUT_SECONDS = 25.0
+_PROBE_TIMEOUT_SECONDS = 120.0
 _WORKER_VALIDATE_TIMEOUT_SECONDS = 180.0
 _MAX_ARCHIVE_MEMBERS = 2_000
 _MAX_ARCHIVE_EXTRACTED_BYTES = 2 * 1024 * 1024 * 1024
@@ -78,6 +79,15 @@ _OMNIVOICE_REQUIRED_FILES: tuple[str, ...] = (
     "audio_tokenizer/model.safetensors",
     "audio_tokenizer/preprocessor_config.json",
 )
+
+_OMNIVOICE_JSON_CONFIG_FILES: tuple[str, ...] = (
+    "config.json",
+    "tokenizer_config.json",
+    "audio_tokenizer/config.json",
+    "audio_tokenizer/preprocessor_config.json",
+)
+
+_TORCH_CPU_ONLY_RE = re.compile(r"^\s*cuda\s*=\s*None\b", re.MULTILINE)
 
 _VIENEU_ONNX_REQUIRED_FILES: tuple[str, ...] = (
     "config.json",
@@ -187,8 +197,124 @@ def _existing_venv_python(env_dir: Path) -> Path | None:
     return None
 
 
-def _resolve_base_python() -> Path:
-    """Resolve the base Python interpreter for creating isolated virtual environments."""
+def _query_python_version_and_exe(
+    command: list[str],
+    *,
+    cancelled: CancelCheck | None = None,
+) -> tuple[tuple[int, int], Path] | None:
+    """Ask an already-installed local Python command for its (major, minor) and base executable."""
+    probe = (
+        "import json, sys\n"
+        "base = getattr(sys, '_base_executable', None) or sys.executable\n"
+        "print(json.dumps({'major': sys.version_info.major, 'minor': sys.version_info.minor, 'exe': base}))\n"
+    )
+    try:
+        rc, stdout, _ = _run_cancellable_command(
+            [*command, "-P", "-s", "-c", probe],
+            env=_clean_subprocess_env(),
+            timeout=10.0,
+            cancelled=cancelled,
+        )
+    except TtsInstallCancelledError:
+        raise
+    except (OSError, TtsInstallError):
+        return None
+    if rc != 0:
+        return None
+    last_line = next((line.strip() for line in reversed(stdout.splitlines()) if line.strip()), "")
+    try:
+        parsed: Any = json.loads(last_line)
+    except ValueError:
+        return None
+    if not is_dict(parsed):
+        return None
+    major, minor, exe = parsed.get("major"), parsed.get("minor"), parsed.get("exe")
+    if (
+        type(major) is not int
+        or type(minor) is not int
+        or not isinstance(exe, str)
+        or not exe.strip()
+    ):
+        return None
+    exe_path = Path(exe).expanduser()
+    if not exe_path.is_file():
+        return None
+    return (major, minor), exe_path.resolve()
+
+
+def _find_compatible_installed_python(
+    supported_versions: tuple[tuple[int, int], ...],
+    *,
+    cancelled: CancelCheck | None = None,
+) -> Path | None:
+    """Locate an already-installed local Python matching *supported_versions* (never downloads anything)."""
+    seen_cmds: set[tuple[str, ...]] = set()
+    py_launcher = shutil.which("py") if sys.platform == "win32" else None
+
+    for target_ver in supported_versions:
+        _check_cancelled(cancelled)
+        major, minor = target_ver
+        candidates: list[list[str]] = []
+        if py_launcher:
+            candidates.append([py_launcher, f"-{major}.{minor}"])
+        which_py = shutil.which(f"python{major}.{minor}")
+        if which_py:
+            candidates.append([which_py])
+        if sys.platform == "win32":
+            tag = f"Python{major}{minor}"
+            for base_env in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+                root_val = os.environ.get(base_env, "").strip()
+                if not root_val:
+                    continue
+                if base_env == "LOCALAPPDATA":
+                    exe = Path(root_val) / "Programs" / "Python" / tag / "python.exe"
+                else:
+                    exe = Path(root_val) / tag / "python.exe"
+                if exe.is_file():
+                    candidates.append([str(exe)])
+            drive_exe = Path(f"C:\\{tag}\\python.exe")
+            if drive_exe.is_file():
+                candidates.append([str(drive_exe)])
+
+        for cmd in candidates:
+            key = tuple(c.lower() if sys.platform == "win32" else c for c in cmd)
+            if key in seen_cmds:
+                continue
+            seen_cmds.add(key)
+            found = _query_python_version_and_exe(cmd, cancelled=cancelled)
+            if found is not None and found[0] == target_ver:
+                return found[1]
+    return None
+
+
+def _resolve_base_python(
+    supported_versions: tuple[tuple[int, int], ...] = (),
+    *,
+    label: str = "",
+    cancelled: CancelCheck | None = None,
+) -> Path:
+    """Resolve the base Python interpreter for creating isolated virtual environments.
+
+    When *supported_versions* is non-empty and the current host interpreter is outside
+    that set (for example, running the web UI on Python 3.14 while pinned PyTorch 2.8.0
+    wheels exist for 3.11–3.13), prefers an already-installed local compatible Python
+    discovered via the ``py`` launcher or local paths without downloading anything.
+    """
+    host_ver = (sys.version_info.major, sys.version_info.minor)
+    if supported_versions and host_ver not in supported_versions:
+        compatible = _find_compatible_installed_python(supported_versions, cancelled=cancelled)
+        if compatible is not None:
+            return compatible
+        versions_text = ", ".join(f"{maj}.{mn}" for maj, mn in supported_versions)
+        target_name = label or "bộ đọc này"
+        raise TtsInstallError(
+            f"Gói thư viện PyTorch cố định cho {target_name} hiện chỉ có bánh xe cài đặt cho "
+            f"Python {versions_text}, trong khi ứng dụng web đang chạy trên Python {host_ver[0]}.{host_ver[1]} "
+            f"và chưa tìm thấy bản Python {versions_text} có sẵn trên máy. "
+            f"Hãy cài thêm Python 3.12 (không cần đổi Python của ứng dụng web) hoặc chọn sẵn "
+            f"đường dẫn trình thông dịch Python tương thích trong Cài đặt rồi thử lại."
+        )
+
     candidates: list[Path] = []
     base_exec = getattr(sys, "_base_executable", None)
     if isinstance(base_exec, str) and base_exec.strip():
@@ -263,6 +389,150 @@ def _python_has_packages_fs(python_path: Path, required_packages: tuple[str, ...
         return False, ["môi trường thư viện Python (site-packages)"]
     missing = [pkg for pkg in required_packages if not _package_present_in_site_packages(site_dirs, pkg)]
     return (not missing), missing
+
+
+def _venv_root_dir(python_path: Path) -> Path:
+    expanded = python_path.expanduser()
+    parent = expanded.parent
+    if parent.name.lower() in ("scripts", "bin"):
+        return parent.parent
+    return parent
+
+
+def _read_runtime_marker(python_path: Path) -> tuple[str, dict[str, Any] | None]:
+    """Read managed venv marker state without spawning Python.
+
+    Returns ``(state, data)`` where *state* is one of
+    ``'incomplete'``, ``'corrupt'``, ``'ready'``, or ``'none'``.
+    """
+    env_dir = _venv_root_dir(python_path)
+    if (env_dir / _INCOMPLETE_MARKER).is_file():
+        return "incomplete", None
+    ready_file = env_dir / _READY_MARKER
+    if not ready_file.is_file():
+        return "none", None
+    try:
+        raw_text = ready_file.read_text(encoding="utf-8")
+        parsed: Any = json.loads(raw_text)
+    except (OSError, UnicodeError, ValueError):
+        return "corrupt", None
+    if not is_dict(parsed):
+        return "corrupt", None
+    eng = parsed.get("engine")
+    dev = parsed.get("device")
+    if not isinstance(eng, str) or not eng.strip() or dev not in ("cpu", "cuda"):
+        return "corrupt", None
+    return "ready", parsed
+
+
+def _site_has_sherpa_cuda(site_dirs: list[Path]) -> bool:
+    """Return True iff sherpa_onnx bundles CUDA provider libs or relies on an installed onnxruntime package."""
+    checked_bundled = False
+    for sp in site_dirs:
+        lib_dir = sp / "sherpa_onnx" / "lib"
+        if not lib_dir.is_dir():
+            continue
+        try:
+            entries = list(lib_dir.iterdir())
+        except OSError:
+            continue
+        if any("providers_cuda" in entry.name.lower() and entry.is_file() for entry in entries):
+            return True
+        if any("onnxruntime" in entry.name.lower() and entry.is_file() for entry in entries):
+            checked_bundled = True
+    if checked_bundled:
+        return False
+    return _package_present_in_site_packages(site_dirs, "onnxruntime")
+
+
+def _site_has_cpu_only_torch(site_dirs: list[Path]) -> bool:
+    """Return True if an installed torch/version.py explicitly marks a CPU-only build (cuda = None)."""
+    for sp in site_dirs:
+        version_py = sp / "torch" / "version.py"
+        if not version_py.is_file():
+            continue
+        try:
+            text = version_py.read_text(encoding="utf-8", errors="replace")[:8192]
+        except OSError:
+            continue
+        if _TORCH_CPU_ONLY_RE.search(text):
+            return True
+    return False
+
+
+def _inspect_runtime_fs(
+    python_str: str,
+    spec: EngineSpec,
+    device: str,
+    plan: EngineDevicePlan,
+    *,
+    native_kokoro: bool,
+) -> tuple[bool, str, list[str]]:
+    """Cheap zero-subprocess runtime check for presence, marker integrity, and backend compatibility.
+
+    Returns ``(runtime_ok, runtime_marker, missing_descriptions)``.
+    """
+    if not python_str:
+        return False, "missing", [f"môi trường Python của bộ đọc ({spec.label})"]
+
+    py_path = Path(python_str).expanduser()
+    if not py_path.is_file():
+        return False, "missing", [f"môi trường Python của bộ đọc ({spec.label})"]
+
+    marker_state, marker_data = _read_runtime_marker(py_path)
+    if marker_state == "incomplete":
+        return False, "incomplete", [f"môi trường Python của {spec.label} chưa cài hoàn tất"]
+    if marker_state == "corrupt":
+        return False, "corrupt", [f"dấu hiệu môi trường Python của {spec.label} bị hỏng"]
+    if marker_state == "ready" and marker_data is not None:
+        marker_device = str(marker_data.get("device", "")).strip().lower()
+        if device == "cuda" and marker_device == "cpu":
+            return (
+                False,
+                "wrong_backend",
+                [f"môi trường Python hiện tại của {spec.label} chỉ cài cho CPU, không hỗ trợ CUDA"],
+            )
+
+    packages = ("kokoro", "torch") if native_kokoro else plan.runtime.required_packages_fs
+    py_ok, missing_pkgs = _python_has_packages_fs(py_path, packages)
+    if not py_ok:
+        return (
+            False,
+            "corrupt" if marker_state == "ready" else "missing",
+            [f"thư viện Python cho {spec.label} ({', '.join(missing_pkgs[:3])})"],
+        )
+
+    site_dirs = _site_packages_dirs(py_path)
+    require_cuda_torch = plan.runtime.require_cuda_torch or (native_kokoro and device == "cuda")
+    if require_cuda_torch and _site_has_cpu_only_torch(site_dirs):
+        return (
+            False,
+            "wrong_backend",
+            [f"PyTorch hiện tại cho {spec.label} là bản CPU, không hỗ trợ CUDA"],
+        )
+    if not native_kokoro and plan.runtime.require_cuda_ort and not _site_has_sherpa_cuda(site_dirs):
+        return (
+            False,
+            "wrong_backend",
+            [f"môi trường sherpa-onnx hiện tại cho {spec.label} chỉ hỗ trợ CPU, thiếu nhà cung cấp CUDA"],
+        )
+
+    return True, ("ready" if marker_state == "ready" else "unmanaged"), []
+
+
+def _json_dict_file_valid(path: Path, *, max_bytes: int = 1_048_576) -> bool:
+    """Return True iff *path* is a small, readable UTF-8 JSON object file (never touches model weights)."""
+    try:
+        fs = _fs_path(path)
+        if not fs.is_file():
+            return False
+        size = fs.stat().st_size
+        if size <= 0 or size > max_bytes:
+            return False
+        parsed: Any = json.loads(fs.read_text(encoding="utf-8"))
+        return is_dict(parsed)
+    except (OSError, UnicodeError, ValueError):
+        return False
 
 
 def _fs_path(path: Path) -> Path:
@@ -397,7 +667,18 @@ def _inspect_vieneu_model_fs(
                     else:
                         missing_model_bytes += model_repo.total_bytes
                 else:
-                    model_ok = True
+                    corrupt_configs: list[str] = []
+                    if not _json_dict_file_valid(onnx_subdir / "config.json"):
+                        corrupt_configs.append(f"{onnx_subdir.name}/config.json")
+                    if (model_dir / "config.json").exists() and not _json_dict_file_valid(model_dir / "config.json"):
+                        corrupt_configs.append("config.json")
+                    if corrupt_configs:
+                        missing.append(f"tệp cấu hình VieNeu bị hỏng ({', '.join(corrupt_configs[:3])})")
+                        for item in model_repo.files:
+                            if item.rel_path in corrupt_configs or not _file_nonempty(model_dir / item.rel_path):
+                                missing_model_bytes += item.size_bytes
+                    else:
+                        model_ok = True
         else:
             missing_files = [
                 rel for rel in _VIENEU_CUDA_REQUIRED_FILES if not _file_nonempty(model_dir / rel)
@@ -408,7 +689,20 @@ def _inspect_vieneu_model_fs(
                     if not _file_nonempty(model_dir / item.rel_path):
                         missing_model_bytes += item.size_bytes
             else:
-                model_ok = True
+                corrupt_configs = [
+                    rel
+                    for rel in ("update/config.json", "update/tokenizer_config.json")
+                    if not _json_dict_file_valid(model_dir / rel)
+                ]
+                if (model_dir / "config.json").exists() and not _json_dict_file_valid(model_dir / "config.json"):
+                    corrupt_configs.insert(0, "config.json")
+                if corrupt_configs:
+                    missing.append(f"tệp cấu hình PyTorch CUDA VieNeu bị hỏng ({', '.join(corrupt_configs[:3])})")
+                    for item in model_repo.files:
+                        if item.rel_path in corrupt_configs or not _file_nonempty(model_dir / item.rel_path):
+                            missing_model_bytes += item.size_bytes
+                else:
+                    model_ok = True
 
     cache_ok = False
     if hf_cache is None or not hf_cache.is_dir():
@@ -429,7 +723,20 @@ def _inspect_vieneu_model_fs(
                     if not _file_nonempty(moss_snap / item.rel_path):
                         missing_model_bytes += item.size_bytes
             else:
-                cache_ok = True
+                corrupt_moss = False
+                if device == "cuda":
+                    corrupt_moss = not _json_dict_file_valid(moss_snap / "config.json")
+                elif (moss_snap / "codec_browser_onnx_meta.json").exists():
+                    corrupt_moss = not _json_dict_file_valid(moss_snap / "codec_browser_onnx_meta.json")
+                if corrupt_moss:
+                    missing.append(f"tệp cấu hình {moss_repo.repo_id} bị hỏng")
+                    for item in moss_repo.files:
+                        if item.rel_path in ("config.json", "codec_browser_onnx_meta.json") or not _file_nonempty(
+                            moss_snap / item.rel_path
+                        ):
+                            missing_model_bytes += item.size_bytes
+                else:
+                    cache_ok = True
 
     complete = model_ok and cache_ok
     if complete:
@@ -507,7 +814,7 @@ def _inspect_kokoro_model_fs(
     config_json = model_dir / "config.json"
     voices_dir = model_dir / "voices"
     pth_files = [p for p in sorted(model_dir.glob("*.pth")) if _file_nonempty(p)]
-    if _file_nonempty(config_json) and voices_dir.is_dir() and pth_files:
+    if _json_dict_file_valid(config_json) and voices_dir.is_dir() and pth_files:
         pt_files = [p for p in sorted(voices_dir.glob("*.pt")) if _file_nonempty(p)]
         if pt_files:
             detected: set[str] = set()
@@ -540,18 +847,28 @@ def _inspect_omnivoice_model_fs(
         return False, False, ["thư mục mô hình OmniVoice (gồm audio_tokenizer/)"], plan.estimated_bytes
 
     missing_files = [rel for rel in _OMNIVOICE_REQUIRED_FILES if not _file_nonempty(model_dir / rel)]
-    if not missing_files:
+    corrupt_configs = [
+        rel
+        for rel in _OMNIVOICE_JSON_CONFIG_FILES
+        if rel not in missing_files and not _json_dict_file_valid(model_dir / rel)
+    ]
+    if not missing_files and not corrupt_configs:
         return True, True, [], 0
 
+    bad_set = set(missing_files) | set(corrupt_configs)
     missing_bytes = 0
     for artifact in plan.direct_files:
-        if not _file_nonempty(model_dir / artifact.rel_path):
+        if artifact.rel_path in bad_set or not _file_nonempty(model_dir / artifact.rel_path):
             missing_bytes += artifact.size_bytes
     if missing_bytes == 0:
         missing_bytes = plan.estimated_bytes
     has_any = any(model_dir.iterdir())
-    preview = ", ".join(missing_files[:3])
-    return False, has_any, [f"tệp mô hình OmniVoice bị thiếu ({preview})"], missing_bytes
+    issues: list[str] = []
+    if missing_files:
+        issues.append(f"tệp mô hình OmniVoice bị thiếu ({', '.join(missing_files[:3])})")
+    if corrupt_configs:
+        issues.append(f"tệp cấu hình OmniVoice bị hỏng ({', '.join(corrupt_configs[:3])})")
+    return False, has_any, issues, missing_bytes
 
 
 def describe_tts_install(
@@ -561,11 +878,14 @@ def describe_tts_install(
     device: str | None = None,
     voice_dir: Path | None = None,
     target_language: str | None = None,
+    probe_runtime: bool = False,
 ) -> dict[str, Any]:
     """Cheap, zero-network status description of whether a TTS engine needs installation.
 
-    Distinguishes missing/incomplete model or runtime from an empty OmniVoice preset
-    catalog or an unsupported target reading language.
+    Distinguishes missing/incomplete/corrupt model or wrong-backend runtime from an empty
+    OmniVoice preset catalog or an unsupported target reading language. When *probe_runtime*
+    is False (default for listing), never spawns Python or loads weights; distinguishes
+    installer marker state from an explicit probe.
     """
     clean_engine = (engine or "").strip().lower()
     spec = ENGINE_SPECS.get(clean_engine)
@@ -577,6 +897,10 @@ def describe_tts_install(
             "estimated_bytes": None,
             "status": "unsupported_engine",
             "missing_parts": [],
+            "runtime_marker": "missing",
+            "runtime_probed": False,
+            "verified": False,
+            "verification": "unverified",
         }
 
     prof = dict(profile) if profile is not None else {}
@@ -590,27 +914,57 @@ def describe_tts_install(
             "estimated_bytes": None,
             "status": "unsupported_device",
             "missing_parts": [],
+            "runtime_marker": "missing",
+            "runtime_probed": False,
+            "verified": False,
+            "verification": "unverified",
         }
 
     plan = spec.plans[clean_device]
     python_str = str(prof.get("python", "") or "").strip()
     model_str = str(prof.get("model", "") or "").strip()
     hf_cache_str = str(prof.get("hf_cache", "") or "").strip()
+    native_kokoro = clean_engine == "kokoro" and _uses_native_kokoro(model_str)
 
-    runtime_ok = False
-    runtime_missing: list[str] = []
-    if not python_str:
-        runtime_missing.append(f"môi trường Python của bộ đọc ({spec.label})")
-    else:
-        packages = plan.runtime.required_packages_fs
-        if clean_engine == "kokoro" and _uses_native_kokoro(model_str):
-            packages = ("kokoro", "torch")
-        py_ok, missing_pkgs = _python_has_packages_fs(Path(python_str), packages)
-        runtime_ok = py_ok
-        if not py_ok:
-            runtime_missing.append(
-                f"thư viện Python cho {spec.label} ({', '.join(missing_pkgs[:3])})"
+    runtime_ok, runtime_marker, runtime_missing = _inspect_runtime_fs(
+        python_str,
+        spec,
+        clean_device,
+        plan,
+        native_kokoro=native_kokoro,
+    )
+    runtime_probed = False
+    if probe_runtime and runtime_ok and python_str:
+        probe_req = (
+            RuntimeRequirement(
+                env_name=plan.runtime.env_name,
+                required_imports=("kokoro", "torch"),
+                required_packages_fs=("kokoro", "torch"),
+                pip_steps=(),
+                require_cuda_torch=(clean_device == "cuda"),
             )
+            if native_kokoro
+            else plan.runtime
+        )
+        ok, detail = _probe_python_runtime(
+            Path(python_str).expanduser(),
+            clean_engine,
+            clean_device,
+            probe_req,
+            cancelled=None,
+        )
+        if ok:
+            runtime_probed = True
+        else:
+            runtime_ok = False
+            if detail == "CUDA_HARDWARE_UNAVAILABLE" or detail.startswith("CUDA_UNAVAILABLE:"):
+                runtime_marker = "wrong_backend"
+                runtime_missing.append(
+                    f"môi trường Python hiện tại không hỗ trợ CUDA cho {spec.label} ({detail})"
+                )
+            else:
+                runtime_marker = "corrupt"
+                runtime_missing.append(f"kiểm tra thư viện Python cho {spec.label} thất bại ({detail})")
 
     detected_languages: tuple[str, ...] = spec.languages
     if clean_engine == "vieneu":
@@ -635,13 +989,20 @@ def describe_tts_install(
     all_missing = [*runtime_missing, *model_missing]
     if not runtime_ok or not model_ok:
         if not plan.supported:
+            reason = plan.unsupported_reason
+            if not runtime_ok and runtime_marker == "wrong_backend" and runtime_missing:
+                reason = f"{runtime_missing[0]}. {plan.unsupported_reason}"
             return {
                 "available": False,
                 "needed": True,
-                "reason": plan.unsupported_reason,
+                "reason": reason,
                 "estimated_bytes": None,
                 "status": "unsupported_device",
                 "missing_parts": all_missing,
+                "runtime_marker": runtime_marker,
+                "runtime_probed": False,
+                "verified": False,
+                "verification": "unverified",
             }
         if not runtime_ok and not model_ok:
             status = "missing_runtime_and_model"
@@ -655,15 +1016,15 @@ def describe_tts_install(
             status = "missing_runtime"
             estimated_bytes = None
             reason = (
-                f"Mô hình {spec.label} đã có trên máy, nhưng thiếu "
+                f"Mô hình {spec.label} đã có trên máy, nhưng cần chuẩn bị lại môi trường Python: "
                 + "; ".join(runtime_missing)
                 + ". Hệ thống sẽ tạo môi trường Python riêng mà không thay đổi Python hệ thống."
             )
         else:
             status = "incomplete_model" if model_partial else "missing_model"
             estimated_bytes = missing_model_bytes if missing_model_bytes > 0 else plan.estimated_bytes
-            prefix = "Bộ mô hình chưa đầy đủ" if model_partial else "Chưa có mô hình trên máy"
-            reason = f"{prefix} cho {spec.label} ({clean_device.upper()}): thiếu " + "; ".join(model_missing) + "."
+            prefix = "Bộ mô hình chưa đầy đủ hoặc bị hỏng" if model_partial else "Chưa có mô hình trên máy"
+            reason = f"{prefix} cho {spec.label} ({clean_device.upper()}): " + "; ".join(model_missing) + "."
         return {
             "available": True,
             "needed": True,
@@ -671,7 +1032,17 @@ def describe_tts_install(
             "estimated_bytes": estimated_bytes,
             "status": status,
             "missing_parts": all_missing,
+            "runtime_marker": runtime_marker,
+            "runtime_probed": False,
+            "verified": False,
+            "verification": "unverified",
         }
+
+    verification = (
+        "runtime_probed"
+        if runtime_probed
+        else ("installed_marker" if runtime_marker == "ready" else "unverified_files")
+    )
 
     # Both runtime and model are complete on disk; distinguish catalog/language issues from missing model.
     clean_lang = (target_language or "").strip()
@@ -682,24 +1053,32 @@ def describe_tts_install(
                 "available": True,
                 "needed": False,
                 "reason": (
-                    "Mô hình và môi trường OmniVoice đã cài đặt đầy đủ, nhưng thư mục giọng preset "
+                    "Mô hình và môi trường OmniVoice đã có trên máy, nhưng thư mục giọng preset "
                     "hiện chưa có giọng mẫu nào. Không cần tải lại mô hình; hãy thêm giọng mẫu vào omnivoice-voices/."
                 ),
                 "estimated_bytes": 0,
                 "status": "empty_voice_catalog",
                 "missing_parts": [],
+                "runtime_marker": runtime_marker,
+                "runtime_probed": runtime_probed,
+                "verified": False,
+                "verification": verification,
             }
         if clean_lang and not base_voices(list_omnivoice_voices(voice_dir, clean_lang)):
             return {
                 "available": True,
                 "needed": False,
                 "reason": (
-                    f"Mô hình OmniVoice đã sẵn sàng, nhưng thư mục giọng preset hiện chưa có giọng "
+                    f"Mô hình OmniVoice đã có trên máy, nhưng thư mục giọng preset hiện chưa có giọng "
                     f"cho ngôn ngữ '{clean_lang}'. Không cần tải lại mô hình."
                 ),
                 "estimated_bytes": 0,
                 "status": "unsupported_language",
                 "missing_parts": [],
+                "runtime_marker": runtime_marker,
+                "runtime_probed": runtime_probed,
+                "verified": False,
+                "verification": verification,
             }
 
     if clean_lang and not spec.supports_any_language:
@@ -709,21 +1088,45 @@ def describe_tts_install(
                 "available": True,
                 "needed": False,
                 "reason": (
-                    f"Bộ đọc {spec.label} đã cài đặt đầy đủ ({langs_display}), nhưng không hỗ trợ "
+                    f"Bộ đọc {spec.label} đã có trên máy ({langs_display}), nhưng không hỗ trợ "
                     f"ngôn ngữ đích '{clean_lang}'. Không cần tải lại {spec.label}; hãy chọn bộ đọc phù hợp hơn."
                 ),
                 "estimated_bytes": 0,
                 "status": "unsupported_language",
                 "missing_parts": [],
+                "runtime_marker": runtime_marker,
+                "runtime_probed": runtime_probed,
+                "verified": False,
+                "verification": verification,
             }
+
+    if verification == "runtime_probed":
+        ready_reason = (
+            f"Bộ đọc {spec.label} ({clean_device.upper()}) đã kiểm tra môi trường Python "
+            "và đủ tệp mô hình trên máy (chưa nạp trọng số)."
+        )
+    elif verification == "installed_marker":
+        ready_reason = (
+            f"Bộ đọc {spec.label} ({clean_device.upper()}) có dấu hiệu cài đặt hoàn tất trên máy "
+            "(chưa kiểm tra nạp trọng số trực tiếp)."
+        )
+    else:
+        ready_reason = (
+            f"Đã tìm thấy tệp mô hình và môi trường {spec.label} ({clean_device.upper()}) trên máy "
+            "(chưa có dấu hiệu trình cài đặt và chưa kiểm tra nạp trực tiếp)."
+        )
 
     return {
         "available": True,
         "needed": False,
-        "reason": f"Bộ đọc {spec.label} ({clean_device.upper()}) đã cài đặt đầy đủ và sẵn sàng hoạt động.",
+        "reason": ready_reason,
         "estimated_bytes": 0,
         "status": "ready",
         "missing_parts": [],
+        "runtime_marker": runtime_marker,
+        "runtime_probed": runtime_probed,
+        "verified": False,
+        "verification": verification,
     }
 
 
@@ -768,7 +1171,7 @@ def _install_lock(root: Path, engine: str, label: str) -> Generator[None, None, 
             ) from exc
 
         try:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 import msvcrt
 
                 msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
@@ -788,7 +1191,7 @@ def _install_lock(root: Path, engine: str, label: str) -> Generator[None, None, 
             try:
                 if file_locked:
                     fh.seek(0)
-                    if os.name == "nt":
+                    if sys.platform == "win32":
                         import msvcrt
 
                         msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
@@ -899,6 +1302,19 @@ def _run_cancellable_command(
     return int(proc.returncode or 0), "".join(stdout_chunks), "".join(stderr_chunks)
 
 
+def _clean_subprocess_env() -> dict[str, str]:
+    """Return a copy of os.environ stripped of Python import-path overrides."""
+    env = os.environ.copy()
+    for key in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"):
+        env.pop(key, None)
+    env.update(
+        PYTHONNOUSERSITE="1",
+        PYTHONIOENCODING="utf-8",
+        PYTHONUNBUFFERED="1",
+    )
+    return env
+
+
 def _probe_python_runtime(
     python_path: Path,
     engine: str,
@@ -911,7 +1327,7 @@ def _probe_python_runtime(
     if not python_path.is_file():
         return False, "Không tìm thấy tệp Python."
     probe_code = (
-        "import importlib, importlib.util, json, sys\n"
+        "import importlib, importlib.util, json, pathlib, sys\n"
         f"mods = {list(requirement.required_imports)!r}\n"
         "missing = []\n"
         "for m in mods:\n"
@@ -928,23 +1344,36 @@ def _probe_python_runtime(
         "        has_cuda_build = bool(getattr(getattr(torch, 'version', None), 'cuda', None))\n"
         "        cuda_detail = 'hardware' if has_cuda_build else 'cpu_wheel'\n"
         f"if not missing and {requirement.require_cuda_ort!r}:\n"
-        "    if importlib.util.find_spec('onnxruntime') is not None:\n"
+        "    cuda_ok = False\n"
+        "    cuda_detail = 'ort_provider'\n"
+        "    checked_bundled = False\n"
+        "    sherpa = importlib.import_module('sherpa_onnx')\n"
+        "    pkg_file = getattr(sherpa, '__file__', None)\n"
+        "    if isinstance(pkg_file, str) and pkg_file:\n"
+        "        lib_dir = pathlib.Path(pkg_file).resolve().parent / 'lib'\n"
+        "        if lib_dir.is_dir():\n"
+        "            entries = list(lib_dir.iterdir())\n"
+        "            if any('providers_cuda' in c.name.lower() and c.is_file() for c in entries):\n"
+        "                cuda_ok = True\n"
+        "                cuda_detail = ''\n"
+        "                checked_bundled = True\n"
+        "            elif any('onnxruntime' in c.name.lower() and c.is_file() for c in entries):\n"
+        "                checked_bundled = True\n"
+        "    if not checked_bundled and importlib.util.find_spec('onnxruntime') is not None:\n"
         "        import onnxruntime as ort\n"
-        "        cuda_ok = 'CUDAExecutionProvider' in ort.get_available_providers()\n"
-        "        if not cuda_ok:\n"
-        "            cuda_detail = 'ort_provider'\n"
+        "        if 'CUDAExecutionProvider' in ort.get_available_providers():\n"
+        "            cuda_ok = True\n"
+        "            cuda_detail = ''\n"
         "print(json.dumps({'ok': (not missing) and cuda_ok, 'missing': missing, 'cuda_detail': cuda_detail}))\n"
     )
-    env = os.environ.copy()
+    env = _clean_subprocess_env()
     env.update(
         HF_HUB_OFFLINE="1",
         TRANSFORMERS_OFFLINE="1",
-        PYTHONIOENCODING="utf-8",
-        PYTHONUNBUFFERED="1",
     )
     try:
         rc, stdout, stderr = _run_cancellable_command(
-            [str(python_path), "-c", probe_code],
+            [str(python_path), "-P", "-s", "-c", probe_code],
             env=env,
             timeout=_PROBE_TIMEOUT_SECONDS,
             cancelled=cancelled,
@@ -1009,7 +1438,11 @@ def _provision_worker_runtime(
         )
 
     _check_cancelled(cancelled)
-    base_python = _resolve_base_python()
+    base_python = _resolve_base_python(
+        plan.runtime.supported_python_versions,
+        label=spec.label,
+        cancelled=cancelled,
+    )
     target_env = _select_managed_env_dir(root, plan.runtime.env_name, plan.device)
     _emit_progress(progress, "installing_runtime", 0, None)
 
@@ -1025,17 +1458,15 @@ def _provision_worker_runtime(
     marker = target_env / _INCOMPLETE_MARKER
     marker.write_text(f"{spec.engine}:{plan.device}\n", encoding="utf-8")
 
-    env = os.environ.copy()
+    env = _clean_subprocess_env()
     env.update(
         PIP_DISABLE_PIP_VERSION_CHECK="1",
         PIP_NO_INPUT="1",
-        PYTHONIOENCODING="utf-8",
-        PYTHONUNBUFFERED="1",
     )
 
     try:
         rc, stdout, stderr = _run_cancellable_command(
-            [str(base_python), "-m", "venv", str(target_env)],
+            [str(base_python), "-P", "-s", "-m", "venv", str(target_env)],
             env=env,
             timeout=180.0,
             cancelled=cancelled,
@@ -1060,6 +1491,8 @@ def _provision_worker_runtime(
             _emit_progress(progress, "installing_runtime", 0, None)
             cmd = [
                 str(venv_python),
+                "-P",
+                "-s",
                 "-m",
                 "pip",
                 "install",
@@ -1076,6 +1509,12 @@ def _provision_worker_runtime(
             )
             if rc != 0:
                 detail = (stderr or stdout).strip()[-800:]
+                if "long path" in detail.lower() or "enable-long-paths" in detail.lower():
+                    raise TtsInstallError(
+                        f"Cài đặt thư viện Python cho {spec.label} ({plan.device.upper()}) thất bại do "
+                        f"đường dẫn thư mục cài đặt quá dài trên Windows ({target_env}). "
+                        "Hãy chọn thư mục thư viện/cài đặt ngắn hơn hoặc bật Windows Long Paths rồi thử lại."
+                    )
                 raise TtsInstallError(
                     f"Cài đặt thư viện Python cho {spec.label} ({plan.device.upper()}) thất bại: "
                     f"{detail or f'pip trả mã lỗi {rc}'}. Kiểm tra kết nối mạng rồi thử lại."

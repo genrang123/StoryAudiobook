@@ -241,7 +241,13 @@ def test_patch_project_rename_http_guards_validation_and_lost_update(tmp_path: P
 
     _make_dir_link(lib_dir / "link-outside", outside)
 
-    svc = WebService(lib_dir, machine=_ready_machine(tmp_path), which_fn=lambda _: "ffmpeg")
+    svc = WebService(
+        lib_dir,
+        machine=_ready_machine(tmp_path),
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
+        which_fn=lambda _: "ffmpeg",
+    )
     server = create_server(library_dir=lib_dir, port=0, service=svc)
     _start_server(server)
     try:
@@ -439,7 +445,13 @@ def test_patch_project_rename_global_across_runs_export_legacy_and_nonselected(t
         shutil.rmtree(runs_dir_b)
     assert not runs_dir_b.exists()
 
-    svc = WebService(lib_dir, machine=_ready_machine(tmp_path), which_fn=lambda _: "ffmpeg")
+    svc = WebService(
+        lib_dir,
+        machine=_ready_machine(tmp_path),
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
+        which_fn=lambda _: "ffmpeg",
+    )
     server = create_server(library_dir=lib_dir, port=0, service=svc)
     _start_server(server)
     try:
@@ -572,6 +584,8 @@ def test_patch_project_and_chapter_respect_interprocess_lock_and_inflight_job_pe
     svc = WebService(
         lib_dir,
         machine=_ready_machine(tmp_path),
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
         which_fn=lambda _: "ffmpeg",
         analyze_fn=slow_analyze,
     )
@@ -689,7 +703,13 @@ def test_patch_chapter_inclusion_validation_stale_vs_noop_and_run_volume_isolati
         active_v1_ch1 = r2_active_v1[0].id
         assert r2_v1_ch1 not in {c.id for c in r2_active_v1}
 
-    svc = WebService(lib_dir, machine=_ready_machine(tmp_path), which_fn=lambda _: "ffmpeg")
+    svc = WebService(
+        lib_dir,
+        machine=_ready_machine(tmp_path),
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
+        which_fn=lambda _: "ffmpeg",
+    )
     server = create_server(library_dir=lib_dir, port=0, service=svc)
     _start_server(server)
     try:
@@ -1114,7 +1134,13 @@ def test_legacy_merged_only_project_never_serves_skipped_content_as_current(tmp_
         proj.audio_path(ch1.id, TARGET).unlink()
         proj.audio_path(ch2.id, TARGET).unlink()
 
-    svc = WebService(lib_dir, machine=_ready_machine(tmp_path), which_fn=lambda _: "ffmpeg")
+    svc = WebService(
+        lib_dir,
+        machine=_ready_machine(tmp_path),
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
+        which_fn=lambda _: "ffmpeg",
+    )
     server = create_server(library_dir=lib_dir, port=0, service=svc)
     _start_server(server)
     try:
@@ -1349,7 +1375,13 @@ def test_multivolume_merged_isolation_dialogue_blocker_and_old_catalog_readonly_
             cdb.execute("DROP TABLE IF EXISTS metadata")
     catalog_bytes_before = catalog_path.read_bytes()
 
-    svc = WebService(lib_dir, machine=_ready_machine(tmp_path), which_fn=lambda _: "ffmpeg")
+    svc = WebService(
+        lib_dir,
+        machine=_ready_machine(tmp_path),
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
+        which_fn=lambda _: "ffmpeg",
+    )
     server = create_server(library_dir=lib_dir, port=0, service=svc)
     _start_server(server)
     try:

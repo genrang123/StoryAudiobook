@@ -553,6 +553,8 @@ def test_omni_preset_readiness_transition_and_http_contract(tmp_path: Path) -> N
     svc = WebService(
         lib_dir,
         machine=machine,
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
         installed_tts_fn=lambda _engine: {},
         which_fn=lambda cmd: "ffmpeg.exe" if cmd == "ffmpeg" else None,
         ffmpeg_probe_fn=fake_ffmpeg_probe,

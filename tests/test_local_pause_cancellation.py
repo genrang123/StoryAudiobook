@@ -870,3 +870,149 @@ def test_injected_legacy_test_doubles_without_pause_kwarg_still_work(
         merged = merge_export(project, lambda _: None, lambda: False, volume_id=1)
         assert merged.read_bytes() == "MERGED:LEGACY:Xin chào.".encode("utf-8")
 
+
+def test_tts_session_cpu_batch_timeout_budget_and_gpu_pause_preservation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = tmp_path / "timed_omni_worker.py"
+    worker.write_text(
+        """
+import json, os, struct, subprocess, sys, time, wave
+from pathlib import Path
+
+VOICES = [{"id": "vi_an", "label": "An", "language": "vi-VN"}]
+
+def reply(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+
+def write_wav(path_str):
+    p = Path(path_str)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(p), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(struct.pack("<240h", *([1200] * 240)))
+
+for line in sys.stdin:
+    req = json.loads(line)
+    cmd = req.get("command")
+    if cmd == "load":
+        reply({"ok": True, "result": {"sample_rate": 24000, "device": req["device"], "voices": VOICES}})
+    elif cmd == "synthesize":
+        delay = float(os.environ.get("TEST_SYNTH_DELAY", "0"))
+        if delay > 0:
+            time.sleep(delay)
+        write_wav(req["output_path"])
+        reply({"ok": True, "result": {"output_path": req["output_path"], "sample_rate": 24000}})
+    elif cmd == "synthesize_batch":
+        marker = os.environ.get("TEST_BATCH_PAUSE_MARKER", "")
+        if marker:
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            Path(marker).write_text(f"{os.getpid()},{child.pid}", encoding="utf-8")
+            time.sleep(30)
+        delay = float(os.environ.get("TEST_BATCH_DELAY", "0"))
+        if delay > 0:
+            time.sleep(delay)
+        for item in req["clips"]:
+            write_wav(item["output_path"])
+        reply({"ok": True, "result": {"outputs": [item["output_path"] for item in req["clips"]]}})
+    elif cmd == "close":
+        reply({"ok": True, "result": None})
+        break
+""",
+        encoding="utf-8",
+    )
+    _patch_worker(monkeypatch, worker)
+    monkeypatch.delenv("TEST_SYNTH_DELAY", raising=False)
+    monkeypatch.delenv("TEST_BATCH_DELAY", raising=False)
+    monkeypatch.delenv("TEST_BATCH_PAUSE_MARKER", raising=False)
+
+    cpu_cfg = _make_model_config(tmp_path / "cpu", engine="omnivoice")
+    cuda_cfg = local_tts.TtsConfig(
+        engine="omnivoice",
+        python=cpu_cfg.python,
+        model=cpu_cfg.model,
+        device="cuda",
+        voice_dir=cpu_cfg.voice_dir,
+    )
+
+    # 1) Exact deadline calculation checks: bounded up to 8 on OmniVoice CPU; 1x on single/load/CUDA
+    with local_tts.TtsSession(cpu_cfg, timeout=0.5) as cpu_session:
+        timeout_fn: Any = getattr(cpu_session, "_command_timeout")
+        assert timeout_fn("load", {}) == pytest.approx(0.5)
+        assert timeout_fn("synthesize", {"text": "a"}) == pytest.approx(0.5)
+        assert timeout_fn("synthesize_batch", {"clips": [{}]}) == pytest.approx(0.5)
+        assert timeout_fn("synthesize_batch", {"clips": [{}] * 4}) == pytest.approx(2.0)
+        assert timeout_fn("synthesize_batch", {"clips": [{}] * 8}) == pytest.approx(4.0)
+        assert timeout_fn("synthesize_batch", {"clips": [{}] * 12}) == pytest.approx(4.0)
+
+    with local_tts.TtsSession(cuda_cfg, timeout=0.5) as cuda_session:
+        cuda_timeout_fn: Any = getattr(cuda_session, "_command_timeout")
+        assert cuda_timeout_fn("synthesize_batch", {"clips": [{}] * 8}) == pytest.approx(0.5)
+
+    # 2) OmniVoice CPU batch of 4 succeeds past 1x ceiling (0.45s) within bounded 4x budget (1.8s)
+    monkeypatch.setenv("TEST_BATCH_DELAY", "0.7")
+    with local_tts.TtsSession(cpu_cfg, timeout=0.45) as cpu_session:
+        clips4 = [(f"Câu {i}.", "vi_an", "vi", tmp_path / f"ok4-{i}.wav") for i in range(4)]
+        cpu_session.synthesize_batch(clips4)
+        assert all(p.is_file() and p.stat().st_size > 0 for _, _, _, p in clips4)
+
+    # 3) Single clip ceiling on CPU is preserved (0.7s > 0.35s times out)
+    monkeypatch.setenv("TEST_SYNTH_DELAY", "0.9")
+    with local_tts.TtsSession(cpu_cfg, timeout=0.35) as cpu_session:
+        with pytest.raises(TimeoutError, match="0.3s|0.4s"):
+            cpu_session.synthesize("Một câu.", "vi_an", "vi", tmp_path / "single-timeout.wav")
+    monkeypatch.delenv("TEST_SYNTH_DELAY", raising=False)
+
+    # 4) CPU batch of 2 still enforces bounded 2x ceiling (0.6s) and kills hung worker
+    monkeypatch.setenv("TEST_BATCH_DELAY", "2.0")
+    with local_tts.TtsSession(cpu_cfg, timeout=0.3) as cpu_session:
+        proc_before: Any = getattr(cpu_session, "_process")
+        assert proc_before is not None
+        worker_pid = int(proc_before.pid)
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="0.6s"):
+            cpu_session.synthesize_batch(
+                [(f"Chậm {i}.", "vi_an", "vi", tmp_path / f"slow2-{i}.wav") for i in range(2)]
+            )
+        assert time.monotonic() - t0 < 2.0
+        assert not _pid_alive(worker_pid)
+
+    # 5) Default GPU (CUDA) batch keeps 1x timeout ceiling
+    monkeypatch.setenv("TEST_BATCH_DELAY", "0.9")
+    with local_tts.TtsSession(cuda_cfg, timeout=0.35) as cuda_session:
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="0.3s|0.4s"):
+            cuda_session.synthesize_batch(
+                [(f"GPU {i}.", "vi_an", "vi", tmp_path / f"cuda4-{i}.wav") for i in range(4)]
+            )
+        assert time.monotonic() - t0 < 1.5
+
+    # 6) Pause cancellation during CPU batch of 8 with large budget cancels promptly and reaps tree
+    monkeypatch.delenv("TEST_BATCH_DELAY", raising=False)
+    marker = tmp_path / "cpu_batch8_pause.pids"
+    monkeypatch.setenv("TEST_BATCH_PAUSE_MARKER", str(marker))
+    pause_ev = threading.Event()
+
+    def trigger_pause() -> None:
+        _wait_for_file(marker)
+        pause_ev.set()
+
+    trigger = threading.Thread(target=trigger_pause, daemon=True)
+    trigger.start()
+    out8 = [(f"Tám {i}.", "vi_an", "vi", tmp_path / f"pause8-{i}.wav") for i in range(8)]
+    t0 = time.monotonic()
+    with pytest.raises(PausedError):
+        with local_tts.TtsSession(cpu_cfg, timeout=30.0, pause=pause_ev.is_set) as cpu_session:
+            cpu_session.synthesize_batch(out8)
+    elapsed = time.monotonic() - t0
+    trigger.join(timeout=2)
+    assert elapsed < 4.0
+    assert all(not p.exists() for _, _, _, p in out8)
+    w_pid, c_pid = (int(x) for x in marker.read_text(encoding="utf-8").split(","))
+    assert not _pid_alive(w_pid)
+    assert not _pid_alive(c_pid)
+

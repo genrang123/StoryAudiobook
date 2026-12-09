@@ -330,6 +330,60 @@ def _lexicon_languages(lexicons: list[str]) -> set[str]:
     return languages
 
 
+_MIN_AUDIBLE_PEAK_PCM = 32
+_MIN_LOW_PEAK_PCM = 64
+_MIN_LOW_PEAK_RMS_PCM = 8.0
+_OMNI_SILENT_MAX_RETRIES = 2
+
+
+def _is_silent_audio_error(exc: ValueError) -> bool:
+    diag = getattr(exc, "_tts_diagnostics", None)
+    return _is_dict(diag) and diag.get("problem") == "silent"
+
+
+class _BlockBareTritonNamespace:
+    """Meta-path hook blocking a bare PEP 420 'triton/' directory from shadowing Triton."""
+
+    @staticmethod
+    def find_spec(fullname: str, *_args: object, **_kwargs: object) -> Any:
+        if fullname == "triton" or fullname.startswith("triton."):
+            raise ModuleNotFoundError("Ignoring bare namespace directory named 'triton'")
+        return None
+
+
+def _guard_namespace_triton() -> None:
+    """Block a bare 'triton/' folder on sys.path (e.g. a cache dir) from breaking torch._dynamo."""
+    if "triton" in sys.modules:
+        return
+    try:
+        spec = importlib.util.find_spec("triton")
+    except (ImportError, ValueError):
+        return
+    if spec is not None and spec.origin is None:
+        if not any(isinstance(finder, _BlockBareTritonNamespace) for finder in sys.meta_path):
+            sys.meta_path.insert(0, _BlockBareTritonNamespace())  # type: ignore[arg-type]
+
+
+def _sherpa_has_cuda_provider(sherpa_onnx: Any) -> bool:
+    pkg_file = getattr(sherpa_onnx, "__file__", None)
+    checked_bundled = False
+    if isinstance(pkg_file, str) and pkg_file:
+        lib_dir = Path(pkg_file).resolve().parent / "lib"
+        if lib_dir.is_dir():
+            try:
+                entries = list(lib_dir.iterdir())
+            except OSError:
+                entries = []
+            if any("providers_cuda" in entry.name.lower() and entry.is_file() for entry in entries):
+                return True
+            if any("onnxruntime" in entry.name.lower() and entry.is_file() for entry in entries):
+                checked_bundled = True
+    if not checked_bundled and importlib.util.find_spec("onnxruntime") is not None:
+        ort = importlib.import_module("onnxruntime")
+        return "CUDAExecutionProvider" in ort.get_available_providers()
+    return False
+
+
 def _write_mono_wav(output: Path, samples: Any, sample_rate: int) -> None:
     import numpy as np
 
@@ -348,6 +402,20 @@ def _write_mono_wav(output: Path, samples: Any, sample_rate: int) -> None:
     if sample_rate <= 0:
         raise ValueError("TTS engine returned invalid sample_rate")
     pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2")
+    pcm_i32 = pcm.astype(np.int32)
+    peak_pcm = int(np.max(np.abs(pcm_i32)))
+    rms_pcm = float(np.sqrt(np.mean(pcm_i32.astype(np.float64) ** 2)))
+    if peak_pcm < _MIN_AUDIBLE_PEAK_PCM or (
+        peak_pcm < _MIN_LOW_PEAK_PCM and rms_pcm < _MIN_LOW_PEAK_RMS_PCM
+    ):
+        error = ValueError("TTS engine returned silent or near-silent audio samples")
+        setattr(error, '_tts_diagnostics', {
+            'problem': 'silent',
+            'shape': list(arr.shape), 'samples': int(arr.size), 'sample_rate': int(sample_rate),
+            'peak_pcm': peak_pcm, 'rms_pcm': round(rms_pcm, 4),
+            'nan_samples': 0, 'inf_samples': 0,
+        })
+        raise error
     output.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".tts-", suffix=".wav.tmp", dir=str(output.parent))
     os.close(fd)
@@ -468,6 +536,8 @@ class Worker:
         return {"sample_rate": self.sample_rate, "device": self.device, "voices": list(self._voices)}
 
     def _load_vieneu(self, model_dir: Path, device: str) -> None:
+        if device == "cuda":
+            _guard_namespace_triton()
         Vieneu = importlib.import_module('vieneu').Vieneu
 
         if device == "cuda":
@@ -553,11 +623,9 @@ class Worker:
         tokens_txt: Path,
         device: str,
     ) -> None:
-        if device == "cuda" and importlib.util.find_spec("onnxruntime") is not None:
-            ort = importlib.import_module('onnxruntime')
-
-            if "CUDAExecutionProvider" not in ort.get_available_providers():
-                raise RuntimeError("CUDAExecutionProvider unavailable for Kokoro ONNX; CPU fallback is disabled")
+        sherpa_onnx = importlib.import_module('sherpa_onnx')
+        if device == "cuda" and not _sherpa_has_cuda_provider(sherpa_onnx):
+            raise RuntimeError("CUDAExecutionProvider unavailable for Kokoro ONNX; CPU fallback is disabled")
 
         voices, sids = _discover_kokoro_onnx_voices(model_dir, model_file)
 
@@ -573,8 +641,6 @@ class Worker:
             for name in ("date-zh.fst", "phone-zh.fst", "number-zh.fst")
             if (model_dir / name).is_file()
         ]
-
-        sherpa_onnx = importlib.import_module('sherpa_onnx')
 
         kokoro_cfg = sherpa_onnx.OfflineTtsKokoroModelConfig(
             model=str(model_file),
@@ -667,6 +733,7 @@ class Worker:
         if not isinstance(voice_dir, str) or not voice_dir:
             raise ValueError("OmniVoice cần thư mục lưu giọng.")
         self._omni_dir = Path(voice_dir).expanduser().resolve()
+        _guard_namespace_triton()
         try:
             torch = importlib.import_module('torch')
             OmniVoice = importlib.import_module('omnivoice').OmniVoice
@@ -1051,12 +1118,39 @@ class Worker:
         )
         if len(audios) != len(items):
             raise RuntimeError('OmniVoice returned an incorrect batch size')
-        for index, (audio, (_, _, _, output)) in enumerate(zip(audios, items, strict=True)):
-            try:
-                _write_mono_wav(output, audio, self.sample_rate)
-            except ValueError as exc:
-                setattr(exc, '_tts_diagnostics', {**getattr(exc, '_tts_diagnostics', {}), 'batch_index': index})
-                raise
+        written: list[Path] = []
+        try:
+            for index, (audio, (text, _voice, lang, output)) in enumerate(zip(audios, items, strict=True)):
+                candidate = audio
+                attempts = 1
+                while True:
+                    try:
+                        _write_mono_wav(output, candidate, self.sample_rate)
+                        written.append(output)
+                        break
+                    except ValueError as exc:
+                        if _is_silent_audio_error(exc) and attempts <= _OMNI_SILENT_MAX_RETRIES:
+                            attempts += 1
+                            lang_id = self._omni_language_id(lang.strip().lower().replace('_', '-'))
+                            candidate, = self.model.generate(
+                                text=text,
+                                language=lang_id,
+                                voice_clone_prompt=prompts[index],
+                                denoise=False,
+                                guidance_scale=2.3,
+                                postprocess_output=False,
+                                fade_duration=0,
+                            )
+                            continue
+                        extra: dict[str, Any] = {'batch_index': index}
+                        if _is_silent_audio_error(exc):
+                            extra['attempts'] = attempts
+                        setattr(exc, '_tts_diagnostics', {**getattr(exc, '_tts_diagnostics', {}), **extra})
+                        raise
+        except BaseException:
+            for path in written:
+                path.unlink(missing_ok=True)
+            raise
         return {'outputs': [str(output) for _, _, _, output in items], 'sample_rate': self.sample_rate}
 
     def synthesize(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -1069,9 +1163,29 @@ class Worker:
         elif self.engine == "omnivoice":
             prompt = self._omni_prompt(voice_id)
             locale = language.strip().lower().replace("_", "-")
-            audio, = self.model.generate(text=text, language=self._omni_language_id(locale), voice_clone_prompt=prompt,
-                                         denoise=False, guidance_scale=2.3, postprocess_output=False, fade_duration=0)
+            lang_id = self._omni_language_id(locale)
             sr = self.sample_rate
+            attempts = 0
+            while True:
+                attempts += 1
+                audio, = self.model.generate(
+                    text=text,
+                    language=lang_id,
+                    voice_clone_prompt=prompt,
+                    denoise=False,
+                    guidance_scale=2.3,
+                    postprocess_output=False,
+                    fade_duration=0,
+                )
+                try:
+                    _write_mono_wav(output, audio, sr)
+                    return {"output_path": str(output), "sample_rate": sr}
+                except ValueError as exc:
+                    if _is_silent_audio_error(exc) and attempts <= _OMNI_SILENT_MAX_RETRIES:
+                        continue
+                    if _is_silent_audio_error(exc):
+                        setattr(exc, '_tts_diagnostics', {**getattr(exc, '_tts_diagnostics', {}), 'attempts': attempts})
+                    raise
         elif self._kokoro_mode == "sherpa":
             sid = self._kokoro_sids[voice_id]
             generated = self.model.generate(text, sid=sid, speed=1.0)

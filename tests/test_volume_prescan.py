@@ -1528,3 +1528,46 @@ def test_old_failed_unknown_draft_resumes_with_bounded_resolution_not_volume_sca
         assert all(len(row['quote']) <= 320 for row in payload['source_excerpts'])
         assert resolve_id(project, 'Alice') is not None
         assert chapter_pov(project, 1)['pov_character_id'] is None
+
+
+def test_uncertain_volume_prescans_receipt_without_work_blocks_until_explicit_retry(tmp_path):
+    root = tmp_path / 'book'
+    with Project(root, create=True) as project:
+        vol1 = _append(project, ['Alice waited.'])
+        vol2 = _append(project, ['Bob ran.'])
+        ch1_id = project.chapters()[0].id
+        ch2_id = project.chapters()[1].id
+        with project.script_transaction():
+            project.db.execute(
+                "INSERT INTO volume_prescans(volume_id,run_number,fingerprint,state,result) "
+                "VALUES (?,1,'legacy-fp','uncertain','')",
+                (vol1,),
+            )
+
+        def _scan(payload):
+            return {
+                'new_or_updated_characters': [],
+                'chapter_povs': [
+                    {'chapter': row['id'], 'pov_type': 'third_person', 'pov_character_id': None}
+                    for row in payload['chapters']
+                ],
+            }
+
+        chat = Endpoint(_scan)
+        for bad_retry in (False, set(), {(ch1_id, 'script', 'vi', 0)}, {(ch2_id, 'prescan', '', 0)}):
+            with pytest.raises(UncertainError):
+                prescan_volume(project, vol1, chat, retry_uncertain=bad_retry)
+            assert not chat.calls
+            assert project.db.execute(
+                'SELECT state FROM volume_prescans WHERE volume_id=?', (vol1,)
+            ).fetchone() == ('uncertain',)
+
+        assert prescan_volume(project, vol1, chat, retry_uncertain={(ch1_id, 'prescan', '', 0)})
+        assert len(chat.calls) == 1
+        assert project.db.execute(
+            'SELECT state FROM volume_prescans WHERE volume_id=?', (vol1,)
+        ).fetchone() == ('done',)
+        assert project.db.execute(
+            "SELECT state FROM work WHERE chapter=? AND kind='prescan'", (ch1_id,)
+        ).fetchone() == ('done',)
+        assert vol2 == 2

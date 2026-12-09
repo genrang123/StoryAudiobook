@@ -122,7 +122,7 @@ def test_encode_chapter_ordering_normalization_and_old_output_preservation(
             encoded_samples.extend(_read_wav_samples(in_path))
             out_path.write_bytes(b"NEW_MP3")
         elif out_path.name == "verify.wav":
-            _write_wav(out_path, [1])
+            _write_wav(out_path, [1000])
         return SimpleNamespace(returncode=0, stderr=b"")
 
     monkeypatch.setattr(audio.subprocess, "run", fake_run)
@@ -231,7 +231,7 @@ def test_encode_and_merge_resolve_relative_dash_output_paths(
         if out.name == "chapter.mp3":
             out.write_bytes(b"MP3")
         elif out.name == "verify.wav":
-            _write_wav(out, [1])
+            _write_wav(out, [1000])
         elif out.name == "merged.mp3":
             out.write_bytes(b"MERGED")
 
@@ -246,3 +246,264 @@ def test_encode_and_merge_resolve_relative_dash_output_paths(
             assert Path(args[-1]).is_absolute()
     assert (tmp_path / "-dash" / "out.mp3").read_bytes() == b"MP3"
     assert (tmp_path / "-dash" / "full.mp3").read_bytes() == b"MERGED"
+
+
+def _tone_samples(frames: int, amplitude: int, *, rate: int = 24_000, freq_hz: float = 440.0) -> list[int]:
+    import math
+
+    return [int(amplitude * math.sin(2.0 * math.pi * freq_hz * idx / rate)) for idx in range(frames)]
+
+
+def test_encode_chapter_rejects_silent_and_near_silent_clips_with_real_ffmpeg(tmp_path: Path) -> None:
+    import shutil
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg is required for real audio quality gate verification")
+
+    zero_wav = tmp_path / "zero.wav"
+    near_silent_wav = tmp_path / "near_silent.wav"
+    quiet_wav = tmp_path / "quiet.wav"
+    normal_wav = tmp_path / "normal.wav"
+    _write_wav(zero_wav, [0] * 24_000)
+    # Matches the observed dead-codec OmniVoice failure (peak 4/32768, ~-78 dBFS)
+    _write_wav(near_silent_wav, [4, -4, 2, -2] + [0] * 23_996)
+    # Legitimate soft whisper (~-45 dBFS peak)
+    _write_wav(quiet_wav, _tone_samples(12_000, 180))
+    # Normal spoken level (~-10 dBFS peak)
+    _write_wav(normal_wav, _tone_samples(12_000, 10_000))
+
+    assert audio.wav_has_audible_signal(zero_wav) is False
+    assert audio.wav_has_audible_signal(near_silent_wav) is False
+    assert audio.wav_has_audible_signal(quiet_wav) is True
+    assert audio.wav_has_audible_signal(normal_wav) is True
+
+    # Seed an existing valid legacy chapter MP3 and verify failed silent encode never publishes or replaces it.
+    output = tmp_path / "chapter.mp3"
+    legacy_meta = audio.encode_chapter([normal_wav], output, ffmpeg=ffmpeg, clip_span_ids=[1])
+    assert legacy_meta.frame_count == 12_000
+    assert max(legacy_meta.peaks) > 0
+    original_bytes = output.read_bytes()
+
+    replaced = False
+
+    def _mark_replace() -> None:
+        nonlocal replaced
+        replaced = True
+
+    with pytest.raises(ValueError, match="im lặng") as zero_err:
+        audio.encode_chapter([zero_wav], output, ffmpeg=ffmpeg, clip_span_ids=[11], before_replace=_mark_replace)
+    assert getattr(zero_err.value, "_tts_diagnostics", {}).get("problem") == "silent"
+    assert getattr(zero_err.value, "_tts_diagnostics", {}).get("span_id") == 11
+    assert not replaced
+    assert output.read_bytes() == original_bytes
+
+    # Mixed chapter containing 1 normal clip + 1 near-silent clip must still reject before publishing
+    with pytest.raises(ValueError, match="Đoạn audio #2") as mixed_bad:
+        audio.encode_chapter(
+            [normal_wav, near_silent_wav],
+            output,
+            ffmpeg=ffmpeg,
+            clip_span_ids=[1, 2],
+            before_replace=_mark_replace,
+        )
+    assert getattr(mixed_bad.value, "_tts_diagnostics", {}).get("clip_index") == 2
+    assert getattr(mixed_bad.value, "_tts_diagnostics", {}).get("span_id") == 2
+    assert not replaced
+    assert output.read_bytes() == original_bytes
+
+    # Legitimate quiet + normal mixed chapter must succeed cleanly
+    mixed_out = tmp_path / "mixed_ok.mp3"
+    mixed_meta = audio.encode_chapter(
+        [quiet_wav, normal_wav],
+        mixed_out,
+        ffmpeg=ffmpeg,
+        pauses_ms=[100],
+        clip_span_ids=[1, 2],
+    )
+    assert mixed_out.is_file() and mixed_out.stat().st_size > 0
+    assert mixed_meta.frame_count >= 24_000
+    assert max(mixed_meta.peaks) > 0
+
+
+def test_decode_waveform_peaks_real_ffmpeg_and_legacy_silent_mp3(tmp_path: Path) -> None:
+    import shutil
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg is required for real waveform decoding verification")
+
+    # 1. Valid audible MP3
+    wav = tmp_path / "tone.wav"
+    _write_wav(wav, _tone_samples(24_000, 12_000))
+    mp3 = tmp_path / "tone.mp3"
+    audio.encode_chapter([wav], mp3, ffmpeg=ffmpeg)
+    sr, frames, peaks = audio.decode_waveform_peaks(mp3, ffmpeg=ffmpeg, timeout=15.0)
+    assert sr == 8_000
+    assert frames > 0
+    assert len(peaks) > 0 and max(peaks) > 0
+
+    # 2. Valid legacy silent MP3 (already on disk) still decodes without crashing playback
+    silent_wav = tmp_path / "legacy_silent.wav"
+    _write_wav(silent_wav, [0] * 8_000, rate=8_000)
+    legacy_mp3 = tmp_path / "legacy_silent.mp3"
+    subprocess.run(
+        [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(silent_wav), "-c:a", "libmp3lame", str(legacy_mp3)],
+        check=True,
+        capture_output=True,
+    )
+    sr2, frames2, peaks2 = audio.decode_waveform_peaks(legacy_mp3, ffmpeg=ffmpeg, timeout=15.0)
+    assert sr2 == 8_000 and frames2 > 0 and len(peaks2) > 0
+
+
+def test_decode_waveform_peaks_interrupts_blocking_stdout_and_drains_large_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import time
+
+    fake_mp3 = tmp_path / "dummy.mp3"
+    fake_mp3.write_bytes(b"ID3dummy")
+    orig_popen = audio.subprocess.Popen
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    # 1. Blocking subprocess writing nothing to stdout must be interrupted promptly at timeout and cleaned up
+    def blocking_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        if args and Path(args[0]).stem.lower() != "ffmpeg":
+            return orig_popen(args, **kwargs)  # type: ignore[arg-type]
+        proc = orig_popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+        )
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(audio.subprocess, "Popen", blocking_popen)
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError, match="vượt quá thời gian chờ"):
+        audio.decode_waveform_peaks(fake_mp3, timeout=0.35)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0, f"Deadline did not interrupt blocking stdout.read promptly ({elapsed:.2f}s)"
+    assert spawned and spawned[-1].poll() is not None
+
+    # 2. Subprocess emitting >256 KiB to stderr while streaming PCM to stdout must NOT deadlock or blow stderr cap
+    pcm_script = (
+        "import sys, struct\n"
+        "sys.stderr.buffer.write(b'WARN: noisy ffmpeg diagnostic line\\n' * 12000)\n"
+        "sys.stderr.buffer.flush()\n"
+        "sys.stdout.buffer.write(struct.pack('<4000h', *([4000] * 4000)))\n"
+        "sys.stdout.buffer.flush()\n"
+    )
+
+    def noisy_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        if args and Path(args[0]).stem.lower() != "ffmpeg":
+            return orig_popen(args, **kwargs)  # type: ignore[arg-type]
+        return orig_popen(
+            [sys.executable, "-c", pcm_script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+        )
+
+    monkeypatch.setattr(audio.subprocess, "Popen", noisy_popen)
+    sr, frames, peaks = audio.decode_waveform_peaks(fake_mp3, timeout=5.0)
+    assert sr == 8_000
+    assert frames == 4_000
+    assert max(peaks) > 0
+
+    # 3. Noisy failing subprocess caps stderr detail without deadlocking
+    fail_script = (
+        "import sys\n"
+        "sys.stderr.buffer.write(b'ERR!' * 40000)\n"
+        "sys.stderr.buffer.flush()\n"
+        "sys.exit(1)\n"
+    )
+
+    def noisy_fail_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        if args and Path(args[0]).stem.lower() != "ffmpeg":
+            return orig_popen(args, **kwargs)  # type: ignore[arg-type]
+        return orig_popen(
+            [sys.executable, "-c", fail_script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+        )
+
+    monkeypatch.setattr(audio.subprocess, "Popen", noisy_fail_popen)
+    with pytest.raises(RuntimeError, match="cắt bớt nhật ký lỗi dài"):
+        audio.decode_waveform_peaks(fake_mp3, timeout=5.0)
+
+
+def test_decode_waveform_peaks_sampled_large_file_and_partial_timeout_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import sys
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg is required for sampled waveform decoding verification")
+
+    # Build a valid multi-second real MP3 (~4s tone)
+    wav = tmp_path / "long_tone.wav"
+    _write_wav(wav, _tone_samples(24_000 * 4, 14_000))
+    mp3 = tmp_path / "long_tone.mp3"
+    audio.encode_chapter([wav], mp3, ffmpeg=ffmpeg)
+
+    sr_full, frames_full, peaks_full = audio.decode_waveform_peaks(mp3, ffmpeg=ffmpeg, timeout=15.0)
+    assert sr_full == 8_000
+    assert frames_full > 28_000
+    assert max(peaks_full) > 0
+
+    # 1. Force sampled path via threshold monkeypatch -> positive duration and consistent peak level
+    monkeypatch.setattr(audio, "_SAMPLED_WAVEFORM_MIN_BYTES", 1)
+    sr_s, frames_s, peaks_s = audio.decode_waveform_peaks(mp3, ffmpeg=ffmpeg, max_bins=64, timeout=15.0)
+    assert sr_s == 8_000
+    assert abs(frames_s - frames_full) < 8_000
+    assert 1 <= len(peaks_s) <= 64
+    assert max(peaks_s) > 0
+    assert abs(max(peaks_s) - max(peaks_full)) <= 20
+
+    # 2. Corrupt file above threshold does not fake success; falls through to FFmpeg error
+    corrupt = tmp_path / "corrupt.mp3"
+    corrupt.write_bytes(b"NOT_AN_MP3" * 2048)
+    with pytest.raises(RuntimeError):
+        audio.decode_waveform_peaks(corrupt, ffmpeg=ffmpeg, timeout=10.0)
+
+    # 3. Streaming timeout AFTER producing real PCM frames falls back cleanly to duration + peaks
+    monkeypatch.setattr(audio, "_SAMPLED_WAVEFORM_MIN_BYTES", 256 * 1024 * 1024)
+    orig_popen = audio.subprocess.Popen
+    partial_script = (
+        "import sys, struct, time\n"
+        "sys.stdout.buffer.write(struct.pack('<2000h', *([12000] * 2000)))\n"
+        "sys.stdout.buffer.flush()\n"
+        "time.sleep(30)\n"
+    )
+    streaming_calls = 0
+
+    def partial_timeout_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        nonlocal streaming_calls
+        if "-f" in args and "mp3" in args:
+            return orig_popen(args, **kwargs)  # type: ignore[arg-type]
+        if args and Path(args[0]).stem.lower().startswith("ffmpeg"):
+            streaming_calls += 1
+            return orig_popen(
+                [sys.executable, "-c", partial_script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
+            )
+        return orig_popen(args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(audio.subprocess, "Popen", partial_timeout_popen)
+    sr_fb, frames_fb, peaks_fb = audio.decode_waveform_peaks(mp3, ffmpeg=ffmpeg, timeout=0.4)
+    assert streaming_calls == 1
+    assert sr_fb == 8_000
+    assert frames_fb >= 28_000
+    assert len(peaks_fb) > 0 and max(peaks_fb) > 0

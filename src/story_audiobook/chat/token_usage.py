@@ -60,7 +60,7 @@ class RequestUsageRow:
 @contextmanager
 def _open(path: Path) -> Generator[sqlite3.Connection]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as db, db:
+    with closing(sqlite3.connect(path, timeout=30.0)) as db, db:
         # Keep the old schema so an older app can still read and increment these totals.
         db.execute("CREATE TABLE IF NOT EXISTS totals (id INTEGER PRIMARY KEY, "
                    "input INTEGER NOT NULL, output INTEGER NOT NULL, missing INTEGER NOT NULL)")
@@ -73,7 +73,14 @@ def _open(path: Path) -> Generator[sqlite3.Connection]:
                            ('reasoning_tokens', 'INTEGER'), ('cached_tokens', 'INTEGER'), ('timings', 'TEXT'),
                            ('sent', 'INTEGER')):
             if name not in columns:
-                db.execute(f'ALTER TABLE attempts ADD COLUMN {name} {kind}')
+                try:
+                    db.execute(f'ALTER TABLE attempts ADD COLUMN {name} {kind}')
+                except sqlite3.OperationalError:
+                    columns = {row[1] for row in db.execute('PRAGMA table_info(attempts)')}
+                    if name not in columns:
+                        raise
+                else:
+                    columns.add(name)
         yield db
 
 

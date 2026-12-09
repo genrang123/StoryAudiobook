@@ -9,7 +9,13 @@ from story_audiobook.pipeline.backend import UncertainError
 from story_audiobook.chat.chat_client import ChatConfig, ChatError, MAX_SCHEMA_ATTEMPTS
 from story_audiobook.projects.importers import DraftChapter
 from story_audiobook.projects.registry import internal_id, register_character, registry, resolve_id
-from story_audiobook.pipeline.script_pipeline import prepare_chapter, validate_chapter, voice_role_for_span
+from story_audiobook.pipeline.script_pipeline import (
+    analyze_chapter,
+    prepare_chapter,
+    translate_chapter,
+    validate_chapter,
+    voice_role_for_span,
+)
 from story_audiobook.projects.store import AnalysisSpan, Project
 
 
@@ -1628,3 +1634,69 @@ def test_translation_prompt_continuity_and_style_guide_reuse_metadata(tmp_path):
         assert [kind for kind, _, _ in chat2.calls] == ['script_translation']
         assert chat2.calls[0][1]['style_guide'] == 'Trang trọng, cổ phong'
         assert chat2.calls[0][1]['previous_translation_sample'] == 'Bản dịch chương một.'
+
+
+def test_uncertain_script_chunks_without_work_block_correct_phase_and_allow_explicit_retry(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'One sentence.')
+        chapter = project.chapters()[0]
+        endpoint = Endpoint(
+            lambda kind, payload: _script(payload, [_segment(1, 1)]),
+            translate=lambda payload: {'translations': [{'id': 1, 'text_vi': 'Một câu.'}]},
+        )
+
+        # 1) Orphan Phase-1 metadata uncertain chunk (unit=-2) with no work row blocks analyze_chapter
+        with project.script_transaction():
+            project.db.execute(
+                "INSERT INTO script_chunks(chapter,version,unit,end_offset,fingerprint,state,result) "
+                "VALUES (?,'vi',-2,?,'fp-meta','uncertain','{}')",
+                (chapter.id, len(chapter.text)),
+            )
+        with pytest.raises(UncertainError):
+            analyze_chapter(project, chapter, endpoint)
+        assert not endpoint.calls
+        assert analyze_chapter(project, chapter, endpoint, retry_uncertain={(chapter.id, 'script', 'vi', 0)})
+        assert [kind for kind, _, _ in endpoint.calls] == ['script']
+        assert project.db.execute(
+            "SELECT state FROM script_chunks WHERE chapter=? AND version='vi' AND unit=-2", (chapter.id,)
+        ).fetchone() == ('done',)
+
+        # 2) Orphan Phase-1 reconcile uncertain chunk (unit=-1) with no work row blocks analyze_chapter
+        endpoint.calls.clear()
+        with project.script_transaction():
+            project.db.execute("DELETE FROM work WHERE chapter=? AND kind='reconcile'", (chapter.id,))
+            project.db.execute(
+                "UPDATE script_chunks SET state='uncertain' WHERE chapter=? AND version='vi' AND unit=-1",
+                (chapter.id,),
+            )
+        with pytest.raises(UncertainError):
+            analyze_chapter(project, chapter, endpoint)
+        assert not endpoint.calls
+        assert analyze_chapter(
+            project, chapter, endpoint, retry_uncertain={(chapter.id, 'reconcile', 'vi', 0)}, force=True
+        )
+        assert project.db.execute(
+            "SELECT state FROM script_chunks WHERE chapter=? AND version='vi' AND unit=-1", (chapter.id,)
+        ).fetchone() == ('done',)
+
+        # 3) Orphan Phase-2 translation uncertain chunk (unit=0) blocks translate_chapter, NOT analyze_chapter
+        endpoint.calls.clear()
+        with project.script_transaction():
+            project.db.execute("DELETE FROM work WHERE chapter=? AND kind='script_translation'", (chapter.id,))
+            project.db.execute(
+                "INSERT OR REPLACE INTO script_chunks(chapter,version,unit,end_offset,fingerprint,state,result) "
+                "VALUES (?,'vi',0,?,'fp-trans','uncertain','{}')",
+                (chapter.id, len(chapter.text)),
+            )
+        assert analyze_chapter(project, chapter, endpoint)
+        assert not endpoint.calls
+        with pytest.raises(UncertainError):
+            translate_chapter(project, chapter, endpoint)
+        assert not endpoint.calls
+        assert translate_chapter(
+            project, chapter, endpoint, retry_uncertain={(chapter.id, 'script_translation', 'vi', 0)}
+        )
+        assert [kind for kind, _, _ in endpoint.calls] == ['script_translation']
+        assert project.db.execute(
+            "SELECT state FROM script_chunks WHERE chapter=? AND version='vi' AND unit=0", (chapter.id,)
+        ).fetchone() == ('done',)

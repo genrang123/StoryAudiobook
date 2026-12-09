@@ -53,7 +53,7 @@
   <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
 
   <div id="studio" class="studio-shell">
-    <div id="library-drawer" class="library-drawer">
+    <div id="library-drawer" class="library-drawer" aria-label="Thư viện và danh sách chương" data-i18n-attrs="aria-label">
       <!-- Column 1: Dark Indigo Project Rail -->
       <aside id="project-rail" class="project-rail" aria-label="Thư viện dự án" data-i18n-attrs="aria-label">
         <div class="rail-brand">
@@ -183,6 +183,7 @@
       <section id="listening-dock" class="listening-dock is-idle" aria-label="Trình phát sóng âm sách nói" data-i18n-attrs="aria-label" hidden>
         <audio id="audio-player" preload="metadata" hidden></audio>
         <span id="player-title" class="sr-only" data-i18n>Chưa chọn chương phát</span>
+        <div id="player-track-badge" class="dock-track-badge" hidden></div>
 
         <div id="waveform-wrap" class="waveform-wrap">
           <canvas id="waveform-canvas" class="waveform-canvas" aria-hidden="true"></canvas>
@@ -343,9 +344,14 @@
           </div>
         </div>
 
-        <sakuga-action variant="ghost" size="sm" class="output-merged-action">
-          <button id="play-merged-btn" class="output-merged-link" type="button" data-i18n hidden>Nghe tệp MP3 gộp</button>
-        </sakuga-action>
+        <div id="output-merged-actions" class="output-merged-actions" hidden>
+          <sakuga-action id="download-merged-action" variant="ghost" size="sm" class="output-merged-action" hidden>
+            <a id="download-merged-link" class="output-merged-link output-merged-download" download data-i18n hidden>Tải tệp MP3 gộp</a>
+          </sakuga-action>
+          <sakuga-action id="play-merged-action" variant="ghost" size="sm" class="output-merged-action" hidden>
+            <button id="play-merged-btn" class="output-merged-link" type="button" data-i18n hidden>Nghe tệp MP3 gộp</button>
+          </sakuga-action>
+        </div>
       </div>
 
       <div id="job-status-box" class="job-status-box" hidden>
@@ -644,10 +650,10 @@
 
               <div class="form-field">
                 <div class="field-label-row">
-                  <span class="field-label" data-i18n>Khóa API</span>
+                  <label class="field-label" for="settings-api-key" data-i18n>Khóa API</label>
                   <span id="settings-api-key-state" class="field-badge"></span>
                 </div>
-                <sakuga-input id="settings-api-key" type="password" placeholder="Nhập khóa mới; để trống để giữ khóa đã lưu" data-i18n-attrs="placeholder" autocomplete="new-password"></sakuga-input>
+                <sakuga-input id="settings-api-key" type="password" aria-label="Khóa API" placeholder="Nhập khóa mới; để trống để giữ khóa đã lưu" data-i18n-attrs="aria-label,placeholder" autocomplete="new-password"></sakuga-input>
                 <sakuga-checkbox id="settings-clear-api-key" label="Xóa khóa API đã lưu cho máy chủ này" data-i18n-attrs="label"></sakuga-checkbox>
                 <span class="field-hint" data-i18n>Lưu trong Windows Credential Manager theo địa chỉ máy chủ.</span>
               </div>
@@ -710,9 +716,9 @@
 
             <div class="form-grid">
               <div class="form-field">
-                <span class="field-label" data-i18n>Thư mục bộ giọng (tự nhận diện)</span>
+                <label class="field-label" for="settings-bundle-folder" data-i18n>Thư mục bộ giọng (tự nhận diện)</label>
                 <div class="input-action-row">
-                  <sakuga-input id="settings-bundle-folder" type="text" placeholder="Ví dụ: D:\StoryAudiobook\runtime" data-i18n-attrs="placeholder" autocomplete="off"></sakuga-input>
+                  <sakuga-input id="settings-bundle-folder" type="text" aria-label="Thư mục bộ giọng (tự nhận diện)" placeholder="Ví dụ: D:\StoryAudiobook\runtime" data-i18n-attrs="aria-label,placeholder" autocomplete="off"></sakuga-input>
                   <sakuga-studio-button variant="secondary" sfx="none">
                     <button id="settings-detect-bundle-btn" type="button" data-i18n>Tự nhận diện</button>
                   </sakuga-studio-button>
@@ -721,7 +727,7 @@
               </div>
 
               <div class="form-field">
-                <span class="field-label" data-i18n>Bộ đọc offline</span>
+                <label class="field-label" for="settings-tts-engine" data-i18n>Bộ đọc offline</label>
                 <div class="input-action-row">
                   <sakuga-select id="settings-tts-engine" label="Bộ đọc offline" data-i18n-attrs="label" value="vieneu">
                     <option value="vieneu" data-i18n>VieNeu (tiếng Việt v3 Turbo)</option>

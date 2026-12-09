@@ -866,6 +866,7 @@ class ChatClient:
                 conn, request_path = self._open_connection()
             raw_response = None
             envelope: Any = None
+            framing_delimited = True
             try:
                 self._check_cancelled()
                 with _measure(capture, 'send'):
@@ -912,9 +913,33 @@ class ChatClient:
                             if prefix:
                                 remember(bytes(prefix))
                     else:
+                        is_chunked = bool(getattr(response, 'chunked', False))
+                        raw_length = None if is_chunked else getattr(response, 'length', None)
+                        expected_length = raw_length if type(raw_length) is int and raw_length >= 0 else None
+                        framing_delimited = bool(is_chunked or expected_length is not None)
                         raw_response = response.read(_MAX_RESPONSE_BYTES + 1)
+                        if (
+                            expected_length is not None
+                            and len(raw_response) <= _MAX_RESPONSE_BYTES
+                            and len(raw_response) < expected_length
+                        ):
+                            buf = bytearray(raw_response)
+                            while len(buf) <= _MAX_RESPONSE_BYTES and len(buf) < expected_length:
+                                more = response.read(
+                                    min(_MAX_RESPONSE_BYTES + 1 - len(buf), expected_length - len(buf))
+                                )
+                                if not more:
+                                    break
+                                buf.extend(more)
+                            raw_response = bytes(buf)
                         capture.transport['received_bytes'] = len(raw_response)
                         remember(raw_response)
+                        if (
+                            expected_length is not None
+                            and len(raw_response) <= _MAX_RESPONSE_BYTES
+                            and len(raw_response) < expected_length
+                        ):
+                            raise http.client.IncompleteRead(raw_response, expected_length - len(raw_response))
             except (TimeoutError, socket.timeout) as exc:
                 self._check_cancelled(uncertain=True)
                 _capture_transport_error(capture, exc)
@@ -931,7 +956,10 @@ class ChatClient:
                             raise ChatError("Chat response exceeded maximum allowed size", uncertain=False)
                         envelope = json.loads(raw_response.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError):
-                    raise ChatError("Chat server response was not valid UTF-8 JSON", uncertain=False) from None
+                    raise ChatError(
+                        "Chat server response was not valid UTF-8 JSON",
+                        uncertain=not framing_delimited,
+                    ) from None
                 if is_dict(envelope):
                     capture.usage = envelope.get('usage')
                 if not is_dict(envelope):

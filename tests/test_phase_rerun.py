@@ -1299,3 +1299,223 @@ vm.runInContext(code, ctx);
     )
     assert proc.returncode == 0, f"Node UI test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "PHASE_PANEL_RERUN_UI_OK" in proc.stdout
+
+
+def test_staged_analyze_rerun_replay_with_consumed_token_omitting_scope_revision_is_rejected(
+    tmp_path: Path,
+) -> None:
+    import http.server
+
+    posts = 0
+
+    class _ProviderHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            nonlocal posts
+            posts += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if posts == 2:
+                # Truncated non-streamed response during staged Analyze rerun.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "2000")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'{"choices":[')
+                self.close_connection = True
+                return
+            payload = json.loads(body["messages"][1]["content"])
+            sentences = payload["sentences"]
+            reply = {
+                "pov_type": "third_person",
+                "pov_character_id": None,
+                "segments": [
+                    {
+                        "first": 1,
+                        "last": len(sentences),
+                        "type": "narration",
+                        "speaker_id": "n",
+                        "emotion": "neutral",
+                        "pov_type": "third_person",
+                        "pov_character_id": None,
+                        "addressee_kind": "unknown",
+                        "addressee_id": None,
+                    }
+                ],
+                "temp_entities": [],
+                "facts": [],
+                "aliases": [],
+                "pauses": [],
+            }
+            encoded = json.dumps({"choices": [{"message": {"content": json.dumps(reply)}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProviderHandler)
+    provider_thread = threading.Thread(target=provider.serve_forever, daemon=True)
+    provider_thread.start()
+    try:
+        endpoint_url = f"http://127.0.0.1:{provider.server_port}/v1"
+        model_name = "rerun-model"
+        lib_dir = tmp_path / "lib"
+        lib_dir.mkdir()
+        proj_dir = lib_dir / "replay-book"
+        src = tmp_path / "book.txt"
+        src.write_text("One sentence.", encoding="utf-8")
+        with Project(proj_dir, create=True) as proj:
+            proj.import_book(src, [DraftChapter("Ch 1", "One sentence.")])
+            for key, value in [
+                ("base_url", endpoint_url),
+                ("model", model_name),
+                ("streaming", "0"),
+                ("mode", "prompt"),
+            ]:
+                proj.set_setting(key, value)
+            proj.allow_endpoint(endpoint_url)
+
+        svc = WebService(
+            lib_dir,
+            machine=_ready_machine(tmp_path, endpoint=endpoint_url, model=model_name),
+            which_fn=lambda _: "ffmpeg",
+            get_secret_fn=lambda _: "",
+        )
+        server = create_server(library_dir=lib_dir, port=0, service=svc)
+        _start_server(server)
+        try:
+            pins: dict[str, Any] = {
+                "expected_run_number": 1,
+                "expected_endpoint": endpoint_url,
+                "expected_model": model_name,
+            }
+
+            # POST 1: Initial Analyze completes cleanly.
+            st1, _, job1 = _run_and_wait(
+                svc,
+                server,
+                "replay-book",
+                {"mode": "single", "phase": "analyze", **pins},
+            )
+            assert st1 == 202 and job1["status"] == "completed"
+            assert posts == 1
+
+            # POST 2: Staged Analyze rerun hits truncated HTTP response -> uncertain.
+            st2, _, job2 = _run_and_wait(
+                svc,
+                server,
+                "replay-book",
+                {"mode": "single", "phase": "analyze", "rerun": True, **pins},
+            )
+            assert st2 == 202 and job2["status"] == "uncertain" and job2["uncertain"] is True
+            assert posts == 2
+
+            # Request without retry_token is blocked and issues a one-use retry_token.
+            st_blk, blk_body = _http(
+                server,
+                "POST",
+                "/api/projects/replay-book/run",
+                body={"mode": "single", "phase": "analyze", "rerun": True, **pins},
+                auth=True,
+            )
+            assert st_blk == 409 and blk_body["code"] == "uncertain_confirmation_required"
+            retry_tok = str(blk_body["details"]["retry_token"])
+            assert retry_tok and posts == 2
+
+            # POST 3: Explicit one-use rerun with retry_token and optional scope_revision omitted succeeds.
+            explicit_replay_body: dict[str, Any] = {
+                "mode": "single",
+                "phase": "analyze",
+                "rerun": True,
+                "retry_token": retry_tok,
+                **pins,
+            }
+            assert "scope_revision" not in explicit_replay_body
+            st3, _, job3 = _run_and_wait(svc, server, "replay-book", explicit_replay_body)
+            assert st3 == 202 and job3["status"] == "completed"
+            assert posts == 3
+
+            # Exact identical replay of POST 3 JSON (consumed token, rerun=True, scope_revision omitted) -> 409!
+            st_rep, rep_body = _http(
+                server,
+                "POST",
+                "/api/projects/replay-book/run",
+                body=dict(explicit_replay_body),
+                auth=True,
+            )
+            assert st_rep == 409
+            assert rep_body["code"] == "invalid_retry_token"
+            assert posts == 3
+
+            # Unknown token on forced single rerun with no uncertain receipts remaining -> 409!
+            st_unk, unk_body = _http(
+                server,
+                "POST",
+                "/api/projects/replay-book/run",
+                body={
+                    "mode": "single",
+                    "phase": "analyze",
+                    "rerun": True,
+                    "retry_token": "unknown-token-xyz",
+                    **pins,
+                },
+                auth=True,
+            )
+            assert st_unk == 409
+            assert unk_body["code"] == "invalid_retry_token"
+            assert posts == 3
+
+            # Token issued for an uncertain item that is later cleared (scope changed, 0 uncertain left) -> 409!
+            with Project(proj_dir, create=False) as proj:
+                with proj.script_transaction():
+                    proj.db.execute("UPDATE work SET state='uncertain' WHERE chapter=1 AND kind='script'")
+            st_blk2, blk2_body = _http(
+                server,
+                "POST",
+                "/api/projects/replay-book/run",
+                body={"mode": "single", "phase": "analyze", "rerun": True, **pins},
+                auth=True,
+            )
+            assert st_blk2 == 409 and blk2_body["code"] == "uncertain_confirmation_required"
+            stale_tok = str(blk2_body["details"]["retry_token"])
+            with Project(proj_dir, create=False) as proj:
+                with proj.script_transaction():
+                    proj.db.execute("UPDATE work SET state='done' WHERE chapter=1 AND kind='script'")
+            st_stale, stale_body = _http(
+                server,
+                "POST",
+                "/api/projects/replay-book/run",
+                body={
+                    "mode": "single",
+                    "phase": "analyze",
+                    "rerun": True,
+                    "retry_token": stale_tok,
+                    **pins,
+                },
+                auth=True,
+            )
+            assert st_stale == 409
+            assert stale_body["code"] == "invalid_retry_token"
+            assert posts == 3
+
+            # Non-rerun already_complete compatibility still returns 200 with 0 paid work.
+            st_done, done_body = _http(
+                server,
+                "POST",
+                "/api/projects/replay-book/run",
+                body={"mode": "single", "phase": "analyze", "retry_token": retry_tok, **pins},
+                auth=True,
+            )
+            assert st_done == 200 and done_body["status"] == "already_complete"
+            assert posts == 3
+        finally:
+            server.shutdown()
+            server.server_close()
+    finally:
+        provider.shutdown()
+        provider.server_close()
+        provider_thread.join(timeout=2.0)

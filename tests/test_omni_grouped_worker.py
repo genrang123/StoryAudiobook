@@ -46,7 +46,7 @@ def _make_omni_model_dir(root: Path) -> Path:
     ):
         target = model_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"fixture")
+        target.write_bytes(b"{}" if target.suffix == ".json" else b"fixture")
     return model_dir
 
 

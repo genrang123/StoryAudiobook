@@ -148,3 +148,79 @@ def test_request_ranking_migrates_old_attempts_and_never_fabricates_legacy_reque
 def test_request_ranking_rejects_invalid_limit(tmp_path, limit):
     with pytest.raises(ValueError, match='limit'):
         request_usage_rows(tmp_path / 'usage.db', limit=limit)
+
+
+def test_concurrent_first_use_schema_migration_preserves_both_calls(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from unittest.mock import patch
+    from story_audiobook.chat import token_usage
+
+    path = tmp_path / 'usage.db'
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            'CREATE TABLE attempts(kind TEXT NOT NULL, recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+            'input INTEGER, output INTEGER)'
+        )
+        db.execute(
+            'CREATE TABLE totals(id INTEGER PRIMARY KEY, input INTEGER NOT NULL, output INTEGER NOT NULL, '
+            'missing INTEGER NOT NULL)'
+        )
+
+    barrier = Barrier(2, timeout=10)
+    original_connect = sqlite3.connect
+
+    class _TracedConnection(sqlite3.Connection):
+        def execute(self, sql: str, *args: object):  # type: ignore[override]
+            if sql.startswith('ALTER TABLE attempts ADD COLUMN request_id '):
+                barrier.wait()
+            return super().execute(sql, *args)
+
+    def _record(index: int) -> str:
+        token_usage.record_usage(path, 'analysis', 1, 1, request_id=f'req-{index}')
+        return 'ok'
+
+    with patch.object(
+        token_usage.sqlite3,
+        'connect',
+        lambda *args, **kw: original_connect(*args, factory=_TracedConnection, **kw),
+    ):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(_record, [1, 2]))
+
+    assert results == ['ok', 'ok']
+    assert usage_totals(path) == (2, 2, 0)
+    rows = request_usage_rows(path)
+    assert len(rows) == 2
+    assert {row.request_id for row in rows} == {'req-1', 'req-2'}
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_concurrent_record_usage_preserves_all_attempts_and_totals(tmp_path: Path, legacy: bool) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = tmp_path / 'concurrent.db'
+    if legacy:
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(
+                'CREATE TABLE attempts(kind TEXT NOT NULL, recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+                'input INTEGER, output INTEGER)'
+            )
+            db.execute(
+                'CREATE TABLE totals(id INTEGER PRIMARY KEY, input INTEGER NOT NULL, output INTEGER NOT NULL, '
+                'missing INTEGER NOT NULL)'
+            )
+
+    workers = 6
+    start = Barrier(workers, timeout=10)
+
+    def _worker(index: int) -> None:
+        start.wait()
+        record_usage(path, 'script', 1, 2, request_id=f'w-{index}')
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(_worker, range(workers)))
+
+    assert usage_totals(path) == (workers, workers * 2, 0)
+    assert len(request_usage_rows(path)) == workers

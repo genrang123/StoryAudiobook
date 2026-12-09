@@ -5,10 +5,13 @@ import inspect
 import json
 import os
 import re
+import sqlite3
+import stat
 import tempfile
 import wave
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
 from threading import Event
@@ -18,9 +21,22 @@ from uuid import uuid4
 
 from ..errors import PausedError
 from ..speech import omni_presets
-from ..speech.audio import EncodedAudio, clip_key, encode_chapter, merge_chapters
+from ..speech.audio import (
+    EncodedAudio,
+    MergedAudio,
+    clip_key,
+    encode_chapter,
+    merge_chapters,
+    wav_has_audible_signal,
+)
 from ..chat.chat_client import ChatClient, is_clean_cancel
 from ..chat.diagnostics import record_failure
+from ..projects.audio_integrity import (
+    hash_staged_file,
+    matches_audio_digest,
+    open_regular_audio,
+    parse_chapter_receipt,
+)
 from ..projects.exports import format_profile, write_text
 from ..json_types import is_dict
 from ..speech.local_tts import (
@@ -36,9 +52,22 @@ from .script_pipeline import (
     validate_chapter,
     voice_role_for_span,
 )
-from ..projects.store import Chapter, Project, language_code
+from ..projects.store import Chapter, Project, is_recipe_fingerprint, language_code, table_exists
 
-__all__ = ['Runner', 'UncertainError', '_array', '_object', '_digest', '_STR', '_INT', '_VOICE_SCHEMA']
+__all__ = [
+    'ChapterAudioRecipe',
+    'Runner',
+    'UncertainError',
+    'build_chapter_audio_recipe',
+    'expected_chapter_audio_fingerprint',
+    'is_recipe_fingerprint',
+    '_array',
+    '_object',
+    '_digest',
+    '_STR',
+    '_INT',
+    '_VOICE_SCHEMA',
+]
 
 
 class UncertainError(ValueError):
@@ -128,15 +157,211 @@ def _usable_cached_clip(path: Path) -> bool:
     if head[:4] == b'RIFF' and head[8:12] == b'WAVE':
         try:
             with wave.open(os.fspath(path), 'rb') as wf:
-                frames = wf.getnframes()
-                frame_bytes = wf.getnchannels() * wf.getsampwidth()
-                if frames <= 0 or frame_bytes <= 0:
+                if wf.getcomptype() != 'NONE':
                     return False
-                wf.setpos(frames - 1)
-                return len(wf.readframes(1)) == frame_bytes
+                frames = wf.getnframes()
+                channels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                framerate = wf.getframerate()
+                frame_bytes = channels * sampwidth
+                if frames <= 0 or channels <= 0 or sampwidth not in {1, 2, 3, 4} or framerate <= 0:
+                    return False
+                expected_bytes = frames * frame_bytes
+                read_bytes = 0
+                has_signal = False
+                while read_bytes < expected_bytes:
+                    chunk = wf.readframes(65_536)
+                    if not chunk:
+                        break
+                    read_bytes += len(chunk)
+                    if sampwidth != 2 and not has_signal:
+                        if sampwidth == 1:
+                            has_signal = any(byte != 128 for byte in chunk)
+                        else:
+                            has_signal = any(chunk)
+                if read_bytes != expected_bytes:
+                    return False
+                if sampwidth == 2:
+                    return wav_has_audible_signal(path)
+                return has_signal
         except (wave.Error, EOFError, OSError):
             return False
     return True
+
+
+@dataclass(frozen=True)
+class ChapterAudioRecipe:
+    """Authoritative synthesis recipe and SHA-256 fingerprint for one chapter."""
+
+    fingerprint: str
+    recipes: list[tuple[str, str, str, int]]
+    pauses: list[int]
+    matched_emotions: int = 0
+    neutral_fallbacks: int = 0
+    base_fallbacks: int = 0
+
+
+def build_chapter_audio_recipe(
+    project: Project,
+    chapter: Chapter,
+    version: str,
+    identity: str,
+    language: str,
+    voices: set[str] | None = None,
+    *,
+    emotion_voices: dict[tuple[str, str], str] | None = None,
+    voice_revisions: dict[str, str] | None = None,
+    assignments: dict[str, tuple[str, str, bool]] | None = None,
+    pause: Callable[[], bool] | None = None,
+    progress: Callable[[str], None] | None = None,
+    read_only: bool = False,
+) -> ChapterAudioRecipe | None:
+    """Compute the authoritative clip recipe and fingerprint for one chapter.
+
+    Returns None only when *pause* signals cancellation.
+    """
+    validate_chapter(project, chapter.id, version, read_only=read_only)
+    spans = project.spans(chapter.id, '' if version == 'original' else version)
+    role_assignments = (
+        assignments
+        if assignments is not None
+        else project.voice_assignments(version, identity.partition(':')[0])
+    )
+    hints = (
+        project.reading_pauses(chapter.id, version)
+        if table_exists(project.db, 'reading_pauses')
+        else {}
+    )
+    original_hints = (
+        {unit + offset: level for (unit, offset), level in hints.items()}
+        if version == 'original'
+        else {}
+    )
+    recipes: list[tuple[str, str, str, int]] = []
+    pauses: list[int] = []
+    previous: tuple[int, int, str, int, str, str, bool, str | None] | None = None
+    missing_emotions: set[tuple[str, str]] = set()
+    is_omnivoice = identity.startswith('omnivoice:')
+    emotion_task = is_omnivoice and emotion_voices is not None
+    revisions: dict[str, str] = voice_revisions if voice_revisions is not None else {}
+    matched_emotions = neutral_fallbacks = base_fallbacks = 0
+    actor_base_voice: dict[str, tuple[str, str]] = {}
+    if emotion_task and progress is not None:
+        progress(f'{chapter.title} · Cảm xúc: đang tự chọn mẫu cho hội thoại…')
+    for span in spans:
+        if pause is not None and pause():
+            return None
+        if not span.text.strip():
+            continue
+        if version == 'original':
+            text = span.text
+        elif span.translation is None or span.stale:
+            raise ValueError(f'{chapter.title}: bản dịch còn thiếu hoặc cần xem lại.')
+        else:
+            text = span.translation
+        role = voice_role_for_span(project, span, read_only=read_only)
+        pause_role = 'narrator' if span.role == 'narrator' else role
+        assignment = role_assignments.get(role)
+        if (
+            assignment is None
+            or assignment[0] != identity
+            or not assignment[1]
+            or (voices is not None and assignment[1] not in voices)
+        ):
+            raise ValueError(f'{chapter.title}: còn vai chưa có giọng hợp lệ cho model và ngôn ngữ này.')
+        base_voice = assignment[1]
+        actor_key = (
+            span.pov_character_id
+            if span.segment_type in {'narration', 'inner_thought'}
+            and span.pov_type == 'first_person' and span.pov_character_id
+            else span.speaker_id or role
+        )
+        previous_actor = actor_base_voice.get(actor_key)
+        if previous_actor is not None and previous_actor != (role, base_voice):
+            raise ValueError(
+                f'{chapter.title}: cùng một nhân vật bị gán hai giọng nền khác nhau ({previous_actor[0]} / {role}).'
+            )
+        actor_base_voice[actor_key] = (role, base_voice)
+        voice = base_voice
+        if span.segment_type == 'dialogue' and emotion_task and emotion_voices is not None:
+            emotion = (span.emotion or 'neutral').strip().lower()
+            selected = emotion_voices.get((base_voice, emotion))
+            neutral = emotion_voices.get((base_voice, 'neutral'))
+            if selected is not None:
+                matched_emotions += 1
+            elif neutral is not None:
+                neutral_fallbacks += 1
+            else:
+                base_fallbacks += 1
+            if selected is None and emotion != 'neutral' and (base_voice, emotion) not in missing_emotions:
+                missing_emotions.add((base_voice, emotion))
+                if progress is not None:
+                    fallback = 'mẫu neutral' if neutral is not None else 'giọng gốc'
+                    progress(f'{chapter.title} · Chưa có mẫu {emotion} cho giọng {base_voice}; dùng {fallback}.')
+            voice = selected or neutral or base_voice
+        breaks = reading_breaks(text)
+        source_end = span.start + len(span.text.rstrip())
+        for lo, end, part in _speech_parts(text, breaks):
+            if previous is not None:
+                prev_span, prev_source_end, prev_text, prev_end, prev_part, prev_role, sentence, level = previous
+                head = lo + len(part) - len(part.lstrip())
+                if prev_span == span.id:
+                    paragraph = has_paragraph_break(text[prev_end:head])
+                else:
+                    source_start = span.start + len(span.text) - len(span.text.lstrip())
+                    paragraph = (has_paragraph_break(chapter.text[prev_source_end:source_start])
+                                 or has_paragraph_break(prev_text[prev_end:] + text[:head]))
+                pauses.append(pause_target(prev_part, part, paragraph, prev_role, pause_role, level, sentence=sentence))
+            level = (original_hints.get(span.start + end) if version == 'original' else hints.get((span.id, end)))
+            previous = (span.id, source_end, text, end, part, pause_role, end in breaks, level)
+            voice_rev = revisions.get(voice, '') if is_omnivoice else ''
+            recipes.append((clip_key(part, identity, voice, language, voice_revision=voice_rev), part, voice, span.id))
+    if emotion_task and progress is not None:
+        progress(f'{chapter.title} · Cảm xúc: {matched_emotions} đoạn khớp mẫu, '
+                 f'{neutral_fallbacks} đoạn dùng neutral, {base_fallbacks} đoạn dùng giọng gốc. '
+                 'Giữ nguyên giọng kể và độc thoại nội tâm.')
+    fingerprint = _digest('mp3-mono-24k-128k-pause-v1', [key for key, _, _, _ in recipes], pauses)
+    return ChapterAudioRecipe(
+        fingerprint=fingerprint,
+        recipes=recipes,
+        pauses=pauses,
+        matched_emotions=matched_emotions,
+        neutral_fallbacks=neutral_fallbacks,
+        base_fallbacks=base_fallbacks,
+    )
+
+
+def expected_chapter_audio_fingerprint(
+    project: Project,
+    chapter: Chapter,
+    version: str,
+    identity: str,
+    language: str,
+    voices: set[str] | None = None,
+    *,
+    emotion_voices: dict[tuple[str, str], str] | None = None,
+    voice_revisions: dict[str, str] | None = None,
+    assignments: dict[str, tuple[str, str, bool]] | None = None,
+) -> str | None:
+    """Read-only calculation of the authoritative chapter audio fingerprint, or None if invalid/incomplete."""
+    if not identity:
+        return None
+    try:
+        recipe = build_chapter_audio_recipe(
+            project,
+            chapter,
+            version,
+            identity,
+            language,
+            voices,
+            emotion_voices=emotion_voices,
+            voice_revisions=voice_revisions,
+            assignments=assignments,
+            read_only=True,
+        )
+    except (ValueError, DialogueNarratorSpeakerError, sqlite3.Error):
+        return None
+    return recipe.fingerprint if recipe is not None else None
 
 
 
@@ -192,100 +417,40 @@ class Runner:
                        force: bool = False,
                        emotion_voices: dict[tuple[str, str], str] | None = None,
                        voice_revisions: dict[str, str] | None = None) -> bool:
-        validate_chapter(self.project, chapter.id, version)
-        spans = self.project.spans(chapter.id, '' if version == 'original' else version)
-        assignments = self.project.voice_assignments(version, identity.partition(':')[0])
-        hints = self.project.reading_pauses(chapter.id, version)
-        original_hints = {unit + offset: level for (unit, offset), level in hints.items()} if version == 'original' else {}
-        recipes: list[tuple[str, str, str, int]] = []
-        pauses: list[int] = []
-        previous: tuple[int, int, str, int, str, str, bool, str | None] | None = None
-        missing_emotions: set[tuple[str, str]] = set()
         is_omnivoice = identity.startswith('omnivoice:')
-        emotion_task = is_omnivoice and emotion_voices is not None
         revisions: dict[str, str] = (
             voice_revisions
             if voice_revisions is not None
             else (self._session_voice_revisions(session, language) if is_omnivoice else {})
         )
-        matched_emotions = neutral_fallbacks = base_fallbacks = 0
-        actor_base_voice: dict[str, tuple[str, str]] = {}
-        if emotion_task and progress is not None:
-            progress(f'{chapter.title} · Cảm xúc: đang tự chọn mẫu cho hội thoại…')
-        for span in spans:
-            if pause():
-                return False
-            if not span.text.strip():
-                continue
-            if version == 'original':
-                text = span.text
-            elif span.translation is None or span.stale:
-                raise ValueError(f'{chapter.title}: bản dịch còn thiếu hoặc cần xem lại.')
-            else:
-                text = span.translation
-            role = voice_role_for_span(self.project, span)
-            pause_role = 'narrator' if span.role == 'narrator' else role
-            assignment = assignments.get(role)
-            if assignment is None or assignment[0] != identity or assignment[1] not in voices:
-                raise ValueError(f'{chapter.title}: còn vai chưa có giọng hợp lệ cho model và ngôn ngữ này.')
-            base_voice = assignment[1]
-            actor_key = (
-                span.pov_character_id
-                if span.segment_type in {'narration', 'inner_thought'}
-                and span.pov_type == 'first_person' and span.pov_character_id
-                else span.speaker_id or role
-            )
-            previous_actor = actor_base_voice.get(actor_key)
-            if previous_actor is not None and previous_actor != (role, base_voice):
-                raise ValueError(
-                    f'{chapter.title}: cùng một nhân vật bị gán hai giọng nền khác nhau ({previous_actor[0]} / {role}).'
-                )
-            actor_base_voice[actor_key] = (role, base_voice)
-            voice = base_voice
-            if span.segment_type == 'dialogue' and emotion_task and emotion_voices is not None:
-                emotion = (span.emotion or 'neutral').strip().lower()
-                selected = emotion_voices.get((base_voice, emotion))
-                neutral = emotion_voices.get((base_voice, 'neutral'))
-                if selected is not None:
-                    matched_emotions += 1
-                elif neutral is not None:
-                    neutral_fallbacks += 1
-                else:
-                    base_fallbacks += 1
-                if selected is None and emotion != 'neutral' and (base_voice, emotion) not in missing_emotions:
-                    missing_emotions.add((base_voice, emotion))
-                    if progress is not None:
-                        fallback = 'mẫu neutral' if neutral is not None else 'giọng gốc'
-                        progress(f'{chapter.title} · Chưa có mẫu {emotion} cho giọng {base_voice}; dùng {fallback}.')
-                voice = selected or neutral or base_voice
-            breaks = reading_breaks(text)
-            source_end = span.start + len(span.text.rstrip())
-            for lo, end, part in _speech_parts(text, breaks):
-                if previous is not None:
-                    prev_span, prev_source_end, prev_text, prev_end, prev_part, prev_role, sentence, level = previous
-                    head = lo + len(part) - len(part.lstrip())
-                    if prev_span == span.id:
-                        paragraph = has_paragraph_break(text[prev_end:head])
-                    else:
-                        source_start = span.start + len(span.text) - len(span.text.lstrip())
-                        paragraph = (has_paragraph_break(chapter.text[prev_source_end:source_start])
-                                     or has_paragraph_break(prev_text[prev_end:] + text[:head]))
-                    pauses.append(pause_target(prev_part, part, paragraph, prev_role, pause_role, level, sentence=sentence))
-                level = (original_hints.get(span.start + end) if version == 'original' else hints.get((span.id, end)))
-                previous = (span.id, source_end, text, end, part, pause_role, end in breaks, level)
-                voice_rev = revisions.get(voice, '') if is_omnivoice else ''
-                recipes.append((clip_key(part, identity, voice, language, voice_revision=voice_rev), part, voice, span.id))
-        if emotion_task and progress is not None:
-            progress(f'{chapter.title} · Cảm xúc: {matched_emotions} đoạn khớp mẫu, '
-                     f'{neutral_fallbacks} đoạn dùng neutral, {base_fallbacks} đoạn dùng giọng gốc. '
-                     'Giữ nguyên giọng kể và độc thoại nội tâm.')
-        fingerprint = _digest('mp3-mono-24k-128k-pause-v1', [key for key, _, _, _ in recipes], pauses)
-        record = self.project.db.execute('SELECT fingerprint FROM audio WHERE chapter=? AND version=?',
-                                         (chapter.id, version)).fetchone()
+        recipe = build_chapter_audio_recipe(
+            self.project,
+            chapter,
+            version,
+            identity,
+            language,
+            voices,
+            emotion_voices=emotion_voices,
+            voice_revisions=revisions,
+            pause=pause,
+            progress=progress,
+            read_only=False,
+        )
+        if recipe is None:
+            return False
+        fingerprint = recipe.fingerprint
+        recipes = recipe.recipes
+        pauses = recipe.pauses
         output = self.project.audio_path(chapter.id, version)
         encoded_audio: EncodedAudio | None = None
         re_encoded = False
-        if force or record != (fingerprint,) or not output.is_file():
+        if force or not self.project.chapter_audio_file_matches(
+            chapter.id,
+            version,
+            expected_fingerprint=fingerprint,
+            require_current=False,
+            strict_fingerprint=True,
+        ):
             cache = self.project.output_root / 'clips'
             if cache.resolve().parent != self.project.output_root:
                 raise ValueError('Thư mục WAV trỏ ra ngoài dự án.')
@@ -298,7 +463,13 @@ class Runner:
             for index, ((key, text, voice, _), clip) in enumerate(zip(recipes, clips), 1):
                 if pause():
                     return False
-                if (force or not _usable_cached_clip(clip)) and key not in seen:
+                usable = (not force) and _usable_cached_clip(clip)
+                if not usable and clip.exists():
+                    try:
+                        clip.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if not usable and key not in seen:
                     jobs.append((index, key, text, voice, clip))
                     seen.add(key)
             if batch_size > 1:
@@ -382,13 +553,33 @@ class Runner:
             return False
 
         if encoded_audio is not None:
-            st = output.stat()
+            if encoded_audio.file_size is not None and encoded_audio.file_mtime_ns is not None:
+                file_size = encoded_audio.file_size
+                file_mtime_ns = encoded_audio.file_mtime_ns
+            else:
+                st = output.stat()
+                file_size = st.st_size
+                file_mtime_ns = st.st_mtime_ns
+            chapter_published_changed = False
+            if encoded_audio.file_sha256 is not None:
+                try:
+                    with open_regular_audio(output) as published_handle:
+                        post_st = os.fstat(published_handle.fileno())
+                        chapter_published_changed = (
+                            post_st.st_size != file_size
+                            or post_st.st_mtime_ns != file_mtime_ns
+                            or (encoded_audio.file_ino != 0 and post_st.st_ino != 0 and post_st.st_ino != encoded_audio.file_ino)
+                            or (encoded_audio.file_dev != 0 and post_st.st_dev != 0 and post_st.st_dev != encoded_audio.file_dev)
+                            or not matches_audio_digest(published_handle, encoded_audio.file_sha256)
+                        )
+                except OSError:
+                    chapter_published_changed = True
             self.project.save_chapter_audio_index(
                 chapter.id,
                 version,
                 audio_fingerprint=fingerprint,
-                file_size=st.st_size,
-                file_mtime_ns=st.st_mtime_ns,
+                file_size=file_size,
+                file_mtime_ns=file_mtime_ns,
                 sample_rate=encoded_audio.sample_rate,
                 frame_count=encoded_audio.frame_count,
                 peaks=encoded_audio.peaks,
@@ -396,8 +587,22 @@ class Runner:
                     (cue.ordinal, cue.span_id, cue.start_frame, cue.end_frame)
                     for cue in encoded_audio.cues
                 ],
+                file_sha256=encoded_audio.file_sha256,
+                receipt_stale=chapter_published_changed,
             )
-        else:
+            if chapter_published_changed:
+                self.project.invalidate_audio_exports(chapter.id, version)
+                raise RuntimeError(
+                    f'Tệp MP3 chương {output.name} đã bị thay đổi bên ngoài sau khi xuất; '
+                    'không ghi nhận bản trên đĩa là hiện hành.'
+                )
+        elif re_encoded or not self.project.chapter_audio_file_matches(
+            chapter.id,
+            version,
+            expected_fingerprint=fingerprint,
+            require_current=True,
+            strict_fingerprint=True,
+        ):
             with self.project.script_transaction():
                 self.project.db.execute('INSERT OR REPLACE INTO audio VALUES (?,?,?,1)',
                                         (chapter.id, version, fingerprint))
@@ -411,25 +616,105 @@ class Runner:
         return True
 
     def merge_audio(self, chapters: list[Chapter], version: str, volume_id: int | None,
-                    progress: Callable[[str], None], *, merge: Callable[[list[Path], Path], None] = merge_chapters,
+                    progress: Callable[[str], None], *, merge: Callable[[list[Path], Path], Any] | None = None,
                     keep_chapter_files: bool = False) -> Path:
         output = self.project.audio_path(chapters[0].id, version).with_name(
             'toan-bo.mp3' if volume_id is None else f'tap-{volume_id:04d}.mp3')
         paths = [self.project.audio_path(c.id, version) for c in chapters]
         progress(f'Đang ghép {len(chapters)} chương thành {output.name}…')
-        merge(paths, output)
-        stat = output.stat()
-        self.project.set_setting(f'audio_export:{version}:{volume_id if volume_id is not None else "all"}',
-            json.dumps({'chapters': [[c.id, self.project.db.execute(
-                'SELECT fingerprint FROM audio WHERE chapter=? AND version=?', (c.id, version)).fetchone()[0]]
-                for c in chapters], 'file': [stat.st_size, stat.st_mtime_ns]}))
+        merge_fn: Callable[[list[Path], Path], Any] = merge_chapters if merge is None else merge
+        raw_merged: Any = merge_fn(paths, output)
+        if isinstance(raw_merged, MergedAudio):
+            merged = raw_merged
+            try:
+                with open_regular_audio(output) as published_handle:
+                    post_st = os.fstat(published_handle.fileno())
+                    published_changed = (
+                        not stat.S_ISREG(post_st.st_mode)
+                        or post_st.st_size != merged.file_size
+                        or post_st.st_mtime_ns != merged.file_mtime_ns
+                        or (merged.file_ino != 0 and post_st.st_ino != 0 and post_st.st_ino != merged.file_ino)
+                        or (merged.file_dev != 0 and post_st.st_dev != 0 and post_st.st_dev != merged.file_dev)
+                        or not matches_audio_digest(published_handle, merged.sha256)
+                    )
+            except OSError:
+                published_changed = True
+        else:
+            digest, st = hash_staged_file(output)
+            merged = MergedAudio(
+                file_size=int(st.st_size),
+                file_mtime_ns=int(st.st_mtime_ns),
+                sha256=digest,
+                file_ino=int(st.st_ino),
+                file_dev=int(st.st_dev),
+            )
+            published_changed = False
+        chapter_ids = [c.id for c in chapters]
+        fp_by_chapter: dict[int, str] = {}
+        for offset in range(0, len(chapter_ids), 900):
+            chunk = chapter_ids[offset:offset + 900]
+            placeholders = ','.join('?' * len(chunk))
+            for cid, fp in self.project.db.execute(
+                f'SELECT chapter, fingerprint FROM audio WHERE version=? AND chapter IN ({placeholders})',
+                (version, *chunk),
+            ):
+                fp_by_chapter[int(cid)] = str(fp)
+        receipt: dict[str, Any] = {
+            'chapters': [[c.id, fp_by_chapter[c.id]] for c in chapters],
+            'file': [merged.file_size, merged.file_mtime_ns],
+            'sha256': merged.sha256,
+        }
+        if published_changed:
+            receipt['stale'] = True
+        receipt_key = f'audio_export:{version}:{volume_id if volume_id is not None else "all"}'
+        self.project.set_setting(receipt_key, json.dumps(receipt))
+        if published_changed:
+            raise RuntimeError(
+                f'Tệp MP3 ghép {output.name} đã bị thay đổi bên ngoài sau khi xuất; '
+                'đã giữ nguyên tệp gốc của từng chương và tệp trên đĩa.'
+            )
         if not keep_chapter_files:
-            for path in paths:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    # Chapter MP3 may currently be open in the in-app audio player on Windows.
-                    pass
+            try:
+                with open_regular_audio(output) as verified_out:
+                    for chapter, path in zip(chapters, paths):
+                        cur_st = os.fstat(verified_out.fileno())
+                        path_st = os.lstat(output)
+                        if (
+                            not stat.S_ISREG(path_st.st_mode)
+                            or not os.path.samestat(cur_st, path_st)
+                            or cur_st.st_size != merged.file_size
+                            or cur_st.st_mtime_ns != merged.file_mtime_ns
+                            or not matches_audio_digest(verified_out, merged.sha256)
+                        ):
+                            receipt['stale'] = True
+                            self.project.set_setting(receipt_key, json.dumps(receipt))
+                            raise RuntimeError(
+                                f'Tệp MP3 ghép {output.name} đã bị thay đổi bên ngoài trước khi dọn tệp chương; '
+                                'đã giữ lại các chương còn lại và tệp trên đĩa.'
+                            )
+                        raw_ch_receipt = self.project.setting(f'chapter_audio_receipt:{version}:{chapter.id}')
+                        if raw_ch_receipt:
+                            parsed_ch = parse_chapter_receipt(raw_ch_receipt)
+                            if parsed_ch is None:
+                                continue
+                            try:
+                                with open_regular_audio(path) as ch_handle:
+                                    if not matches_audio_digest(ch_handle, parsed_ch.sha256):
+                                        continue
+                            except OSError:
+                                continue
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            # Chapter MP3 may currently be open in the in-app audio player on Windows.
+                            pass
+            except OSError as exc:
+                receipt['stale'] = True
+                self.project.set_setting(receipt_key, json.dumps(receipt))
+                raise RuntimeError(
+                    f'Tệp MP3 ghép {output.name} không còn hợp lệ trước khi dọn tệp chương; '
+                    'đã giữ nguyên tệp gốc của từng chương.'
+                ) from exc
         progress(f'Đã xuất MP3: {output}')
         return output
 
@@ -720,15 +1005,30 @@ class Runner:
                 if not catalog:
                     raise ValueError('Model này không có giọng đã khai báo cho ngôn ngữ đọc.')
                 assignments = self.project.voice_assignments(version, tts.engine)
-                has_revised_omni = bool(revisions) and any(
-                    voice in revisions
-                    or any(vid in revisions for (bid, _), vid in emotions.items() if bid == voice)
-                    for _, voice, _ in assignments.values()
-                )
-                if (chapter is None and not has_revised_omni
-                        and all(model == identity and voice in catalog
-                                for model, voice, _ in assignments.values())
-                        and all(self.project.audio_export_path(c.id, version, current=True) == output for c in chapters)):
+                chapter_ids = [c.id for c in chapters]
+                expected_fps: dict[int, str | None] = {
+                    c.id: expected_chapter_audio_fingerprint(
+                        self.project,
+                        c,
+                        version,
+                        identity,
+                        reading_language,
+                        catalog,
+                        emotion_voices=emotions if tts.engine == 'omnivoice' else None,
+                        voice_revisions=revisions if tts.engine == 'omnivoice' else None,
+                        assignments=assignments,
+                    )
+                    for c in chapters
+                }
+                if (chapter is None
+                        and all(expected_fps[c.id] is not None for c in chapters)
+                        and self.project.scope_audio_export_path(
+                            version,
+                            'all',
+                            current=True,
+                            chapters=chapter_ids,
+                            expected_fingerprints=expected_fps,
+                        ) == output):
                     progress(f'MP3 đã có: {output}')
                     return
 
@@ -739,8 +1039,13 @@ class Runner:
 
                 self._run_chapters(chapters, kind, version, pause, progress, process_audio)
                 if (chapter is None and not pause()
-                        and not all(self.project.audio_export_path(c.id, version, current=True) == output
-                                    for c in chapters)):
+                        and self.project.scope_audio_export_path(
+                            version,
+                            'all',
+                            current=True,
+                            chapters=chapter_ids,
+                            expected_fingerprints=expected_fps,
+                        ) != output):
                     self.merge_audio(chapters, version, None, progress, keep_chapter_files=True)
             return
         if chat is None or not self.project.has_consent(chat.config.base_url):

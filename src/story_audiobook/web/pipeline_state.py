@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import json
@@ -189,6 +189,60 @@ def collect_uncertain_items(
             }
         )
 
+    # 1b) Durable script_chunks uncertain rows without a matching work row
+    if table_exists(project.db, "script_chunks"):
+        chunk_rows = project.db.execute(
+            f"""SELECT chapter, version, unit, fingerprint
+                FROM script_chunks
+                WHERE state='uncertain' AND chapter IN ({placeholders})
+                ORDER BY chapter, version, unit""",
+            tuple(chapter_ids),
+        ).fetchall()
+        for ch_id_raw, ver_raw, unit_raw, fp_raw in chunk_rows:
+            ch_id = int(ch_id_raw)
+            ver = str(ver_raw)
+            raw_unit = int(unit_raw)
+            vol_id = chapter_volumes.get(ch_id)
+            if raw_unit == -1:
+                owner, kind, unit = "analyze", "reconcile", 0
+            elif raw_unit <= -2:
+                owner, kind, unit = "analyze", "script", -2 - raw_unit
+            else:
+                if ("analyze", ch_id, vol_id, "script", ver, raw_unit) in seen_keys:
+                    continue
+                if project.db.execute(
+                    "SELECT 1 FROM work WHERE chapter=? AND kind='script' AND version=? AND unit=? AND state='uncertain' LIMIT 1",
+                    (ch_id, ver, raw_unit),
+                ).fetchone():
+                    continue
+                owner, kind, unit = "translate", "script_translation", raw_unit
+            if phase is not None and owner != phase:
+                continue
+            if owner == "translate" and ver and ver != target_lang:
+                continue
+            chunk_dedup: tuple[str, int | None, int | None, str, str, int] = (
+                owner,
+                ch_id,
+                vol_id,
+                kind,
+                ver,
+                unit,
+            )
+            if chunk_dedup in seen_keys:
+                continue
+            seen_keys.add(chunk_dedup)
+            items.append(
+                {
+                    "phase": owner,
+                    "chapter_id": ch_id,
+                    "volume_id": vol_id,
+                    "kind": kind,
+                    "version": ver,
+                    "unit": unit,
+                    "fingerprint": str(fp_raw or ""),
+                }
+            )
+
     # 2) Volume-wide prescan uncertain rows (may live on a different chapter of the same volume)
     if phase is None or phase == "analyze":
         src = active_chapters_source(project.db)
@@ -243,14 +297,41 @@ def collect_uncertain_items(
                 vol = int(vol_raw)
                 if vol in covered_vols:
                     continue
-                dedup = ("analyze", None, vol, "prescan", "", 0)
-                if dedup in seen_keys:
+                anchor_ch_id: int | None = None
+                if has_volume_col:
+                    anchor_row = project.db.execute(
+                        f"""SELECT id FROM {src}
+                            WHERE volume_id=? AND included=1 AND trim(text, char(9,10,13,32))<>''
+                            ORDER BY id LIMIT 1""",
+                        (vol,),
+                    ).fetchone()
+                    if anchor_row is None:
+                        anchor_row = project.db.execute(
+                            f"SELECT id FROM {src} WHERE volume_id=? ORDER BY id LIMIT 1",
+                            (vol,),
+                        ).fetchone()
+                    if anchor_row is not None:
+                        anchor_ch_id = int(anchor_row[0])
+                if anchor_ch_id is None:
+                    anchor_ch_id = next(
+                        (ch.id for ch in scoped_included if ch.volume_id == vol),
+                        None,
+                    )
+                prescan_dedup: tuple[str, int | None, int | None, str, str, int] = (
+                    "analyze",
+                    anchor_ch_id,
+                    vol,
+                    "prescan",
+                    "",
+                    0,
+                )
+                if prescan_dedup in seen_keys:
                     continue
-                seen_keys.add(dedup)
+                seen_keys.add(prescan_dedup)
                 items.append(
                     {
                         "phase": "analyze",
-                        "chapter_id": None,
+                        "chapter_id": anchor_ch_id,
                         "volume_id": vol,
                         "kind": "prescan",
                         "version": "",
@@ -520,6 +601,7 @@ def evaluate_pipeline_plan(
     voice_strategy: str = "ai",
     active_phase_skip_if_complete: bool = False,
     busy_message: str | None = None,
+    expected_audio_fingerprints: Mapping[int, str | None] | None = None,
 ) -> PipelinePlan:
     """Compute the 5-phase Studio plan, artifact counts, blockers, and scope revision."""
     effective_busy_message = t("Dự án đang chạy nền.") if busy_message is None else busy_message
@@ -572,6 +654,7 @@ def evaluate_pipeline_plan(
     chapter_audio_own: dict[int, bool] = {}
     chapter_audio_any: dict[int, bool] = {}
     chapter_rev_rows: list[tuple[int, bool, bool, bool, bool]] = []
+    export_covered: set[int] | None = None
 
     for ch in scoped_included:
         is_analyzed = _chapter_is_analyzed_clean(
@@ -587,10 +670,27 @@ def evaluate_pipeline_plan(
             and trans_st not in {"uncertain", "failed"}
             and chapter_has_complete_translation(project, ch, target_lang)
         )
-        own_audio = project.audio_current_path(ch.id, target_lang, allow_export=False) is not None
-        any_audio = own_audio or (
-            project.audio_current_path(ch.id, target_lang, allow_export=True) is not None
+        own_audio = (
+            project.audio_current_path(
+                ch.id,
+                target_lang,
+                allow_export=False,
+                expected_fingerprints=expected_audio_fingerprints,
+            )
+            is not None
         )
+        if own_audio:
+            any_audio = True
+        else:
+            if export_covered is None:
+                candidate_scopes = [str(v) for v in sorted({c.volume_id for c in scoped_included})]
+                candidate_scopes.append("all")
+                export_covered = project.valid_export_chapters(
+                    target_lang,
+                    candidate_scopes,
+                    expected_fingerprints=expected_audio_fingerprints,
+                )
+            any_audio = ch.id in export_covered
         chapter_analyzed[ch.id] = is_analyzed
         chapter_translated[ch.id] = is_translated
         chapter_audio_own[ch.id] = own_audio
@@ -652,7 +752,11 @@ def evaluate_pipeline_plan(
         and total_chapters > 0
         and audio_done == total_chapters
     )
-    merge_complete = bool(total_chapters > 0 and merged_audio_available and all(chapter_audio_any.values()))
+    merge_complete = bool(
+        synthesize_complete
+        and merged_audio_available
+        and all(chapter_audio_any.values())
+    )
 
     scope_revision = compute_scope_revision(
         active_run_number=active_run_number,

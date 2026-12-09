@@ -1487,3 +1487,123 @@ def test_audio_open_folder_endpoint_validation_runs_and_legacy_layouts(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_studio_lazy_waveform_caches_permanent_failures_and_invalidates_on_replace(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+
+    lib_dir = tmp_path / "lib"
+    proj_dir = lib_dir / "fail-cache-book"
+    src = tmp_path / "book.txt"
+    src.write_text("Chương 1 nội dung.", encoding="utf-8")
+
+    with Project(proj_dir, create=True) as proj:
+        proj.set_setting("project_title", "Fail Cache Book")
+        proj.append_volume(src, [DraftChapter("Ch 1", "Chương 1 nội dung.")])
+        ch_id = proj.chapters()[0].id
+        ch_mp3 = proj.audio_path(ch_id, TARGET)
+        ch_mp3.parent.mkdir(parents=True, exist_ok=True)
+        ch_mp3.write_bytes(b"CH1-BYTES")
+        with proj.script_transaction():
+            proj.db.execute("INSERT OR REPLACE INTO audio VALUES (?,?,?,1)", (ch_id, TARGET, "fp-ch1"))
+            proj.db.execute("INSERT OR REPLACE INTO chapter_runs VALUES (?,?,?,?)", (ch_id, "audio", TARGET, "done"))
+
+    def _write_merged(payload: bytes) -> Path:
+        with Project(proj_dir, create=False) as proj:
+            ch_id = proj.chapters()[0].id
+            merged = proj.audio_path(ch_id, TARGET).with_name("toan-bo.mp3")
+            merged.write_bytes(payload)
+            st = merged.stat()
+            receipt = json.dumps(
+                {
+                    "chapters": [[ch_id, "fp-ch1"]],
+                    "file": [st.st_size, st.st_mtime_ns],
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                }
+            )
+            proj.set_setting(f"audio_export:{TARGET}:all", receipt)
+            return merged
+
+    merged_path = _write_merged(b"CORRUPT-MERGED-V1")
+
+    decode_calls = 0
+    mode = "fail"
+    mutate_on_fail = False
+
+    def controlled_decode(path: Path) -> tuple[int, int, bytes]:
+        nonlocal decode_calls, mutate_on_fail
+        decode_calls += 1
+        if mutate_on_fail:
+            mutate_on_fail = False
+            path.write_bytes(b"MUTATED-MID-FAILURE" * 10)
+            raise RuntimeError("corrupt during concurrent mutation")
+        if mode == "fail":
+            raise TimeoutError("FFmpeg giải mã waveform vượt quá thời gian chờ (30 giây).")
+        return (8_000, 48_000, bytes([24, 96, 160, 210]))
+
+    svc = WebService(lib_dir, installed_tts_fn=lambda _e: {}, which_fn=lambda _c: None)
+    controller = WebStudioController(
+        svc,
+        load_catalog_fn=lambda _c, lang: [Voice("v1", "V1", lang)],
+        decode_waveform_fn=controlled_decode,
+    )
+    server = create_server(library_dir=lib_dir, port=0, service=svc, studio_controller=controller)
+    _start_server(server)
+    try:
+        # 1) First visit fails and caches the permanent failure
+        st1, _, raw1 = _http(server, "GET", "/api/projects/fail-cache-book/audio/merged/timeline?volume_id=all")
+        assert st1 == 200
+        d1 = json.loads(raw1.decode("utf-8"))
+        assert d1["duration_ms"] == 0
+        assert d1["peaks"] == []
+        assert "vượt quá thời gian chờ" in d1.get("decode_error", "")
+        assert decode_calls == 1
+
+        # 2) Repeated visits for the exact unchanged failing file must NOT re-decode
+        for _ in range(3):
+            st_rep, _, raw_rep = _http(
+                server, "GET", "/api/projects/fail-cache-book/audio/merged/timeline?volume_id=all"
+            )
+            assert st_rep == 200
+            d_rep = json.loads(raw_rep.decode("utf-8"))
+            assert d_rep["duration_ms"] == 0
+            assert d_rep["peaks"] == []
+            assert d_rep["decode_error"] == d1["decode_error"]
+        assert decode_calls == 1
+
+        # 3) Concurrent mutation during a failing decode returns 409 and does NOT poison cache
+        _write_merged(b"CORRUPT-MERGED-V2-LONGER")
+        mutate_on_fail = True
+        st_race, _, raw_race = _http(
+            server, "GET", "/api/projects/fail-cache-book/audio/merged/timeline?volume_id=all"
+        )
+        assert st_race == 409
+        assert json.loads(raw_race.decode("utf-8"))["code"] == "stale_revision"
+        # Old v1 entry may remain, but the mutated v2 entry must NOT be cached
+        assert decode_calls == 2
+
+        # 4) Replacing with a healthy merged file invalidates cache key and decodes cleanly
+        mode = "ok"
+        merged_path = _write_merged(b"HEALTHY-MERGED-V3" * 20)
+        assert merged_path.is_file()
+        st_ok, _, raw_ok = _http(
+            server, "GET", "/api/projects/fail-cache-book/audio/merged/timeline?volume_id=all"
+        )
+        assert st_ok == 200
+        d_ok = json.loads(raw_ok.decode("utf-8"))
+        assert d_ok["duration_ms"] == 6000
+        assert d_ok["peaks"] == [24, 96, 160, 210]
+        assert "decode_error" not in d_ok
+        assert decode_calls == 3
+
+        # Subsequent visit hits positive cache
+        st_ok2, _, _ = _http(
+            server, "GET", "/api/projects/fail-cache-book/audio/merged/timeline?volume_id=all"
+        )
+        assert st_ok2 == 200
+        assert decode_calls == 3
+    finally:
+        server.shutdown()
+        server.server_close()

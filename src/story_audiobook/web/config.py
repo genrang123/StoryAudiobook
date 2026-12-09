@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import json
@@ -12,10 +13,16 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Protocol
 
 from ..json_types import is_dict
-from ..pipeline.readiness import ReadinessReport, evaluate_readiness, resolve_effective_tts
+from ..pipeline.readiness import (
+    ReadinessReport,
+    build_tts_config_from_profile,
+    evaluate_readiness,
+    resolve_effective_tts,
+)
 from ..speech.local_tts import TtsConfig
 from .i18n import (
     localize_readiness_component,
@@ -193,8 +200,72 @@ def read_legacy_qsettings(
     return migrated
 
 
+_SETTINGS_LOCK_TIMEOUT_S = 10.0
+
+
+@contextmanager
+def _settings_file_lock(settings_path: Path) -> Generator[None, None, None]:
+    """Serialize mutations to *settings_path* across handles and processes."""
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = settings_path.parent / f".{settings_path.name}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            deadline = time.monotonic() + _SETTINGS_LOCK_TIMEOUT_S
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Hết thời gian chờ khóa tệp cấu hình web: {settings_path}"
+                        ) from exc
+                    time.sleep(0.01)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _replace_file(src: Path, dst: Path) -> None:
+    if sys.platform != "win32":
+        os.replace(src, dst)
+        return
+    for attempt in range(8):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt == 7:
+                raise
+            time.sleep(0.01)
+
+
 class JsonMachineSettings:
-    """Durable, thread-safe, atomic JSON machine settings store compatible with QSettings protocols."""
+    """Durable, thread-safe, cross-process atomic JSON machine settings store compatible with QSettings protocols."""
 
     def __init__(
         self,
@@ -205,29 +276,45 @@ class JsonMachineSettings:
         self.path = Path(path).expanduser().resolve()
         self._lock = threading.RLock()
         self._values: dict[str, str] = {}
+        self._has_disk_file: bool = False
         self.migrated_from_legacy: bool = False
         self._load(legacy_reader)
 
+    def _read_disk_settings(self) -> dict[str, str]:
+        raw_text = ""
+        attempts = 5 if sys.platform == "win32" else 1
+        for attempt in range(attempts):
+            try:
+                raw_text = self.path.read_text(encoding="utf-8")
+                break
+            except PermissionError as exc:
+                if (
+                    exc.errno != 13 and getattr(exc, "winerror", None) not in (5, 32)
+                ) or attempt == attempts - 1:
+                    raise
+                time.sleep(0.005)
+        parsed: object = json.loads(raw_text)
+        if not is_dict(parsed):
+            raise ValueError(f"Tệp cấu hình web không hợp lệ: {self.path}")
+        settings_obj = parsed.get("settings")
+        if not is_dict(settings_obj):
+            raise ValueError(f"Tệp cấu hình web thiếu mục 'settings': {self.path}")
+        loaded: dict[str, str] = {}
+        raw_items: list[tuple[object, object]] = list(settings_obj.items())
+        for key, val in raw_items:
+            if not isinstance(key, str) or not isinstance(val, str):
+                continue
+            try:
+                safe_key = _assert_safe_setting_key(key)
+            except ValueError:
+                continue
+            loaded[safe_key] = val
+        return loaded
+
     def _load(self, legacy_reader: Callable[[], Mapping[str, str]] | None) -> None:
         if self.path.is_file():
-            raw_text = self.path.read_text(encoding="utf-8")
-            parsed: object = json.loads(raw_text)
-            if not is_dict(parsed):
-                raise ValueError(f"Tệp cấu hình web không hợp lệ: {self.path}")
-            settings_obj = parsed.get("settings")
-            if not is_dict(settings_obj):
-                raise ValueError(f"Tệp cấu hình web thiếu mục 'settings': {self.path}")
-            loaded: dict[str, str] = {}
-            raw_items: list[tuple[object, object]] = list(settings_obj.items())
-            for key, val in raw_items:
-                if not isinstance(key, str) or not isinstance(val, str):
-                    continue
-                try:
-                    safe_key = _assert_safe_setting_key(key)
-                except ValueError:
-                    continue
-                loaded[safe_key] = val
-            self._values = loaded
+            self._values = self._read_disk_settings()
+            self._has_disk_file = True
             return
 
         if legacy_reader is not None:
@@ -243,11 +330,11 @@ class JsonMachineSettings:
                 self._values = imported
                 self.migrated_from_legacy = True
 
-    def _persist_locked(self) -> None:
+    def _persist_values_locked(self, values: Mapping[str, str]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": 1,
-            "settings": dict(sorted(self._values.items())),
+            "settings": dict(sorted(values.items())),
         }
         encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(
@@ -256,15 +343,65 @@ class JsonMachineSettings:
             suffix=".tmp",
         )
         tmp_path = Path(tmp_name)
+        fd_handed_off = False
         try:
             with os.fdopen(fd, "wb") as handle:
+                fd_handed_off = True
                 handle.write(encoded)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_path, self.path)
+            _replace_file(tmp_path, self.path)
         except BaseException:
-            tmp_path.unlink(missing_ok=True)
+            if not fd_handed_off:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise
+
+    def _apply_mutation(
+        self,
+        updates: Mapping[str, str],
+        removals: tuple[str, ...],
+        *,
+        skip_if_unchanged: bool = False,
+    ) -> None:
+        with self._lock:
+            if skip_if_unchanged and not self.path.is_file():
+                if self._has_disk_file:
+                    self._values = {}
+                    return
+                if not any(key in self._values for key in removals) and not updates:
+                    return
+            with _settings_file_lock(self.path):
+                if self.path.is_file():
+                    base_values = self._read_disk_settings()
+                    file_present = True
+                elif self._has_disk_file:
+                    base_values = {}
+                    file_present = False
+                else:
+                    base_values = dict(self._values)
+                    file_present = False
+
+                candidate = dict(base_values)
+                for key in removals:
+                    candidate.pop(key, None)
+                candidate.update(updates)
+
+                if skip_if_unchanged and candidate == base_values:
+                    self._values = base_values
+                    if file_present:
+                        self._has_disk_file = True
+                    return
+
+                self._persist_values_locked(candidate)
+                self._values = candidate
+                self._has_disk_file = True
 
     def value(self, key: str, defaultValue: Any = None, /) -> Any:
         with self._lock:
@@ -277,15 +414,10 @@ class JsonMachineSettings:
     def setValue(self, key: str, value: Any, /) -> None:
         safe_key = _assert_safe_setting_key(key)
         text = "" if value is None else str(value)
-        with self._lock:
-            self._values[safe_key] = text
-            self._persist_locked()
+        self._apply_mutation({safe_key: text}, ())
 
     def remove(self, key: str, /) -> None:
-        with self._lock:
-            if key in self._values:
-                del self._values[key]
-                self._persist_locked()
+        self._apply_mutation({}, (key,), skip_if_unchanged=True)
 
     def set_many(
         self,
@@ -298,11 +430,7 @@ class JsonMachineSettings:
             for k, v in updates.items()
         }
         removal_keys = tuple(removals)
-        with self._lock:
-            for key in removal_keys:
-                self._values.pop(key, None)
-            self._values.update(cleaned_updates)
-            self._persist_locked()
+        self._apply_mutation(cleaned_updates, removal_keys)
 
     def snapshot(self) -> dict[str, str]:
         with self._lock:
@@ -672,17 +800,10 @@ def resolve_tts_config(
         installed_tts_fn,
         omni_voice_dir=omni_voice_dir,
     )
-    python_str = profile.get("python", "").strip()
-    model_str = profile.get("model", "").strip()
-    device = profile.get("device", "cpu").strip() or "cpu"
-    hf_cache_str = profile.get("hf_cache", "").strip()
-    return TtsConfig(
-        engine=engine,
-        python=Path(python_str or "."),
-        model=Path(model_str or "."),
-        device=device,
-        hf_cache=Path(hf_cache_str) if engine != "omnivoice" and hf_cache_str else None,
-        voice_dir=omni_voice_dir if engine == "omnivoice" else None,
+    return build_tts_config_from_profile(
+        engine,
+        profile,
+        omni_voice_dir=omni_voice_dir,
     )
 
 

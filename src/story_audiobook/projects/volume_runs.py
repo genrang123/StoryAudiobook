@@ -56,8 +56,9 @@ class Run:
 
 
 def list_runs(project: Project, volume_id: int) -> list[Run]:
-    return [Run(n, created, bool(active), bool(main)) for n, created, active, main in project.db.execute(
-        'SELECT number,created,active,main FROM volume_runs WHERE volume_id=? ORDER BY number', (volume_id,))]
+    with project.script_lock:
+        return [Run(n, created, bool(active), bool(main)) for n, created, active, main in project.db.execute(
+            'SELECT number,created,active,main FROM volume_runs WHERE volume_id=? ORDER BY number', (volume_id,))]
 
 
 def _add(project: Project, volume_id: int, created: str | None = None) -> int:
@@ -101,6 +102,30 @@ def _select(project: Project, volume_id: int, number: int, files: dict[Path, str
     db.execute('UPDATE volume_runs SET active=0 WHERE volume_id=? AND active', (volume_id,))
     db.execute('UPDATE volume_runs SET active=1 WHERE volume_id=? AND number=?', (volume_id, number))
     db.execute('DELETE FROM settings WHERE name=?', (f'volume_summary:{volume_id}',))
+    # Ensure stale non-edited translations in the reactivated run cannot leave
+    # translation status or audio marked fresh.
+    db.execute(
+        """UPDATE chapter_runs SET state='pending'
+           WHERE chapter IN (SELECT id FROM chapters WHERE volume_id=? AND run_number=?)
+             AND kind='translate' AND state='done'
+             AND EXISTS (
+                 SELECT 1 FROM spans s
+                 JOIN translations t ON t.span = s.id AND t.language = chapter_runs.version
+                 WHERE s.chapter = chapter_runs.chapter AND t.stale = 1 AND t.edited IS NULL
+             )""",
+        (volume_id, number),
+    )
+    db.execute(
+        """UPDATE audio SET current=0
+           WHERE chapter IN (SELECT id FROM chapters WHERE volume_id=? AND run_number=?)
+             AND current=1
+             AND EXISTS (
+                 SELECT 1 FROM spans s
+                 JOIN translations t ON t.span = s.id AND t.language = audio.version
+                 WHERE s.chapter = audio.chapter AND t.stale = 1 AND t.edited IS NULL
+             )""",
+        (volume_id, number),
+    )
     volume_delete.collect_exports(project, volume_id == 1, files)
 
 

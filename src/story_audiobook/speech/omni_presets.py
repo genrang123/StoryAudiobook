@@ -474,8 +474,8 @@ def _parse_extra_neutrals_from_entry(
                 seen.add(resolved_extra)
                 extras.append(_NeutralClip(path=extra_wav, sample_text=extra_texts.get(item, "")))
             elif _is_str_dict(item):
-                fname = item.get("file")
-                extra_wav = _safe_child_file(folder, resolved_folder, fname)
+                raw_fname: object = item.get("file")
+                extra_wav = _safe_child_file(folder, resolved_folder, raw_fname)
                 if extra_wav is None:
                     continue
                 resolved_extra = extra_wav.resolve()
@@ -2027,20 +2027,20 @@ def update_omni_preset(
         for emotion in _OPTIONAL_EMOTIONS:
             if emotion in remove_set:
                 continue
-            existing_var = preset.variants.get(emotion)
+            existing_variant: OmniSample | None = preset.variants.get(emotion)
             if emotion in normalized_samples:
                 new_bytes = normalized_samples[emotion][0].read_bytes()
                 new_hash = hashlib.sha256(new_bytes).hexdigest()
                 target_fname = f"{emotion}.wav"
                 files_to_write[target_fname] = new_bytes
-                if existing_var is not None:
-                    old_hash = _sha256_file(existing_var.preview)
-                    v_text = existing_var.sample_text if new_hash == old_hash else ""
-                    vid = existing_var.id
-                    if new_hash != old_hash or v_text.strip() != existing_var.sample_text.strip():
+                if existing_variant is not None:
+                    old_hash = _sha256_file(existing_variant.preview)
+                    v_text = existing_variant.sample_text if new_hash == old_hash else ""
+                    vid = existing_variant.id
+                    if new_hash != old_hash or v_text.strip() != existing_variant.sample_text.strip():
                         v_audio_rev = _conditioning_revision(new_hash, v_text)
                     else:
-                        v_audio_rev = existing_var.audio_revision
+                        v_audio_rev = existing_variant.audio_revision
                 else:
                     v_text = ""
                     vid = _unique_variant_id(preset.base.id, emotion, used_ids)
@@ -2055,45 +2055,45 @@ def update_omni_preset(
                 if v_audio_rev:
                     entry_dict["audio_revision"] = v_audio_rev
                 custom_vlabel = _resolve_updated_variant_label(
-                    existing_var,
+                    existing_variant,
                     old_base_label=old_base_label,
                     new_base_label=new_label,
                     emotion=emotion,
                 )
                 if custom_vlabel is not None:
                     entry_dict["label"] = custom_vlabel
-                if existing_var is not None and existing_var.language != preset.base.language:
-                    entry_dict["language"] = existing_var.language
-                if existing_var is not None and existing_var.description:
-                    entry_dict["description"] = existing_var.description
+                if existing_variant is not None and existing_variant.language != preset.base.language:
+                    entry_dict["language"] = existing_variant.language
+                if existing_variant is not None and existing_variant.description:
+                    entry_dict["description"] = existing_variant.description
                 samples_manifest[emotion] = entry_dict
-            elif existing_var is not None:
+            elif existing_variant is not None:
                 target_fname = (
-                    existing_var.preview.name
+                    existing_variant.preview.name
                     if preset.kind == "grouped"
-                    and existing_var.preview.parent.resolve() == preset.primary_folder.resolve()
+                    and existing_variant.preview.parent.resolve() == preset.primary_folder.resolve()
                     else f"{emotion}.wav"
                 )
-                files_to_write[target_fname] = existing_var.preview.read_bytes()
+                files_to_write[target_fname] = existing_variant.preview.read_bytes()
                 entry_dict = {
                     "file": target_fname,
-                    "id": existing_var.id,
-                    "sample_text": existing_var.sample_text,
+                    "id": existing_variant.id,
+                    "sample_text": existing_variant.sample_text,
                 }
-                if existing_var.audio_revision:
-                    entry_dict["audio_revision"] = existing_var.audio_revision
+                if existing_variant.audio_revision:
+                    entry_dict["audio_revision"] = existing_variant.audio_revision
                 custom_vlabel = _resolve_updated_variant_label(
-                    existing_var,
+                    existing_variant,
                     old_base_label=old_base_label,
                     new_base_label=new_label,
                     emotion=emotion,
                 )
                 if custom_vlabel is not None:
                     entry_dict["label"] = custom_vlabel
-                if existing_var.language != preset.base.language:
-                    entry_dict["language"] = existing_var.language
-                if existing_var.description:
-                    entry_dict["description"] = existing_var.description
+                if existing_variant.language != preset.base.language:
+                    entry_dict["language"] = existing_variant.language
+                if existing_variant.description:
+                    entry_dict["description"] = existing_variant.description
                 samples_manifest[emotion] = entry_dict
 
         new_manifest: dict[str, Any] = {

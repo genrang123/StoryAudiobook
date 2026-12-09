@@ -707,6 +707,8 @@ def test_consent_pipeline_run_pause_resume_uncertain_and_audio_streaming(tmp_pat
     svc = WebService(
         lib_dir,
         machine=machine,
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
         which_fn=lambda _: "ffmpeg",
         **fakes,
         chat_factory=lambda cfg, secret, on_usage: ChatClient(cfg, secret, on_usage=on_usage),
@@ -1107,6 +1109,8 @@ def test_first_consent_preserves_selected_volume_and_all_scope_http(tmp_path: Pa
     svc = WebService(
         lib_dir,
         machine=machine,
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
         which_fn=lambda _: "ffmpeg",
         **fakes,
         chat_factory=lambda cfg, secret, on_usage: ChatClient(cfg, secret, on_usage=on_usage),
@@ -1437,6 +1441,8 @@ def test_worker_waits_for_borrowed_reader_drain_before_completing_and_releases_l
     svc = WebService(
         lib_dir,
         machine=machine,
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
         which_fn=lambda _: "ffmpeg",
         **svc_kwargs,
         chat_factory=lambda cfg, secret, on_usage: ChatClient(cfg, secret, on_usage=on_usage),
@@ -4857,6 +4863,8 @@ def test_append_volume_persists_scope_and_reopen_defaults_concrete_without_write
     svc = WebService(
         lib_dir,
         machine=_ready_machine(tmp_path),
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
         which_fn=lambda _: "ffmpeg",
         **fakes,
         chat_factory=lambda cfg, secret, on_usage: ChatClient(cfg, secret, on_usage=on_usage),
@@ -5330,3 +5338,48 @@ assert.ok(reader, "StoryAudiobookReader must register");
     assert res.returncode == 0 and "READER_BUTTONS_OK" in res.stdout, (
         f"Reader button Node regression failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     )
+
+
+def test_acceptance_vault_guard_blocks_uninjected_native_reads_and_keeps_roundtrip_unscoped(
+    tmp_path: Path,
+    _forbid_native_windows_vault_in_acceptance_tests: Any,
+) -> None:
+    """RC-17: Acceptance tests fail on real Windows Credential Manager access unless adapters are injected."""
+    from conftest import is_acceptance_vault_guard_target
+    from story_audiobook.chat.chat_client import get_secret
+
+    assert is_acceptance_vault_guard_target(Path("tests/test_web.py")) is True
+    assert is_acceptance_vault_guard_target(Path("tests/test_web_tts_install.py")) is True
+    assert is_acceptance_vault_guard_target(Path("tests/test_web_e2e.py")) is True
+    assert is_acceptance_vault_guard_target(Path("tests/test_chat_client.py")) is False
+
+    # 1) Direct uninjected vault read fails immediately via the acceptance guard.
+    with pytest.raises(AssertionError, match="Forbidden native Windows Credential Manager access"):
+        get_secret("http://127.0.0.1:18080/v1")
+    assert len(_forbid_native_windows_vault_in_acceptance_tests.snapshot()) == 1
+
+    # 2) WebService without disposable credential adapters also trips the guard on settings inspection.
+    uninjected = WebService(tmp_path / "uninjected", machine=_ready_machine(tmp_path), which_fn=lambda _: "ffmpeg")
+    try:
+        with pytest.raises(AssertionError, match="Forbidden native Windows Credential Manager access"):
+            uninjected.get_settings()
+    finally:
+        uninjected.close()
+    assert len(_forbid_native_windows_vault_in_acceptance_tests.snapshot()) == 2
+    _forbid_native_windows_vault_in_acceptance_tests.clear()
+
+    # 3) WebService with disposable credential adapters completes with zero native accesses.
+    store: dict[str, str] = {}
+    isolated = WebService(
+        tmp_path / "isolated",
+        machine=_ready_machine(tmp_path),
+        get_secret_fn=lambda url: store.get(url, ""),
+        set_secret_fn=lambda url, val: store.__setitem__(url, str(val)),
+        which_fn=lambda _: "ffmpeg",
+    )
+    try:
+        settings_payload = isolated.get_settings()
+        assert settings_payload["ai"]["has_api_key"] is False
+    finally:
+        isolated.close()
+    assert _forbid_native_windows_vault_in_acceptance_tests.snapshot() == []

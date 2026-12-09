@@ -135,6 +135,7 @@ class RuntimeRequirement:
     pip_steps: tuple[tuple[str, ...], ...]
     require_cuda_torch: bool = False
     require_cuda_ort: bool = False
+    supported_python_versions: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -587,6 +588,7 @@ ENGINE_SPECS: dict[str, EngineSpec] = {
                         ("vieneu[cuda]==3.8.4",),
                     ),
                     require_cuda_torch=True,
+                    supported_python_versions=((3, 12), (3, 11), (3, 13)),
                 ),
                 hf_repos=(_VIENEU_CUDA_MODEL_REPO, _MOSS_PYTORCH_REPO),
             ),
@@ -701,6 +703,7 @@ ENGINE_SPECS: dict[str, EngineSpec] = {
                         ("omnivoice==0.2.1",),
                     ),
                     require_cuda_torch=True,
+                    supported_python_versions=((3, 12), (3, 11), (3, 13)),
                 ),
                 direct_files=_OMNIVOICE_FILES,
                 model_subdir="OmniVoice",

@@ -1,6 +1,7 @@
 """Independent project databases. Stop workers and readers before changing versions."""
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import sqlite3
@@ -162,10 +163,11 @@ def _require(project: Project, number: int) -> Run:
 def _connect(project: Project, number: int) -> sqlite3.Connection:
     from . import store
 
-    filename, _ = _paths(project.root, number)
+    filename, output = _paths(project.root, number)
     db = sqlite3.connect(filename.as_uri() + '?mode=rw', uri=True, timeout=30, check_same_thread=False)
     try:
         store.migrate_database(db, project.root)
+        store.recover_pending_appends(project.root, output, db)
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('PRAGMA journal_mode=WAL')
         with db:
@@ -218,24 +220,36 @@ def _sources_only(db: sqlite3.Connection) -> None:
         db.execute('''DELETE FROM settings WHERE name LIKE 'approved:%'
             OR name LIKE 'analysis_background:%' OR name LIKE 'volume_summary:%'
             OR name LIKE 'registry_legacy_%' OR name LIKE 'omni_voice_design:%'
-            OR name LIKE 'voice_work:%' OR name LIKE 'quick_voice_approved%' OR name LIKE 'audio_export:%'
+            OR name LIKE 'voice_work:%' OR name LIKE 'quick_voice_approved%'
+            OR name LIKE 'audio_export:%' OR name LIKE 'chapter_audio_receipt:%'
             OR name IN ('quick_address_reviewed','quick_export_sha256','series_export_sha256')''')
     if db.execute('PRAGMA foreign_key_check').fetchone():
         raise ValueError('Dữ liệu nguồn của dự án không hợp lệ.')
 
 
 def _copy_sources(project: Project, db: sqlite3.Connection, stage: Path, output: Path) -> None:
-    for volume, relative in db.execute('SELECT id,source_path FROM volumes').fetchall():
+    for volume, relative, expected_digest in db.execute(
+        'SELECT id,source_path,source_sha256 FROM volumes ORDER BY id'
+    ).fetchall():
         if relative is None:
             continue
         source = _safe(project.root, project.root / relative)
         if not source.is_file():
             raise ValueError(f'Không tìm thấy tệp nguồn: {source}')
+        if not expected_digest:
+            raise ValueError(f'Thiếu mã kiểm tra tệp nguồn của tập {volume}: {source}')
         folder = _safe(project.root, stage / 'source')
         folder.mkdir(exist_ok=True)
         stem = 'original' if volume == 1 else f'volume-{volume:04d}'
         filename = stem + source.suffix.lower()
-        shutil.copyfile(source, folder / filename)
+        dest = _safe(project.root, folder / filename)
+        shutil.copyfile(source, dest)
+        with dest.open('rb') as stream:
+            copied_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if copied_digest != expected_digest:
+            raise ValueError(
+                f'Tệp nguồn của tập {volume} đã thay đổi so với bản đã lưu: {source}'
+            )
         with db:
             db.execute('UPDATE volumes SET source_path=? WHERE id=?',
                        ((output / 'source' / filename).relative_to(project.root).as_posix(), volume))
@@ -253,6 +267,7 @@ def new_run(project: Project) -> None:
         stage = _safe(project.root, output.with_name('.creating-' + uuid.uuid4().hex))
         stage.mkdir()
         db = None
+        renamed = False
         published = False
         try:
             backup = sqlite3.connect(stage / 'project.db')
@@ -268,6 +283,7 @@ def new_run(project: Project) -> None:
             finally:
                 backup.close()
             stage.rename(output)
+            renamed = True
             db = _connect(project, number)
             with catalog:
                 catalog.execute('UPDATE runs SET active=0 WHERE active=1')
@@ -279,9 +295,10 @@ def new_run(project: Project) -> None:
                 if db is not None:
                     db.close()
                 # Unpublished directories are left intact after a crash, never mistaken for a version.
-                for folder in (stage, output):
-                    if folder.exists():
-                        _remove_directory(project.root, folder)
+                if stage.exists():
+                    _remove_directory(project.root, stage)
+                if renamed and output.exists():
+                    _remove_directory(project.root, output)
 
 
 def _remove_directory(root: Path, folder: Path) -> None:

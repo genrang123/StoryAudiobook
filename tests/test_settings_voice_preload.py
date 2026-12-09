@@ -266,6 +266,8 @@ def test_settings_voice_catalog_and_preview_http_contract(tmp_path: Path) -> Non
     svc = WebService(
         lib_dir,
         machine=machine,
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
         installed_tts_fn=lambda _engine: {},
         tts_probe_fn=fail_if_probed,
     )
@@ -397,6 +399,8 @@ def test_settings_voice_preload_and_preview_e2e(tmp_path: Path) -> None:
     svc_a = WebService(
         lib_a,
         machine=machine_a,
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
         installed_tts_fn=lambda _engine: {},
         which_fn=lambda cmd: "ffmpeg.exe" if cmd == "ffmpeg" else None,
         tts_probe_fn=count_probe_a,
@@ -433,6 +437,8 @@ def test_settings_voice_preload_and_preview_e2e(tmp_path: Path) -> None:
     svc_b = WebService(
         lib_b,
         machine=machine_b,
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
         installed_tts_fn=lambda _engine: {},
         which_fn=lambda cmd: "ffmpeg.exe" if cmd == "ffmpeg" else None,
     )

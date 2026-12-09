@@ -6,22 +6,27 @@ from dataclasses import dataclass
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 from sys import byteorder
 import tempfile
+import threading
 from time import monotonic
 from typing import Any
 import wave
 
 from ..errors import PausedError
+from ..projects.audio_integrity import hash_staged_file
 
 __all__ = [
     "AudioCue",
     "EncodedAudio",
     "MAX_WAVEFORM_PEAKS",
+    "MergedAudio",
     "TARGET_CHANNELS",
     "TARGET_SAMPLE_RATE",
     "TARGET_SAMPLE_WIDTH",
@@ -29,6 +34,7 @@ __all__ = [
     "decode_waveform_peaks",
     "encode_chapter",
     "merge_chapters",
+    "wav_has_audible_signal",
 ]
 
 TARGET_CHANNELS = 1
@@ -36,10 +42,29 @@ TARGET_SAMPLE_RATE = 24_000
 TARGET_SAMPLE_WIDTH = 2
 MAX_WAVEFORM_PEAKS = 1024
 _DECODE_PEAKS_SAMPLE_RATE = 8_000
+_SAMPLED_WAVEFORM_MIN_BYTES = 256 * 1024 * 1024  # 256 MiB (~4.7h at 128 kbps)
+_SAMPLED_WAVEFORM_SLICES = 256
+_SAMPLED_WAVEFORM_FRAMES_PER_SLICE = 8
+_SAMPLED_WAVEFORM_READ_WINDOW = 16_384
+_SAMPLED_WAVEFORM_MIN_MATCHED_SLICES = 4
+_DURATION_PROBE_MAX_TIMEOUT = 10.0
+_FALLBACK_DECODE_MAX_TIMEOUT = 5.0
+_FFMPEG_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_MP3_BITRATES_V1 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+_MP3_BITRATES_V2 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+_MP3_SAMPLE_RATES: dict[int, tuple[int, int, int]] = {
+    3: (44_100, 48_000, 32_000),
+    2: (22_050, 24_000, 16_000),
+    0: (11_025, 12_000, 8_000),
+}
 _CHUNK_FRAMES = 65_536
 _DEFAULT_FFMPEG_TIMEOUT = 300.0
+_MAX_WAVEFORM_STDERR_BYTES = 65_536
 _QUIET_STEP = TARGET_SAMPLE_RATE // 100
 _QUIET_POWER = (32768 * 10 ** (-46 / 20)) ** 2
+_MIN_AUDIBLE_PEAK_PCM = 32
+_MIN_LOW_PEAK_PCM = 64
+_MIN_LOW_PEAK_RMS_PCM = 8.0
 
 
 @dataclass(frozen=True)
@@ -56,6 +81,31 @@ class EncodedAudio:
     frame_count: int
     peaks: bytes
     cues: tuple[AudioCue, ...]
+    file_size: int | None = None
+    file_mtime_ns: int | None = None
+    file_sha256: str | None = None
+    file_ino: int = 0
+    file_dev: int = 0
+
+
+@dataclass(frozen=True)
+class MergedAudio:
+    file_size: int
+    file_mtime_ns: int
+    sha256: str
+    file_ino: int = 0
+    file_dev: int = 0
+
+
+def _staged_file_identity(path: Path) -> MergedAudio:
+    digest, after = hash_staged_file(path)
+    return MergedAudio(
+        file_size=int(after.st_size),
+        file_mtime_ns=int(after.st_mtime_ns),
+        sha256=digest,
+        file_ino=int(after.st_ino),
+        file_dev=int(after.st_dev),
+    )
 
 
 def clip_key(
@@ -242,8 +292,74 @@ def _quiet_edge(wf: wave.Wave_read, limit: int, *, tail: bool = False) -> int:
     return quiet
 
 
-def _append_if_target_wav(source: Path, dest_wav: wave.Wave_write,
-                          needed: int, next_target: int) -> tuple[int, int, int] | None:
+def _pcm_samples_from_bytes(raw_bytes: bytes) -> array[int]:
+    samples = array("h")
+    samples.frombytes(raw_bytes)
+    if byteorder == "big":
+        samples.byteswap()
+    return samples
+
+
+def _pcm_peak_abs(samples: array[int]) -> int:
+    if not samples:
+        return 0
+    lo = min(samples)
+    hi = max(samples)
+    return hi if hi >= -lo else -lo
+
+
+def _is_audible_pcm(peak_abs: int, sum_sq: int, frame_count: int) -> bool:
+    if frame_count <= 0 or peak_abs < _MIN_AUDIBLE_PEAK_PCM:
+        return False
+    if peak_abs >= _MIN_LOW_PEAK_PCM:
+        return True
+    return math.sqrt(sum_sq / frame_count) >= _MIN_LOW_PEAK_RMS_PCM
+
+
+def _wav_pcm_signal_stats(wav_path: Path) -> tuple[int, int, float, bool]:
+    """Stream a 16-bit uncompressed WAV and return ``(frames, peak_abs, rms_pcm, audible)``."""
+    with wave.open(os.fspath(wav_path), "rb") as wf:
+        if wf.getcomptype() != "NONE" or wf.getsampwidth() != TARGET_SAMPLE_WIDTH or wf.getnchannels() <= 0:
+            raise ValueError(f"Định dạng WAV không hỗ trợ kiểm tra tín hiệu PCM 16-bit: {wav_path}")
+        frame_bytes = wf.getnchannels() * TARGET_SAMPLE_WIDTH
+        total_frames = 0
+        total_samples = 0
+        peak_abs = 0
+        sum_sq = 0
+        while True:
+            raw = wf.readframes(_CHUNK_FRAMES)
+            if not raw:
+                break
+            if len(raw) % frame_bytes != 0:
+                raise ValueError(f"Dữ liệu PCM trong tệp WAV bị cắt cụt: {wav_path}")
+            samples = _pcm_samples_from_bytes(raw)
+            chunk_peak = _pcm_peak_abs(samples)
+            if chunk_peak > peak_abs:
+                peak_abs = chunk_peak
+            if peak_abs < _MIN_LOW_PEAK_PCM:
+                sum_sq += sum(sample * sample for sample in samples)
+            total_samples += len(samples)
+            total_frames += len(raw) // frame_bytes
+    audible = _is_audible_pcm(peak_abs, sum_sq, total_samples)
+    rms_pcm = math.sqrt(sum_sq / total_samples) if (total_samples > 0 and peak_abs < _MIN_LOW_PEAK_PCM) else 0.0
+    return total_frames, peak_abs, rms_pcm, audible
+
+
+def wav_has_audible_signal(wav_path: Path) -> bool:
+    """Return True iff *wav_path* is a valid non-empty 16-bit PCM WAV with audible signal."""
+    try:
+        frames, _, _, audible = _wav_pcm_signal_stats(wav_path)
+    except (OSError, ValueError, wave.Error, EOFError):
+        return False
+    return frames > 0 and audible
+
+
+def _append_if_target_wav(
+    source: Path,
+    dest_wav: wave.Wave_write,
+    needed: int,
+    next_target: int,
+) -> tuple[int, int, int, int, float, bool] | None:
     try:
         with wave.open(os.fspath(source), "rb") as wf:
             if (
@@ -260,34 +376,42 @@ def _append_if_target_wav(source: Path, dest_wav: wave.Wave_write,
             if inserted_silence > 0:
                 dest_wav.writeframesraw(bytes(inserted_silence * TARGET_SAMPLE_WIDTH))
             total_frames = 0
+            peak_abs = 0
+            sum_sq = 0
             while True:
                 frames = wf.readframes(_CHUNK_FRAMES)
                 if not frames:
                     break
                 if len(frames) % TARGET_SAMPLE_WIDTH != 0:
                     raise ValueError(f"Dữ liệu PCM trong tệp WAV bị cắt cụt: {source}")
+                samples = _pcm_samples_from_bytes(frames)
+                chunk_peak = _pcm_peak_abs(samples)
+                if chunk_peak > peak_abs:
+                    peak_abs = chunk_peak
+                if peak_abs < _MIN_LOW_PEAK_PCM:
+                    sum_sq += sum(sample * sample for sample in samples)
                 dest_wav.writeframesraw(frames)
                 total_frames += len(frames) // TARGET_SAMPLE_WIDTH
             if total_frames == 0:
                 raise ValueError(f"Đoạn audio WAV không có dữ liệu âm thanh: {source}")
-            return inserted_silence, total_frames, tail
+            audible = _is_audible_pcm(peak_abs, sum_sq, total_frames)
+            rms_pcm = math.sqrt(sum_sq / total_frames) if peak_abs < _MIN_LOW_PEAK_PCM else 0.0
+            return inserted_silence, total_frames, tail, peak_abs, rms_pcm, audible
     except (wave.Error, EOFError):
         return None
+
+
+def _peak_byte_from_samples(samples: array[int]) -> int:
+    peak_abs = _pcm_peak_abs(samples)
+    if peak_abs <= 0:
+        return 0
+    return min(255, (peak_abs * 255 + 16_384) // 32_768)
 
 
 def _peak_byte_from_pcm_chunk(raw_bytes: bytes) -> int:
     if not raw_bytes:
         return 0
-    samples = array("h")
-    samples.frombytes(raw_bytes)
-    if byteorder == "big":
-        samples.byteswap()
-    if not samples:
-        return 0
-    lo = min(samples)
-    hi = max(samples)
-    peak_abs = hi if hi >= -lo else -lo
-    return min(255, (peak_abs * 255 + 16_384) // 32_768)
+    return _peak_byte_from_samples(_pcm_samples_from_bytes(raw_bytes))
 
 
 def _compute_wav_peaks(
@@ -338,6 +462,252 @@ def _downsample_peak_blocks(blocks: bytearray, max_bins: int) -> bytes:
     return bytes(out)
 
 
+def _ffprobe_for_ffmpeg(ffmpeg: str) -> str:
+    ff_path = Path(ffmpeg)
+    if ff_path.parent != Path("."):
+        sibling = ff_path.with_name(f"ffprobe{ff_path.suffix}")
+        if sibling.is_file():
+            return os.fspath(sibling)
+    if ffmpeg.lower().endswith(".exe"):
+        return "ffprobe.exe"
+    return "ffprobe"
+
+
+def _probe_audio_duration(target: Path, *, ffmpeg: str, timeout: float) -> float | None:
+    probe_timeout = min(_DURATION_PROBE_MAX_TIMEOUT, max(0.2, timeout))
+    ffprobe = _ffprobe_for_ffmpeg(ffmpeg)
+    try:
+        res = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                os.fspath(target),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            shell=False,
+            timeout=probe_timeout,
+            creationflags=_creation_flags(),
+        )
+        if res.returncode == 0:
+            raw = res.stdout.strip().splitlines()
+            if raw:
+                duration_s = float(raw[0].strip())
+                if math.isfinite(duration_s) and duration_s > 0:
+                    return duration_s
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+
+    try:
+        res = subprocess.run(
+            [ffmpeg, "-nostdin", "-hide_banner", "-i", os.fspath(target)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            shell=False,
+            timeout=probe_timeout,
+            creationflags=_creation_flags(),
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
+    match = _FFMPEG_DURATION_RE.search(res.stderr or "")
+    if match is None:
+        return None
+    hours, minutes, seconds = int(match.group(1)), int(match.group(2)), float(match.group(3))
+    duration_s = hours * 3600.0 + minutes * 60.0 + seconds
+    return duration_s if math.isfinite(duration_s) and duration_s > 0 else None
+
+
+def _parse_mp3_frame_header(buf: bytes, pos: int) -> tuple[int, int, int] | None:
+    if pos + 4 > len(buf):
+        return None
+    b0, b1, b2 = buf[pos], buf[pos + 1], buf[pos + 2]
+    if b0 != 0xFF or (b1 & 0xE0) != 0xE0:
+        return None
+    ver = (b1 >> 3) & 3
+    layer = (b1 >> 1) & 3
+    if ver == 1 or layer != 1:
+        return None
+    br_idx = (b2 >> 4) & 0xF
+    sr_idx = (b2 >> 2) & 3
+    pad = (b2 >> 1) & 1
+    if br_idx in (0, 15) or sr_idx == 3:
+        return None
+    bitrate = (_MP3_BITRATES_V1[br_idx] if ver == 3 else _MP3_BITRATES_V2[br_idx]) * 1000
+    sample_rate = _MP3_SAMPLE_RATES[ver][sr_idx]
+    frame_len = ((144 if ver == 3 else 72) * bitrate) // sample_rate + pad
+    if frame_len < 4:
+        return None
+    return frame_len, ver, sample_rate
+
+
+def _extract_mp3_slice_frames(chunk: bytes, *, frame_count: int) -> bytes:
+    n = len(chunk)
+    for pos in range(n - 4):
+        parsed = _parse_mp3_frame_header(chunk, pos)
+        if parsed is None:
+            continue
+        flen, ver, sample_rate = parsed
+        nxt = pos + flen
+        if nxt + 4 > n:
+            continue
+        next_parsed = _parse_mp3_frame_header(chunk, nxt)
+        if next_parsed is None or next_parsed[1] != ver or next_parsed[2] != sample_rate:
+            continue
+        cur = pos
+        first_slice = chunk[cur : cur + min(flen, 64)]
+        if b"Xing" in first_slice or b"Info" in first_slice or b"VBRI" in first_slice:
+            cur = nxt
+        start = cur
+        end = cur
+        collected = 0
+        while collected < frame_count and cur + 4 <= n:
+            frame_info = _parse_mp3_frame_header(chunk, cur)
+            if frame_info is None or frame_info[1] != ver or frame_info[2] != sample_rate:
+                break
+            if cur + frame_info[0] > n:
+                break
+            cur += frame_info[0]
+            end = cur
+            collected += 1
+        if collected == frame_count:
+            return chunk[start:end]
+    return b""
+
+
+def _decode_sampled_waveform_peaks(
+    target: Path,
+    *,
+    ffmpeg: str,
+    max_bins: int,
+    timeout: float,
+) -> tuple[int, int, bytes] | None:
+    """Fast bounded sampled waveform decode for very large MP3 files without full sequential decode."""
+    deadline = monotonic() + timeout
+    duration_s = _probe_audio_duration(target, ffmpeg=ffmpeg, timeout=timeout)
+    if duration_s is None:
+        return None
+    full_frames = max(1, int(round(duration_s * _DECODE_PEAKS_SAMPLE_RATE)))
+    size = target.stat().st_size
+    target_slices = min(_SAMPLED_WAVEFORM_SLICES, max_bins) if max_bins > 0 else _SAMPLED_WAVEFORM_MIN_MATCHED_SLICES
+    if target_slices <= 0:
+        return None
+
+    buf = bytearray()
+    matched = 0
+    try:
+        with target.open("rb") as fh:
+            hdr = fh.read(10)
+            data_start = 0
+            if len(hdr) == 10 and hdr[:3] == b"ID3":
+                tag_size = (
+                    ((hdr[6] & 0x7F) << 21)
+                    | ((hdr[7] & 0x7F) << 14)
+                    | ((hdr[8] & 0x7F) << 7)
+                    | (hdr[9] & 0x7F)
+                )
+                data_start = min(size, 10 + tag_size)
+            data_end = size
+            if size - data_start > 128:
+                fh.seek(size - 128)
+                if fh.read(3) == b"TAG":
+                    data_end = size - 128
+            if data_end <= data_start:
+                return None
+            read_win = min(_SAMPLED_WAVEFORM_READ_WINDOW, data_end - data_start)
+            span = max(0, data_end - data_start - read_win)
+            for idx in range(target_slices):
+                offset = data_start + (span * idx) // max(1, target_slices - 1)
+                fh.seek(offset)
+                chunk = fh.read(read_win)
+                slice_bytes = _extract_mp3_slice_frames(chunk, frame_count=_SAMPLED_WAVEFORM_FRAMES_PER_SLICE)
+                if slice_bytes:
+                    buf.extend(slice_bytes)
+                    matched += 1
+    except OSError:
+        return None
+
+    min_needed = min(_SAMPLED_WAVEFORM_MIN_MATCHED_SLICES, target_slices)
+    if matched < min_needed or not buf:
+        return None
+
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        return None
+
+    args = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "mp3",
+        "-i",
+        "pipe:0",
+        "-vn",
+        "-ac",
+        str(TARGET_CHANNELS),
+        "-ar",
+        str(_DECODE_PEAKS_SAMPLE_RATE),
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            start_new_session=(os.name == "posix"),
+            creationflags=_creation_flags(),
+        )
+    except FileNotFoundError:
+        return None
+
+    try:
+        stdout_bytes, _stderr_bytes = proc.communicate(input=bytes(buf), timeout=remaining)
+    except subprocess.TimeoutExpired:
+        _terminate_subprocess(proc)
+        return None
+    except BaseException:
+        _terminate_subprocess(proc)
+        raise
+
+    if proc.returncode != 0 or not stdout_bytes:
+        return None
+    usable_len = len(stdout_bytes) - (len(stdout_bytes) % TARGET_SAMPLE_WIDTH)
+    if usable_len <= 0:
+        return None
+    samples = _pcm_samples_from_bytes(stdout_bytes[:usable_len])
+    if len(samples) < matched * 8:
+        return None
+    if max_bins <= 0:
+        return _DECODE_PEAKS_SAMPLE_RATE, full_frames, b""
+
+    slice_peaks = bytearray(matched)
+    total_samples = len(samples)
+    for idx in range(matched):
+        lo = (idx * total_samples) // matched
+        hi = ((idx + 1) * total_samples) // matched
+        # Skip leading bit-reservoir warm-up and trailing splice bleed on each slice.
+        inner_lo = lo + ((hi - lo) * 3) // 8
+        inner_hi = hi - (hi - lo) // 8
+        if inner_hi <= inner_lo:
+            inner_lo, inner_hi = lo, hi
+        slice_peaks[idx] = _peak_byte_from_samples(samples[inner_lo:inner_hi])
+    return _DECODE_PEAKS_SAMPLE_RATE, full_frames, _downsample_peak_blocks(slice_peaks, max_bins)
+
+
 def decode_waveform_peaks(
     mp3_path: Path,
     *,
@@ -351,8 +721,24 @@ def decode_waveform_peaks(
     if timeout <= 0:
         raise ValueError("Thời gian chờ FFmpeg phải lớn hơn 0.")
     target = Path(mp3_path).resolve()
-    if not target.is_file() or target.stat().st_size == 0:
+    if not target.is_file():
         raise FileNotFoundError(f"Không tìm thấy tệp MP3 hợp lệ: {mp3_path}")
+    file_size = target.stat().st_size
+    if file_size == 0:
+        raise FileNotFoundError(f"Không tìm thấy tệp MP3 hợp lệ: {mp3_path}")
+
+    start_time = monotonic()
+    if file_size >= _SAMPLED_WAVEFORM_MIN_BYTES:
+        sampled = _decode_sampled_waveform_peaks(
+            target,
+            ffmpeg=ffmpeg,
+            max_bins=max_bins,
+            timeout=timeout,
+        )
+        if sampled is not None:
+            return sampled
+        if monotonic() >= start_time + timeout:
+            raise TimeoutError(f"FFmpeg giải mã waveform vượt quá thời gian chờ ({timeout:g} giây).")
 
     args = [
         ffmpeg,
@@ -378,13 +764,45 @@ def decode_waveform_peaks(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             shell=False,
+            start_new_session=(os.name == "posix"),
             creationflags=_creation_flags(),
         )
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"Không tìm thấy công cụ FFmpeg: {args[0]}") from exc
 
     assert proc.stdout is not None and proc.stderr is not None
-    deadline = monotonic() + timeout
+    deadline = start_time + timeout
+    remaining_for_watchdog = max(0.001, deadline - monotonic())
+    timed_out = threading.Event()
+    stderr_buf = bytearray()
+    stderr_truncated = False
+
+    def _drain_stderr() -> None:
+        nonlocal stderr_truncated
+        assert proc.stderr is not None
+        try:
+            while True:
+                err_chunk = proc.stderr.read(4096)
+                if not err_chunk:
+                    break
+                remaining_cap = _MAX_WAVEFORM_STDERR_BYTES - len(stderr_buf)
+                if remaining_cap > 0:
+                    stderr_buf.extend(err_chunk[:remaining_cap])
+                if len(err_chunk) > remaining_cap:
+                    stderr_truncated = True
+        except (OSError, ValueError):
+            pass
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        _terminate_subprocess(proc)
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+    watchdog = threading.Timer(remaining_for_watchdog, _on_timeout)
+    watchdog.daemon = True
+    watchdog.start()
+
     blocks = bytearray()
     block_frames = 20  # 2.5 ms at 8 kHz; coalesced dynamically to cap RAM <= 16 KiB
     max_buffer_blocks = max(4096, max_bins * 8)
@@ -392,14 +810,20 @@ def decode_waveform_peaks(
     pending_byte = b""
     cur_block_frames = 0
     cur_block_peak = 0
+    ret: int | None = None
 
     try:
+        read_chunk = getattr(proc.stdout, "read1", proc.stdout.read)
         while True:
-            if monotonic() > deadline:
-                proc.kill()
-                proc.wait()
-                raise TimeoutError(f"FFmpeg giải mã waveform vượt quá thời gian chờ ({timeout:g} giây).")
-            chunk = proc.stdout.read(32_768)
+            if timed_out.is_set() or monotonic() > deadline:
+                timed_out.set()
+                _terminate_subprocess(proc)
+                break
+            chunk = read_chunk(32_768)
+            if timed_out.is_set() or monotonic() > deadline:
+                timed_out.set()
+                _terminate_subprocess(proc)
+                break
             if not chunk:
                 break
             if pending_byte:
@@ -410,17 +834,18 @@ def decode_waveform_peaks(
                 chunk = chunk[:-1]
             if not chunk:
                 continue
-            chunk_frames = len(chunk) // TARGET_SAMPLE_WIDTH
+            samples = _pcm_samples_from_bytes(chunk)
+            chunk_frames = len(samples)
             total_frames += chunk_frames
             pos = 0
-            while pos < len(chunk):
+            while pos < chunk_frames:
                 need = block_frames - cur_block_frames
-                byte_step = min(len(chunk) - pos, need * TARGET_SAMPLE_WIDTH)
-                peak = _peak_byte_from_pcm_chunk(chunk[pos : pos + byte_step])
+                step = min(chunk_frames - pos, need)
+                peak = _peak_byte_from_samples(samples[pos : pos + step])
                 if peak > cur_block_peak:
                     cur_block_peak = peak
-                cur_block_frames += byte_step // TARGET_SAMPLE_WIDTH
-                pos += byte_step
+                cur_block_frames += step
+                pos += step
                 if cur_block_frames >= block_frames:
                     blocks.append(cur_block_peak)
                     cur_block_frames = 0
@@ -436,19 +861,56 @@ def decode_waveform_peaks(
                         block_frames *= 2
         if cur_block_frames > 0:
             blocks.append(cur_block_peak)
-        remaining = max(0.5, deadline - monotonic())
-        stderr_data = proc.stderr.read()
-        ret = proc.wait(timeout=remaining)
-    except subprocess.TimeoutExpired as exc:
-        proc.kill()
-        proc.wait()
-        raise TimeoutError(f"FFmpeg giải mã waveform vượt quá thời gian chờ ({timeout:g} giây).") from exc
+        if not timed_out.is_set():
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                timed_out.set()
+                _terminate_subprocess(proc)
+            else:
+                try:
+                    ret = proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    timed_out.set()
+                    _terminate_subprocess(proc)
+    except BaseException:
+        _terminate_subprocess(proc)
+        raise
     finally:
-        proc.stdout.close()
-        proc.stderr.close()
+        watchdog.cancel()
+        if proc.poll() is None:
+            _terminate_subprocess(proc)
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+        stderr_thread.join(timeout=2.0)
 
-    if ret != 0:
-        detail = stderr_data.decode("utf-8", errors="replace").strip()
+    if timed_out.is_set():
+        if total_frames > 0:
+            fallback_timeout = min(_FALLBACK_DECODE_MAX_TIMEOUT, max(1.0, timeout))
+            sampled = _decode_sampled_waveform_peaks(
+                target,
+                ffmpeg=ffmpeg,
+                max_bins=max_bins,
+                timeout=fallback_timeout,
+            )
+            if sampled is not None:
+                return sampled
+            if blocks:
+                duration_s = _probe_audio_duration(target, ffmpeg=ffmpeg, timeout=fallback_timeout)
+                probed_frames = (
+                    max(total_frames, int(round(duration_s * _DECODE_PEAKS_SAMPLE_RATE)))
+                    if duration_s is not None
+                    else total_frames
+                )
+                return _DECODE_PEAKS_SAMPLE_RATE, probed_frames, _downsample_peak_blocks(blocks, max_bins)
+        raise TimeoutError(f"FFmpeg giải mã waveform vượt quá thời gian chờ ({timeout:g} giây).")
+
+    if ret is None or ret != 0:
+        detail = bytes(stderr_buf).decode("utf-8", errors="replace").strip()
+        if stderr_truncated and detail:
+            detail = f"{detail}… (đã cắt bớt nhật ký lỗi dài)"
         msg = f"FFmpeg lỗi (mã {ret})"
         if detail:
             msg = f"{msg}: {detail}"
@@ -497,10 +959,14 @@ def _validate_decoded_mp3(
     try:
         if pause is not None and pause():
             raise PausedError("Đã tạm dừng khi kiểm tra tệp MP3.")
-        with wave.open(os.fspath(verify_wav), "rb") as wf:
-            if wf.getnframes() <= 0:
-                raise RuntimeError("Tệp MP3 giải mã không có khung âm thanh nào.")
-    except (wave.Error, EOFError) as exc:
+        decoded_frames, peak_abs, _, audible = _wav_pcm_signal_stats(verify_wav)
+        if decoded_frames <= 0:
+            raise RuntimeError("Tệp MP3 giải mã không có khung âm thanh nào.")
+        if not audible:
+            raise RuntimeError(
+                f"Tệp MP3 đầu ra bị im lặng hoặc không có tín hiệu tiếng nói hợp lệ (peak={peak_abs}/32768)."
+            )
+    except (wave.Error, EOFError, ValueError) as exc:
         raise RuntimeError("Tệp MP3 đầu ra không giải mã được thành âm thanh hợp lệ.") from exc
     finally:
         verify_wav.unlink(missing_ok=True)
@@ -514,6 +980,7 @@ def encode_chapter(
     pauses_ms: Sequence[int] | None = None,
     clip_span_ids: Sequence[int] | None = None,
     before_replace: Callable[[], None] | None = None,
+    after_replace: Callable[[], None] | None = None,
     timeout: float = _DEFAULT_FFMPEG_TIMEOUT,
     pause: Callable[[], bool] | None = None,
 ) -> EncodedAudio:
@@ -593,7 +1060,27 @@ def encode_chapter(
                         raise RuntimeError(
                             f"Không thể chuẩn hóa đoạn audio sang PCM 24kHz mono: {clip}"
                         )
-                inserted_silence, frames, tail = appended
+                inserted_silence, frames, tail, clip_peak, clip_rms, clip_audible = appended
+                if not clip_audible:
+                    span_note = f" (span {clip_span_ids[index]})" if clip_span_ids is not None else ""
+                    error = ValueError(
+                        f"Đoạn audio #{index + 1}{span_note} ({clip.name}) im lặng hoặc không có tín hiệu "
+                        f"tiếng nói hợp lệ (peak={clip_peak}/32768)."
+                    )
+                    setattr(
+                        error,
+                        "_tts_diagnostics",
+                        {
+                            "problem": "silent",
+                            "clip_index": index + 1,
+                            "clip_path": str(clip),
+                            "span_id": clip_span_ids[index] if clip_span_ids is not None else None,
+                            "peak_pcm": clip_peak,
+                            "rms_pcm": round(clip_rms, 4),
+                            "samples": frames,
+                        },
+                    )
+                    raise error
                 clip_start = cursor_frames + inserted_silence
                 clip_end = clip_start + frames
                 cursor_frames = clip_end
@@ -636,9 +1123,12 @@ def encode_chapter(
         _validate_decoded_mp3(ffmpeg, temp_mp3, verify_wav, timeout=timeout, pause=pause)
         if pause is not None and pause():
             raise PausedError("Đã tạm dừng trước khi cập nhật tệp MP3 chương.")
+        staged = _staged_file_identity(temp_mp3)
         if before_replace is not None:
             before_replace()
         os.replace(temp_mp3, target)
+        if after_replace is not None:
+            after_replace()
 
         cues = tuple(
             AudioCue(ordinal=ordinal, span_id=item[0], start_frame=item[1], end_frame=item[2])
@@ -649,6 +1139,11 @@ def encode_chapter(
             frame_count=cursor_frames,
             peaks=peaks,
             cues=cues,
+            file_size=staged.file_size,
+            file_mtime_ns=staged.file_mtime_ns,
+            file_sha256=staged.sha256,
+            file_ino=staged.file_ino,
+            file_dev=staged.file_dev,
         )
 
 
@@ -659,7 +1154,8 @@ def merge_chapters(
     ffmpeg: str = 'ffmpeg',
     timeout: float = _DEFAULT_FFMPEG_TIMEOUT,
     pause: Callable[[], bool] | None = None,
-) -> None:
+    after_replace: Callable[[], None] | None = None,
+) -> MergedAudio:
     if not chapters:
         raise ValueError('Chưa có MP3 chương để ghép.')
     if not ffmpeg.strip() or timeout <= 0:
@@ -690,4 +1186,8 @@ def merge_chapters(
                           '-i', str(temporary), '-map', '0:a:0', '-f', 'null', '-'], timeout=timeout, pause=pause)
         if pause is not None and pause():
             raise PausedError('Đã tạm dừng trước khi cập nhật tệp MP3 ghép.')
+        merged = _staged_file_identity(temporary)
         os.replace(temporary, target)
+        if after_replace is not None:
+            after_replace()
+        return merged

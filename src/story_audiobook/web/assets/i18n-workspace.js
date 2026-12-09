@@ -206,8 +206,14 @@
     "Giọng đọc · {name}": "Voices · {name}",
     "Chọn hoặc tạo dự án để xem danh sách giọng đọc.": "Select or create a project to view voices.",
     "Nghe MP3 gộp ({scope})": "Play merged MP3 ({scope})",
+    "Tải MP3 gộp ({scope})": "Download merged MP3 ({scope})",
+    "Tải tệp MP3 gộp ({scope})": "Download merged MP3 file ({scope})",
     "MP3 gộp · {scope}": "Merged MP3 · {scope}",
     "Chưa có tệp MP3 gộp hiện hành cho phạm vi này.": "No current merged MP3 file for this scope.",
+    "Liên kết MP3 đã cũ hoặc không còn hiệu lực. Đang tải lại trạng thái mới nhất…":
+      "This MP3 link is stale or no longer valid. Reloading the latest state…",
+    "Không thể tải tệp MP3 lúc này.": "Could not download the MP3 file right now.",
+    "Không phát được tệp MP3 này.": "Could not play this MP3 file.",
 
     "Đang chạy nền…": "Running in background…",
     "Có yêu cầu AI chưa rõ kết quả cần xác nhận trước khi gửi lại.":

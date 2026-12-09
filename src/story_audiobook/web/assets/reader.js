@@ -15,7 +15,9 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const PAGE_SIZE = 50;
   const MAX_MOUNTED_PAGES = 3;
+  const MAX_CACHED_PAGES = 6;
   const DEFAULT_CARD_HEIGHT = 112;
+  const PRELOAD_MARGIN_MIN = 320;
 
   const SYSTEM_ROLE_LABELS = {
     narrator: "Người kể chuyện",
@@ -372,16 +374,25 @@
     translatedCount: 0,
     totalCount: 0,
     totalPages: 0,
-    pages: new Map(), // pageIndex -> { cards: [], height: number }
-    mountedPages: [], // sorted list of mounted page indices (max 3)
-    inFlightPages: new Set(),
+    pages: new Map(), // LRU-bounded pageIndex -> { cards: [], count: number }
+    pageHeights: new Map(), // pageIndex -> measured DOM height (px)
+    avgCardHeight: DEFAULT_CARD_HEIGHT,
+    lastMeasureWidth: 0,
+    mountedPages: [], // sorted contiguous list of mounted page indices (max 3)
+    inFlightPages: new Map(), // pageIndex -> Promise<entry|null>
     abortController: null,
     loadSeq: 0,
+    windowSeq: 0,
+    cueSeq: 0,
+    reloadingRevision: false,
     activeSpanId: null,
     timingAvailable: false,
     audioAvailable: false,
     cuesBySpanId: new Map(),
     scrollScheduled: false,
+    scrollFollowupCount: 0,
+    resizeObserver: null,
+    resizeScheduled: false,
     emptyView: null,
   };
 
@@ -395,12 +406,86 @@
       state.abortController = null;
     }
     state.inFlightPages.clear();
+    state.reloadingRevision = false;
   }
 
   function clearCardsDom() {
     if (els.cardsHost) els.cardsHost.textContent = "";
     if (els.spacerTop) els.spacerTop.style.height = "0px";
     if (els.spacerBottom) els.spacerBottom.style.height = "0px";
+  }
+
+  const isReducedMotion = () => Boolean(
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+  );
+  const pageRange = (start, end) => Array.from({ length: Math.max(0, end - start + 1) }, (_, i) => start + i);
+  const isContiguousWindow = (pages) => (
+    Array.isArray(pages) &&
+    pages.length > 0 &&
+    pages.length <= MAX_MOUNTED_PAGES &&
+    pages.every((p, i) => i === 0 || p === pages[i - 1] + 1)
+  );
+  const samePages = (a, b) => a.length === b.length && a.every((p, i) => p === b[i]);
+
+  function cachePage(pageIdx, cards, pinnedPages = []) {
+    const entry = cards !== undefined ? { cards, count: cards.length } : (state.pages.get(pageIdx) || null);
+    if (!entry) return null;
+    state.pages.delete(pageIdx);
+    state.pages.set(pageIdx, entry);
+    if (state.pages.size > MAX_CACHED_PAGES) {
+      const pinned = new Set([...state.mountedPages, ...pinnedPages]);
+      for (const key of Array.from(state.pages.keys())) {
+        if (state.pages.size <= MAX_CACHED_PAGES) break;
+        if (!pinned.has(key)) state.pages.delete(key);
+      }
+    }
+    return entry;
+  }
+
+  function planWindow(reqFirst, reqLast, centerPage, visFirst = reqFirst, visLast = reqLast) {
+    if (state.totalPages <= 0) return [];
+    const centered = (target) => {
+      const c = Math.max(0, Math.min(state.totalPages - 1, target));
+      const size = Math.min(MAX_MOUNTED_PAGES, state.totalPages);
+      const end = Math.min(state.totalPages - 1, Math.max(0, c - Math.floor(size / 2)) + size - 1);
+      return pageRange(Math.max(0, end - size + 1), end);
+    };
+    let first = Math.max(0, Math.min(state.totalPages - 1, reqFirst));
+    let last = Math.max(first, Math.min(state.totalPages - 1, reqLast));
+    if (last - first + 1 > MAX_MOUNTED_PAGES) {
+      const cWin = centered(centerPage);
+      first = cWin[0];
+      last = cWin[cWin.length - 1];
+    }
+    if (!isContiguousWindow(state.mountedPages)) return centered(centerPage);
+    const curFirst = state.mountedPages[0];
+    const curLast = state.mountedPages[state.mountedPages.length - 1];
+    if (curFirst <= first && curLast >= last) return state.mountedPages.slice();
+    if (curFirst <= last + 1 && first <= curLast + 1) {
+      const uStart = Math.min(curFirst, first);
+      const uEnd = Math.max(curLast, last);
+      const next = (uEnd - uStart + 1 <= MAX_MOUNTED_PAGES)
+        ? pageRange(uStart, uEnd)
+        : (last > curLast
+          ? pageRange(Math.max(0, last - MAX_MOUNTED_PAGES + 1), last)
+          : pageRange(first, Math.min(state.totalPages - 1, first + MAX_MOUNTED_PAGES - 1)));
+      if (visFirst >= next[0] && visLast <= next[next.length - 1]) return next;
+    }
+    return centered(centerPage);
+  }
+
+  function cachedContiguousRun(pages, anchorPage) {
+    const sorted = Array.from(new Set(pages || [])).sort((a, b) => a - b);
+    if (sorted.length === 0) return [];
+    const seed = state.pages.has(anchorPage) ? anchorPage : sorted.find((p) => state.pages.has(p));
+    if (seed === undefined) return [];
+    let start = seed;
+    let end = seed;
+    while (start - 1 >= sorted[0] && state.pages.has(start - 1) && (end - start + 2) <= MAX_MOUNTED_PAGES) start -= 1;
+    while (end + 1 <= sorted[sorted.length - 1] && state.pages.has(end + 1) && (end - start + 2) <= MAX_MOUNTED_PAGES) end += 1;
+    return pageRange(start, end);
   }
 
   function isActionDisabled(el) {
@@ -493,12 +578,26 @@
   }
 
   function estimatePageHeight(pageIdx) {
+    const measured = state.pageHeights.get(pageIdx);
+    if (typeof measured === "number" && measured > 0) return measured;
     const cached = state.pages.get(pageIdx);
-    if (cached && cached.height > 0) {
-      return cached.height;
+    const count = (cached && Array.isArray(cached.cards) && cached.cards.length > 0)
+      ? cached.cards.length
+      : Math.min(PAGE_SIZE, Math.max(1, state.totalCount - pageIdx * PAGE_SIZE));
+    return count * state.avgCardHeight;
+  }
+
+  function locatePageAtY(y) {
+    const clampedY = Math.max(0, y);
+    let top = 0;
+    for (let p = 0; p < state.totalPages; p += 1) {
+      const height = estimatePageHeight(p);
+      if (clampedY < top + height || p === state.totalPages - 1) {
+        return { page: p, top, height };
+      }
+      top += height;
     }
-    const count = Math.min(PAGE_SIZE, Math.max(1, state.totalCount - pageIdx * PAGE_SIZE));
-    return count * DEFAULT_CARD_HEIGHT;
+    return { page: 0, top: 0, height: estimatePageHeight(0) };
   }
 
   function buildCardElement(card) {
@@ -554,7 +653,39 @@
     return article;
   }
 
-  function renderMountedWindow() {
+  function updateSpacersAndMetrics() {
+    if (!els.cardsHost || !els.spacerTop || !els.spacerBottom) return;
+    let totalH = 0;
+    let totalCards = 0;
+    for (const grp of Array.from(els.cardsHost.children || [])) {
+      const pIdx = grp && grp.dataset ? Number(grp.dataset.page) : NaN;
+      if (!Number.isInteger(pIdx) || pIdx < 0 || typeof grp.getBoundingClientRect !== "function") continue;
+      const rect = grp.getBoundingClientRect();
+      if (rect && rect.height > 0) state.pageHeights.set(pIdx, rect.height);
+      if (rect && rect.width > 0) state.lastMeasureWidth = rect.width;
+    }
+    for (const [pIdx, h] of state.pageHeights.entries()) {
+      if (!(h > 0)) continue;
+      const cnt = Math.min(PAGE_SIZE, Math.max(1, state.totalCount - pIdx * PAGE_SIZE));
+      totalH += h;
+      totalCards += cnt;
+    }
+    state.avgCardHeight = (totalCards > 0 && totalH > 0) ? (totalH / totalCards) : DEFAULT_CARD_HEIGHT;
+
+    if (state.translationState !== "complete" || state.totalPages === 0 || state.mountedPages.length === 0) {
+      els.spacerTop.style.height = "0px";
+      els.spacerBottom.style.height = "0px";
+      return;
+    }
+    let topH = 0;
+    for (let p = 0; p < state.mountedPages[0]; p += 1) topH += estimatePageHeight(p);
+    let bottomH = 0;
+    for (let p = state.mountedPages[state.mountedPages.length - 1] + 1; p < state.totalPages; p += 1) bottomH += estimatePageHeight(p);
+    els.spacerTop.style.height = `${Math.round(topH)}px`;
+    els.spacerBottom.style.height = `${Math.round(bottomH)}px`;
+  }
+
+  function renderMountedWindow({ preserveScroll = false, targetPage = null, targetFrac = null, forceRebuild = false } = {}) {
     if (!els.cardsHost || !els.spacerTop || !els.spacerBottom) return;
     if (state.translationState !== "complete" || state.totalPages === 0 || state.mountedPages.length === 0) {
       clearCardsDom();
@@ -562,139 +693,289 @@
     }
 
     state.mountedPages.sort((a, b) => a - b);
-    const firstMounted = state.mountedPages[0];
-    const lastMounted = state.mountedPages[state.mountedPages.length - 1];
-
-    let topH = 0;
-    for (let p = 0; p < firstMounted; p += 1) {
-      topH += estimatePageHeight(p);
-    }
-    let bottomH = 0;
-    for (let p = lastMounted + 1; p < state.totalPages; p += 1) {
-      bottomH += estimatePageHeight(p);
-    }
-
-    els.spacerTop.style.height = `${Math.round(topH)}px`;
-    els.spacerBottom.style.height = `${Math.round(bottomH)}px`;
-
-    const frag = document.createDocumentFragment();
-    for (const pageIdx of state.mountedPages) {
-      const entry = state.pages.get(pageIdx);
-      if (!entry || !Array.isArray(entry.cards)) continue;
-      const pageWrap = document.createElement("div");
-      pageWrap.className = "reader-page-group";
-      pageWrap.dataset.page = String(pageIdx);
-      for (const card of entry.cards) {
-        pageWrap.appendChild(buildCardElement(card));
+    if (!isContiguousWindow(state.mountedPages)) {
+      state.mountedPages = cachedContiguousRun(state.mountedPages, targetPage ?? state.mountedPages[0]);
+      if (state.mountedPages.length === 0) {
+        clearCardsDom();
+        return;
       }
-      frag.appendChild(pageWrap);
     }
-    els.cardsHost.textContent = "";
-    els.cardsHost.appendChild(frag);
 
-    // Measure mounted page heights for accurate spacers
-    if (typeof els.cardsHost.querySelectorAll === "function") {
-      const groups = els.cardsHost.querySelectorAll(".reader-page-group");
-      for (const grp of groups) {
-        const pIdx = Number(grp.dataset.page);
-        const entry = state.pages.get(pIdx);
-        if (entry && typeof grp.getBoundingClientRect === "function") {
-          const h = grp.getBoundingClientRect().height;
-          if (h > 0) entry.height = h + 11;
+    const keepSet = new Set(state.mountedPages);
+    let anchor = null;
+    if (preserveScroll && !forceRebuild && els.scroll && typeof els.scroll.getBoundingClientRect === "function") {
+      const sRect = els.scroll.getBoundingClientRect();
+      let bestDist = Infinity;
+      for (const grp of Array.from(els.cardsHost.children || [])) {
+        const pIdx = grp && grp.dataset ? Number(grp.dataset.page) : NaN;
+        if (!keepSet.has(pIdx) || typeof grp.getBoundingClientRect !== "function") continue;
+        const r = grp.getBoundingClientRect();
+        if (r.bottom > sRect.top && r.top < sRect.bottom) {
+          anchor = { el: grp, beforeTop: r.top };
+          break;
+        }
+        const dist = Math.min(Math.abs(r.top - sRect.top), Math.abs(r.bottom - sRect.top));
+        if (dist < bestDist) {
+          bestDist = dist;
+          anchor = { el: grp, beforeTop: r.top };
         }
       }
     }
-  }
 
-  async function fetchPage(pageIdx, { seq, signal }) {
-    if (pageIdx < 0 || (state.totalPages > 0 && pageIdx >= state.totalPages)) {
-      return null;
+    let focusedSpanId = null;
+    if (
+      forceRebuild &&
+      typeof document !== "undefined" &&
+      document.activeElement &&
+      typeof els.cardsHost.contains === "function" &&
+      els.cardsHost.contains(document.activeElement) &&
+      typeof document.activeElement.closest === "function"
+    ) {
+      focusedSpanId = document.activeElement.closest(".reader-card")?.dataset?.spanId ?? null;
     }
-    if (state.pages.has(pageIdx)) {
-      return state.pages.get(pageIdx);
-    }
-    if (state.inFlightPages.has(pageIdx) || !callbacks.apiRequest || !state.projectId || !state.chapterId) {
-      return null;
-    }
-    state.inFlightPages.add(pageIdx);
-    try {
-      const offset = pageIdx * PAGE_SIZE;
-      const revQuery = offset > 0 && state.readerRevision
-        ? `&reader_revision=${encodeURIComponent(state.readerRevision)}`
-        : "";
-      const url = `/api/projects/${encodeURIComponent(state.projectId)}/chapters/${state.chapterId}/reader?offset=${offset}&limit=${PAGE_SIZE}${revQuery}`;
-      const data = await callbacks.apiRequest(url, { signal });
-      if (seq !== state.loadSeq) return null;
-      const cards = Array.isArray(data.cards) ? data.cards : [];
-      const entry = { cards, height: Math.max(1, cards.length) * DEFAULT_CARD_HEIGHT };
-      state.pages.set(pageIdx, entry);
-      return entry;
-    } catch (err) {
-      if (err && err.name === "AbortError") return null;
-      if (err && err.code === "stale_revision" && seq === state.loadSeq && state.chapter) {
-        // Reload chapter cleanly from offset 0 when reader_revision changes
-        await loadChapter({
-          projectId: state.projectId,
-          chapter: state.chapter,
-          detail: state.detail,
-          audioAvailable: state.audioAvailable,
-          timingAvailable: state.timingAvailable,
-          cues: Array.from(state.cuesBySpanId.values()),
-        });
+
+    const existingByPage = new Map();
+    if (forceRebuild) {
+      els.cardsHost.textContent = "";
+    } else {
+      for (const child of Array.from(els.cardsHost.children || [])) {
+        const pIdx = child && child.dataset ? Number(child.dataset.page) : NaN;
+        if (Number.isInteger(pIdx) && keepSet.has(pIdx) && !existingByPage.has(pIdx)) {
+          existingByPage.set(pIdx, child);
+        } else if (typeof els.cardsHost.removeChild === "function") {
+          els.cardsHost.removeChild(child);
+        }
       }
+    }
+
+    const desiredNodes = [];
+    for (const pageIdx of state.mountedPages) {
+      let node = existingByPage.get(pageIdx) || null;
+      const entry = cachePage(pageIdx, undefined, state.mountedPages);
+      if (!node) {
+        if (!entry || !Array.isArray(entry.cards)) continue;
+        node = document.createElement("div");
+        node.className = "reader-page-group";
+        node.dataset.page = String(pageIdx);
+        for (const card of entry.cards) node.appendChild(buildCardElement(card));
+      }
+      desiredNodes.push(node);
+    }
+
+    for (let i = 0; i < desiredNodes.length; i += 1) {
+      const node = desiredNodes[i];
+      const currentAtI = els.cardsHost.children[i] || null;
+      if (currentAtI !== node) {
+        if (currentAtI && typeof els.cardsHost.insertBefore === "function") {
+          els.cardsHost.insertBefore(node, currentAtI);
+        } else {
+          els.cardsHost.appendChild(node);
+        }
+      }
+    }
+
+    updateSpacersAndMetrics();
+
+    if (preserveScroll && els.scroll) {
+      if (anchor && typeof anchor.el.getBoundingClientRect === "function") {
+        const delta = anchor.el.getBoundingClientRect().top - anchor.beforeTop;
+        if (Number.isFinite(delta) && Math.abs(delta) > 0.5) {
+          els.scroll.scrollTop = Math.max(0, els.scroll.scrollTop + delta);
+        }
+      } else if (
+        targetPage !== null &&
+        typeof els.scroll.getBoundingClientRect === "function" &&
+        typeof els.cardsHost.getBoundingClientRect === "function"
+      ) {
+        const sRect = els.scroll.getBoundingClientRect();
+        const cRect = els.cardsHost.getBoundingClientRect();
+        if (sRect.height > 0 && cRect.height > 0 && (cRect.bottom <= sRect.top + 24 || cRect.top >= sRect.bottom - 24)) {
+          const targetEl = desiredNodes.find((n) => Number(n.dataset.page) === targetPage) || desiredNodes[0];
+          if (targetEl && typeof targetEl.getBoundingClientRect === "function") {
+            const tRect = targetEl.getBoundingClientRect();
+            const groupTop = els.scroll.scrollTop + (tRect.top - sRect.top);
+            const frac = Number.isFinite(targetFrac) ? Math.max(0, Math.min(0.95, targetFrac)) : 0;
+            const maxScroll = Math.max(0, (els.scroll.scrollHeight || 0) - (els.scroll.clientHeight || 0));
+            els.scroll.scrollTop = Math.max(0, Math.min(maxScroll, Math.round(groupTop + frac * tRect.height)));
+          }
+        }
+      }
+    }
+
+    if (forceRebuild && focusedSpanId !== null && typeof els.cardsHost.querySelector === "function") {
+      const targetBtn = els.cardsHost.querySelector(`.reader-card[data-span-id="${focusedSpanId}"] .card-play-btn`);
+      if (targetBtn && typeof targetBtn.focus === "function") {
+        try { targetBtn.focus({ preventScroll: true }); } catch (_err) { targetBtn.focus(); }
+      }
+    }
+  }
+
+  async function fetchPage(pageIdx, { seq, signal, pinnedPages = [] }) {
+    if (pageIdx < 0 || (state.totalPages > 0 && pageIdx >= state.totalPages)) return null;
+    if (state.pages.has(pageIdx)) return cachePage(pageIdx, undefined, pinnedPages);
+    if (state.inFlightPages.has(pageIdx)) return state.inFlightPages.get(pageIdx);
+    if (!callbacks.apiRequest || !state.projectId || !state.chapterId) return null;
+    const promise = (async () => {
+      try {
+        const offset = pageIdx * PAGE_SIZE;
+        const revQuery = offset > 0 && state.readerRevision
+          ? `&reader_revision=${encodeURIComponent(state.readerRevision)}`
+          : "";
+        const url = `/api/projects/${encodeURIComponent(state.projectId)}/chapters/${state.chapterId}/reader?offset=${offset}&limit=${PAGE_SIZE}${revQuery}`;
+        const data = await callbacks.apiRequest(url, { signal });
+        if (seq !== state.loadSeq) return null;
+        return cachePage(pageIdx, Array.isArray(data.cards) ? data.cards : [], pinnedPages);
+      } catch (err) {
+        if (err && err.name === "AbortError") return null;
+        if (err && err.code === "stale_revision" && seq === state.loadSeq && state.chapter && !state.reloadingRevision) {
+          state.reloadingRevision = true;
+          await loadChapter({
+            projectId: state.projectId,
+            chapter: state.chapter,
+            detail: state.detail,
+            audioAvailable: state.audioAvailable,
+            timingAvailable: state.timingAvailable,
+            cues: Array.from(state.cuesBySpanId.values()),
+            preserveScroll: true,
+          });
+        }
+        return null;
+      } finally {
+        if (state.inFlightPages.get(pageIdx) === promise) state.inFlightPages.delete(pageIdx);
+      }
+    })();
+    state.inFlightPages.set(pageIdx, promise);
+    return promise;
+  }
+
+  function computeScrollPlan() {
+    if (!els.scroll || els.scroll.hidden || (els.scroll.classList && els.scroll.classList.contains("is-specialty-phase"))) {
       return null;
-    } finally {
-      state.inFlightPages.delete(pageIdx);
     }
+    const clientH = els.scroll.clientHeight || 0;
+    if (clientH <= 0) return null;
+    let listOriginY = typeof els.spacerTop?.offsetTop === "number" ? els.spacerTop.offsetTop : 0;
+    if (
+      els.spacerTop &&
+      typeof els.spacerTop.getBoundingClientRect === "function" &&
+      typeof els.scroll.getBoundingClientRect === "function"
+    ) {
+      const sRect = els.scroll.getBoundingClientRect();
+      if (sRect.height <= 0 || sRect.width <= 0) return null;
+      listOriginY = (els.spacerTop.getBoundingClientRect().top - sRect.top) + els.scroll.scrollTop;
+    }
+    const viewTop = Math.max(0, els.scroll.scrollTop - listOriginY);
+    const viewBottom = viewTop + clientH;
+    const preload = Math.max(PRELOAD_MARGIN_MIN, Math.round(clientH * 0.75));
+    const visFirst = locatePageAtY(viewTop).page;
+    const visLast = locatePageAtY(Math.max(viewTop, viewBottom - 1)).page;
+    const center = locatePageAtY(viewTop + clientH * 0.5);
+    const nearFirst = locatePageAtY(Math.max(0, viewTop - preload)).page;
+    const nearLast = locatePageAtY(viewBottom + preload).page;
+    const pages = planWindow(nearFirst, nearLast, center.page, visFirst, visLast);
+    const targetFrac = center.height > 0 ? Math.max(0, Math.min(0.95, (viewTop - center.top) / center.height)) : 0;
+    return { pages, centerPage: center.page, changed: !samePages(pages, state.mountedPages), targetFrac };
   }
 
-  function trimWindowAround(targetPage) {
-    if (state.mountedPages.length <= MAX_MOUNTED_PAGES) return;
-    state.mountedPages.sort((a, b) => Math.abs(a - targetPage) - Math.abs(b - targetPage));
-    state.mountedPages = state.mountedPages.slice(0, MAX_MOUNTED_PAGES).sort((a, b) => a - b);
-  }
-
-  async function ensurePageMounted(pageIdx, { preserveScroll = false } = {}) {
-    if (pageIdx < 0 || pageIdx >= state.totalPages) return;
-    if (state.mountedPages.includes(pageIdx)) return;
+  async function mountWindow(targetPages, { centerPage, preserveScroll = true, targetFrac = null, forceRebuild = false } = {}) {
+    if (!Array.isArray(targetPages) || targetPages.length === 0) return false;
     const seq = state.loadSeq;
+    const wSeq = ++state.windowSeq;
     const signal = state.abortController ? state.abortController.signal : undefined;
-    const entry = await fetchPage(pageIdx, { seq, signal });
-    if (!entry || seq !== state.loadSeq) return;
-
-    const prevScrollTop = els.scroll ? els.scroll.scrollTop : 0;
-    const prevFirst = state.mountedPages.length ? state.mountedPages[0] : pageIdx;
-    if (!state.mountedPages.includes(pageIdx)) {
-      state.mountedPages.push(pageIdx);
-      trimWindowAround(pageIdx);
+    const missing = targetPages.filter((p) => !state.pages.has(p));
+    if (missing.length > 0) {
+      await Promise.all(missing.map((p) => fetchPage(p, { seq, signal, pinnedPages: targetPages })));
+      if (seq !== state.loadSeq || wSeq !== state.windowSeq) return false;
     }
-    renderMountedWindow();
-    if (preserveScroll && els.scroll && pageIdx < prevFirst) {
-      els.scroll.scrollTop = prevScrollTop;
+    const ready = cachedContiguousRun(targetPages, centerPage);
+    if (ready.length === 0) return false;
+    const changed = forceRebuild || !samePages(ready, state.mountedPages);
+    state.mountedPages = ready;
+    if (changed) {
+      renderMountedWindow({ preserveScroll, targetPage: centerPage, targetFrac, forceRebuild });
+    }
+    return true;
+  }
+
+  function scrollCardIntoCenter(cardEl, { smooth = false } = {}) {
+    if (!els.scroll || !cardEl) return;
+    const reduced = isReducedMotion();
+    if (typeof cardEl.getBoundingClientRect === "function" && typeof els.scroll.getBoundingClientRect === "function") {
+      const sRect = els.scroll.getBoundingClientRect();
+      const cRect = cardEl.getBoundingClientRect();
+      if (sRect.height > 0 && cRect.height > 0) {
+        const maxScroll = Math.max(0, (els.scroll.scrollHeight || 0) - (els.scroll.clientHeight || sRect.height));
+        const rawTop = els.scroll.scrollTop + (cRect.top - sRect.top) - Math.max(0, (sRect.height - cRect.height) / 2);
+        const targetTop = Math.max(0, Math.min(maxScroll, Math.round(rawTop)));
+        if (smooth && !reduced && Math.abs(targetTop - els.scroll.scrollTop) <= sRect.height * 2 && typeof els.scroll.scrollTo === "function") {
+          els.scroll.scrollTo({ top: targetTop, behavior: "smooth" });
+        } else {
+          els.scroll.scrollTop = targetTop;
+        }
+        return;
+      }
+    }
+    if (typeof cardEl.scrollIntoView === "function") {
+      try {
+        cardEl.scrollIntoView({ behavior: (smooth && !reduced) ? "smooth" : "auto", block: "center" });
+      } catch (_err) {
+        cardEl.scrollIntoView();
+      }
     }
   }
 
-  function handleScroll() {
-    if (state.scrollScheduled || !els.scroll || state.translationState !== "complete" || state.totalPages <= 1) {
-      return;
-    }
+  function handleScroll(isFollowup = false) {
+    if (state.scrollScheduled || !els.scroll || state.translationState !== "complete" || state.totalPages <= 1) return;
+    if (!isFollowup) state.scrollFollowupCount = 0;
     state.scrollScheduled = true;
-    const run = () => {
+    const run = async () => {
       state.scrollScheduled = false;
-      if (!els.scroll || state.mountedPages.length === 0) return;
-      const scrollTop = els.scroll.scrollTop;
-      const clientH = els.scroll.clientHeight || 600;
-      const scrollH = els.scroll.scrollHeight || 0;
-      const firstPage = state.mountedPages[0];
-      const lastPage = state.mountedPages[state.mountedPages.length - 1];
-
-      if (scrollH - (scrollTop + clientH) < 320 && lastPage + 1 < state.totalPages) {
-        ensurePageMounted(lastPage + 1, { preserveScroll: true });
-      } else if (scrollTop < 320 && firstPage > 0) {
-        ensurePageMounted(firstPage - 1, { preserveScroll: true });
+      if (state.translationState !== "complete" || state.totalPages <= 1) return;
+      const plan = computeScrollPlan();
+      if (!plan || !plan.changed) {
+        state.scrollFollowupCount = 0;
+        return;
+      }
+      const seq = state.loadSeq;
+      const applied = await mountWindow(plan.pages, {
+        centerPage: plan.centerPage,
+        preserveScroll: true,
+        targetFrac: plan.targetFrac,
+      });
+      if (!applied || seq !== state.loadSeq) return;
+      if (state.scrollFollowupCount < 2 && computeScrollPlan()?.changed) {
+        state.scrollFollowupCount += 1;
+        handleScroll(true);
+      } else {
+        state.scrollFollowupCount = 0;
       }
     };
-    if (typeof window.requestAnimationFrame === "function") {
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(run);
+    } else {
+      run();
+    }
+  }
+
+  function handleContainerResize() {
+    if (state.resizeScheduled || !els.cardsHost || state.translationState !== "complete" || state.mountedPages.length === 0) return;
+    if (typeof els.cardsHost.getBoundingClientRect !== "function") return;
+    const width = els.cardsHost.getBoundingClientRect().width;
+    if (!(width > 0) || Math.abs(width - state.lastMeasureWidth) < 4) return;
+    state.resizeScheduled = true;
+    const run = () => {
+      state.resizeScheduled = false;
+      if (!els.cardsHost || state.translationState !== "complete" || state.mountedPages.length === 0) return;
+      const curWidth = els.cardsHost.getBoundingClientRect().width;
+      if (!(curWidth > 0) || Math.abs(curWidth - state.lastMeasureWidth) < 4) return;
+      const mountedSet = new Set(state.mountedPages);
+      for (const pIdx of Array.from(state.pageHeights.keys())) {
+        if (!mountedSet.has(pIdx)) state.pageHeights.delete(pIdx);
+      }
+      updateSpacersAndMetrics();
+      handleScroll(false);
+    };
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
       window.requestAnimationFrame(run);
     } else {
       run();
@@ -754,11 +1035,19 @@
   function renderEmptyLibrary(maxUploadMb = 100) {
     abortPending();
     state.loadSeq += 1;
+    state.windowSeq += 1;
+    state.cueSeq += 1;
     state.projectId = null;
     state.chapterId = null;
     state.chapter = null;
+    state.activeSpanId = null;
     state.translationState = "none";
+    state.totalPages = 0;
+    state.totalCount = 0;
+    state.readerRevision = "";
     state.pages.clear();
+    state.pageHeights.clear();
+    state.avgCardHeight = DEFAULT_CARD_HEIGHT;
     state.mountedPages = [];
     clearCardsDom();
     if (els.blockerBar) els.blockerBar.hidden = true;
@@ -852,6 +1141,8 @@
 
     abortPending();
     const seq = ++state.loadSeq;
+    state.windowSeq += 1;
+    state.cueSeq += 1;
     state.projectId = projectId;
     state.chapterId = chapter ? chapter.id : null;
     state.chapter = chapter || null;
@@ -870,20 +1161,26 @@
 
     if (!isSameChapterReload) {
       state.pages.clear();
+      state.pageHeights.clear();
+      state.avgCardHeight = DEFAULT_CARD_HEIGHT;
       state.mountedPages = [];
       state.totalPages = 0;
       state.totalCount = 0;
       state.readerRevision = "";
+      state.activeSpanId = null;
     }
 
     renderBlockerBar(chapter);
 
     if (!projectId || !chapter) {
       state.pages.clear();
+      state.pageHeights.clear();
+      state.avgCardHeight = DEFAULT_CARD_HEIGHT;
       state.mountedPages = [];
       state.totalPages = 0;
       state.totalCount = 0;
       state.readerRevision = "";
+      state.activeSpanId = null;
       clearCardsDom();
       state.emptyView = { kind: "no_chapter" };
       renderCurrentEmptyView();
@@ -911,6 +1208,8 @@
       const cards = Array.isArray(data.cards) ? data.cards : [];
       if (state.translationState !== "complete" || cards.length === 0) {
         state.pages.clear();
+        state.pageHeights.clear();
+        state.avgCardHeight = DEFAULT_CARD_HEIGHT;
         state.mountedPages = [];
         state.totalPages = 0;
         clearCardsDom();
@@ -932,11 +1231,8 @@
         prevPages.size > 0
       ) {
         state.totalPages = nextTotalPages;
-        const existingPage0 = state.pages.get(0);
-        if (existingPage0) {
-          existingPage0.cards = cards;
-        } else {
-          state.pages.set(0, { cards, height: Math.max(1, cards.length) * DEFAULT_CARD_HEIGHT });
+        if (state.pages.has(0) || state.mountedPages.includes(0) || state.pages.size < MAX_CACHED_PAGES) {
+          cachePage(0, cards, state.mountedPages);
         }
         syncCardPlayButtons();
         return data;
@@ -944,26 +1240,35 @@
 
       state.totalPages = nextTotalPages;
       state.pages = new Map();
-      state.pages.set(0, { cards, height: Math.max(1, cards.length) * DEFAULT_CARD_HEIGHT });
+      state.pageHeights = new Map();
+      state.avgCardHeight = DEFAULT_CARD_HEIGHT;
+      cachePage(0, cards, [0]);
       if (isSameChapterReload && prevTranslationState === "complete" && prevMountedPages.length > 0) {
-        const targetPages = prevMountedPages.filter((p) => p >= 0 && p < state.totalPages);
-        if (targetPages.length === 0) targetPages.push(0);
+        const filtered = prevMountedPages.filter((p) => p >= 0 && p < state.totalPages);
+        const anchorPage = filtered.length > 0
+          ? filtered[Math.floor(filtered.length / 2)]
+          : Math.max(0, state.totalPages - 1);
+        const targetPages = isContiguousWindow(filtered) ? filtered : planWindow(anchorPage, anchorPage, anchorPage);
         const signal = controller ? controller.signal : undefined;
         await Promise.all(
           targetPages
             .filter((p) => p !== 0)
-            .map((p) => fetchPage(p, { seq, signal })),
+            .map((p) => fetchPage(p, { seq, signal, pinnedPages: targetPages })),
         );
         if (seq !== state.loadSeq) return null;
-        state.mountedPages = targetPages.filter((p) => state.pages.has(p));
-        if (state.mountedPages.length === 0) state.mountedPages = [0];
-        renderMountedWindow();
+        const readyPages = cachedContiguousRun(targetPages, anchorPage);
+        state.mountedPages = readyPages.length > 0 ? readyPages : [0];
+        renderMountedWindow({ preserveScroll: false, forceRebuild: true });
         if (els.scroll) {
-          els.scroll.scrollTop = prevScrollTop;
+          const maxScroll = Math.max(0, (els.scroll.scrollHeight || 0) - (els.scroll.clientHeight || 0));
+          els.scroll.scrollTop = Math.max(0, Math.min(maxScroll, prevScrollTop));
+          if (state.totalPages > 1) {
+            handleScroll(false);
+          }
         }
       } else {
         state.mountedPages = [0];
-        renderMountedWindow();
+        renderMountedWindow({ preserveScroll: false, forceRebuild: true });
         if (els.scroll) {
           els.scroll.scrollTop = 0;
         }
@@ -990,10 +1295,47 @@
     syncCardPlayButtons();
   }
 
+  async function jumpToOrdinal(ordinal, { smooth = false, focus = false } = {}) {
+    if (!els.cardsHost || state.translationState !== "complete" || state.totalCount <= 0) {
+      return null;
+    }
+    const clampedOrd = Math.max(0, Math.min(state.totalCount - 1, Math.floor(Number(ordinal) || 0)));
+    const targetPage = Math.floor(clampedOrd / PAGE_SIZE);
+    const seq = state.loadSeq;
+    const wasMounted = state.mountedPages.includes(targetPage) && isContiguousWindow(state.mountedPages);
+
+    if (!wasMounted) {
+      const ok = await mountWindow(planWindow(targetPage, targetPage, targetPage), {
+        centerPage: targetPage,
+        preserveScroll: false,
+      });
+      if (!ok || seq !== state.loadSeq) return null;
+    } else {
+      state.windowSeq += 1;
+    }
+
+    const cardEl = typeof els.cardsHost.querySelector === "function"
+      ? els.cardsHost.querySelector(`.reader-card[data-ordinal="${clampedOrd}"]`)
+      : null;
+    if (!cardEl) return null;
+
+    scrollCardIntoCenter(cardEl, { smooth: Boolean(smooth && wasMounted) });
+    if (focus) {
+      const playBtn = typeof cardEl.querySelector === "function" ? cardEl.querySelector(".card-play-btn") : null;
+      const focusTarget = (playBtn && !playBtn.disabled) ? playBtn : cardEl;
+      if (focusTarget && typeof focusTarget.focus === "function") {
+        try { focusTarget.focus({ preventScroll: true }); } catch (_err) { focusTarget.focus(); }
+      }
+    }
+    return cardEl;
+  }
+
   async function setActiveCue(cue, { autoScroll = true } = {}) {
     const nextSpanId = cue ? cue.span_id : null;
     if (nextSpanId === state.activeSpanId && !autoScroll) return;
     state.activeSpanId = nextSpanId;
+    const cueSeq = ++state.cueSeq;
+    const seq = state.loadSeq;
 
     if (!els.cardsHost || state.translationState !== "complete") return;
 
@@ -1003,29 +1345,36 @@
     if (!cue) return;
 
     const targetPage = Math.floor(Number(cue.ordinal || 0) / PAGE_SIZE);
-    if (!state.mountedPages.includes(targetPage) && targetPage >= 0 && targetPage < state.totalPages) {
-      if (autoScroll) {
-        await ensurePageMounted(targetPage, { preserveScroll: false });
-      } else {
-        return;
-      }
+    const wasMounted = state.mountedPages.includes(targetPage) && isContiguousWindow(state.mountedPages);
+    if (!wasMounted && targetPage >= 0 && targetPage < state.totalPages) {
+      if (!autoScroll) return;
+      const ok = await mountWindow(planWindow(targetPage, targetPage, targetPage), {
+        centerPage: targetPage,
+        preserveScroll: false,
+      });
+      if (!ok || seq !== state.loadSeq || cueSeq !== state.cueSeq) return;
+    } else if (autoScroll) {
+      state.windowSeq += 1;
     }
 
     const activeCard = els.cardsHost.querySelector(`.reader-card[data-span-id="${cue.span_id}"]`);
     if (activeCard) {
       activeCard.classList.add("is-active-cue");
-      if (autoScroll && typeof activeCard.scrollIntoView === "function") {
-        try {
-          activeCard.scrollIntoView({ behavior: "smooth", block: "center" });
-        } catch (_err) {
-          activeCard.scrollIntoView();
-        }
+      if (autoScroll) {
+        scrollCardIntoCenter(activeCard, { smooth: wasMounted && !isReducedMotion() });
       }
     }
   }
 
   function init(opts = {}) {
     callbacks = Object.assign({}, callbacks, opts);
+    if (els.scroll && typeof els.scroll.removeEventListener === "function") {
+      els.scroll.removeEventListener("scroll", handleScroll);
+    }
+    if (state.resizeObserver && typeof state.resizeObserver.disconnect === "function") {
+      state.resizeObserver.disconnect();
+      state.resizeObserver = null;
+    }
     els.scroll = document.getElementById("reader-scroll");
     els.blockerBar = document.getElementById("reader-blocker-bar");
     els.emptyBox = document.getElementById("reader-empty");
@@ -1035,6 +1384,10 @@
 
     if (els.scroll) {
       els.scroll.addEventListener("scroll", handleScroll, { passive: true });
+    }
+    if (els.cardsHost && typeof ResizeObserver === "function") {
+      state.resizeObserver = new ResizeObserver(() => handleContainerResize());
+      state.resizeObserver.observe(els.cardsHost);
     }
   }
 
@@ -1053,13 +1406,17 @@
     renderEmptyLibrary,
     setTimelineMeta,
     setActiveCue,
+    jumpToOrdinal,
     refreshLocale,
     getState: () => ({
       projectId: state.projectId,
       chapterId: state.chapterId,
       translationState: state.translationState,
       totalCount: state.totalCount,
+      totalPages: state.totalPages,
       mountedPages: state.mountedPages.slice(),
+      cachedPagesCount: state.pages.size,
+      readerRevision: state.readerRevision,
     }),
   };
 })();

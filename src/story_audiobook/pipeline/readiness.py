@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -346,20 +346,36 @@ def detect_voice_bundle(folder: Path, *, preferred_engine: str = "") -> Detected
     return partial
 
 
+def build_tts_config_from_profile(
+    engine: str,
+    profile: Mapping[str, str],
+    *,
+    omni_voice_dir: Path | None = None,
+) -> TtsConfig:
+    """Validate non-empty interpreter and model paths before building TtsConfig (never coerces blank to Path('.'))."""
+    python_str = str(profile.get("python", "") or "").strip()
+    model_str = str(profile.get("model", "") or "").strip()
+    device = str(profile.get("device", "cpu") or "cpu").strip() or "cpu"
+    hf_cache_str = str(profile.get("hf_cache", "") or "").strip()
+    if not python_str:
+        raise ValueError("Chưa cấu hình trình thông dịch Python cho bộ đọc cục bộ.")
+    if not model_str:
+        raise ValueError("Chưa cấu hình thư mục mô hình cho bộ đọc cục bộ.")
+    if engine == "vieneu" and not hf_cache_str:
+        raise ValueError("Chưa cấu hình thư mục bộ nhớ đệm (hf_cache) cho VieNeu.")
+    return TtsConfig(
+        engine=engine,
+        python=Path(python_str),
+        model=Path(model_str),
+        device=device,
+        hf_cache=Path(hf_cache_str) if engine != "omnivoice" and hf_cache_str else None,
+        voice_dir=omni_voice_dir if engine == "omnivoice" else None,
+    )
+
+
 def _profile_valid(engine: str, profile: dict[str, str], omni_voice_dir: Path | None) -> bool:
     try:
-        TtsConfig(
-            engine=engine,
-            python=Path(profile.get("python", "").strip() or "."),
-            model=Path(profile.get("model", "").strip() or "."),
-            device=profile.get("device", "cpu").strip() or "cpu",
-            hf_cache=(
-                Path(profile["hf_cache"].strip())
-                if engine != "omnivoice" and profile.get("hf_cache", "").strip()
-                else None
-            ),
-            voice_dir=omni_voice_dir if engine == "omnivoice" else None,
-        )
+        build_tts_config_from_profile(engine, profile, omni_voice_dir=omni_voice_dir)
     except ValueError:
         return False
     return True

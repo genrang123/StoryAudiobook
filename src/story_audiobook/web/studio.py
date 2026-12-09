@@ -18,7 +18,7 @@ import stat
 import tempfile
 import threading
 from time import monotonic
-from typing import Any, Literal, TypeGuard
+from typing import Any, BinaryIO, Literal, TypeGuard
 from urllib.parse import quote, unquote
 
 from ..json_types import is_dict, is_list
@@ -61,7 +61,13 @@ from .i18n import (
     system_role_label,
     t,
 )
-from .service import WebService, WebServiceError, parse_optional_expected_run, resolve_selected_volume
+from .service import (
+    WebService,
+    WebServiceError,
+    parse_optional_expected_run,
+    parse_optional_media_pins,
+    resolve_selected_volume,
+)
 from .settings import EffectiveProjectSettings, resolve_engine_tts_profile
 
 __all__ = [
@@ -823,16 +829,6 @@ def _compute_voice_revision(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
 
 
-def _audio_revision(
-    active_run_number: int,
-    file_size: int,
-    file_mtime_ns: int,
-    fingerprint: str = "",
-) -> str:
-    payload = f"{active_run_number}:{file_size}:{file_mtime_ns}:{fingerprint}".encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()[:24]
-
-
 # ----------------------------------------------------------------------
 # Service bridge
 # ----------------------------------------------------------------------
@@ -898,6 +894,112 @@ class _ServiceBridge:
             project, chapters, volume_id, target_lang
         )
 
+    def validate_media_pins(
+        self,
+        expected_run_number: int | None,
+        expected_audio_revision: object,
+    ) -> tuple[int | None, str | None]:
+        return self._svc._validate_media_pins(expected_run_number, expected_audio_revision)  # pyright: ignore[reportPrivateUsage]
+
+    def assert_media_active_run(
+        self,
+        root: Path,
+        *,
+        expected_run_number: int | None,
+        resource: str,
+        extra_details: dict[str, Any] | None = None,
+    ) -> int:
+        return self._svc._assert_media_active_run(  # pyright: ignore[reportPrivateUsage]
+            root,
+            expected_run_number=expected_run_number,
+            resource=resource,
+            extra_details=extra_details,
+        )
+
+    def assert_project_bound_run(
+        self,
+        root: Path,
+        project: Project,
+        *,
+        active_run_number: int,
+        expected_run_number: int | None,
+        resource: str,
+        extra_details: dict[str, Any] | None = None,
+    ) -> int:
+        return self._svc._assert_project_bound_run(  # pyright: ignore[reportPrivateUsage]
+            root,
+            project,
+            active_run_number=active_run_number,
+            expected_run_number=expected_run_number,
+            resource=resource,
+            extra_details=extra_details,
+        )
+
+    def ensure_media_path_within(self, project: Project, candidate: Path) -> Path:
+        return self._svc._ensure_media_path_within(project, candidate)  # pyright: ignore[reportPrivateUsage]
+
+    def merged_scope_for_path(self, path: Path, volume_id: int | None) -> str:
+        return self._svc._merged_scope_for_path(path, volume_id)  # pyright: ignore[reportPrivateUsage]
+
+    def audio_identity_fingerprint(self, base_fingerprint: str, content_digest: str) -> str:
+        return self._svc._audio_identity_fingerprint(base_fingerprint, content_digest)  # pyright: ignore[reportPrivateUsage]
+
+    def open_verified_audio_handle(
+        self,
+        *,
+        root: Path,
+        safe_path: Path,
+        project_run_number: int,
+        fingerprint: str,
+        expected_run_number: int | None,
+        expected_audio_revision: str | None,
+        resource: str,
+        extra_details: dict[str, Any] | None = None,
+        expected_sha256: str | None = None,
+    ) -> tuple[BinaryIO, os.stat_result, str, str]:
+        return self._svc._open_verified_audio_handle(  # pyright: ignore[reportPrivateUsage]
+            root=root,
+            safe_path=safe_path,
+            project_run_number=project_run_number,
+            fingerprint=fingerprint,
+            expected_run_number=expected_run_number,
+            expected_audio_revision=expected_audio_revision,
+            resource=resource,
+            extra_details=extra_details,
+            expected_sha256=expected_sha256,
+        )
+
+    def verify_opened_audio_unchanged(
+        self,
+        *,
+        root: Path,
+        safe_path: Path,
+        f_stat: os.stat_result,
+        project_run_number: int,
+        fingerprint: str,
+        audio_revision: str,
+        expected_run_number: int | None,
+        expected_audio_revision: str | None,
+        resource: str,
+        extra_details: dict[str, Any] | None = None,
+        handle: BinaryIO | None = None,
+        expected_sha256: str | None = None,
+    ) -> None:
+        self._svc._verify_opened_audio_unchanged(  # pyright: ignore[reportPrivateUsage]
+            root=root,
+            safe_path=safe_path,
+            f_stat=f_stat,
+            project_run_number=project_run_number,
+            fingerprint=fingerprint,
+            audio_revision=audio_revision,
+            expected_run_number=expected_run_number,
+            expected_audio_revision=expected_audio_revision,
+            resource=resource,
+            extra_details=extra_details,
+            handle=handle,
+            expected_sha256=expected_sha256,
+        )
+
 
 # ----------------------------------------------------------------------
 # Main Studio Controller
@@ -933,7 +1035,7 @@ class WebStudioController:
             else _default_synthesize_preview
         )
         self._waveform_lock = threading.Lock()
-        self._waveform_cache: OrderedDict[tuple[str, int, int], tuple[int, list[int]]] = OrderedDict()
+        self._waveform_cache: OrderedDict[tuple[str, int, int, str], tuple[int, list[int], str]] = OrderedDict()
         self._preview_lock = threading.Lock()
         self._preview_synth_sem = threading.Semaphore(1)
         self._preview_synth_cache: OrderedDict[tuple[str, str, str, str, str], tuple[bytes, str]] = OrderedDict()
@@ -941,25 +1043,38 @@ class WebStudioController:
         self._preview_tokens: OrderedDict[str, _VoicePreviewTokenEntry] = OrderedDict()
         self.service.register_omni_voice_change_listener(self.invalidate_omni_voice_previews)
 
-    def _lazy_decode_peaks(self, path: Path, file_size: int, file_mtime_ns: int) -> tuple[int, list[int], str]:
-        cache_key = (os.path.normcase(str(path.resolve())), file_size, file_mtime_ns)
+    def _lazy_decode_peaks(
+        self,
+        path: Path,
+        file_size: int,
+        file_mtime_ns: int,
+        *,
+        identity: str = "",
+    ) -> tuple[int, list[int], str]:
+        cache_key = (os.path.normcase(str(path.resolve())), file_size, file_mtime_ns, identity)
         with self._waveform_lock:
             cached = self._waveform_cache.get(cache_key)
             if cached is not None:
                 self._waveform_cache.move_to_end(cache_key)
-                return cached[0], list(cached[1]), ""
+                return cached[0], list(cached[1]), cached[2]
+        decode_error = ""
+        cache_result = True
         try:
             sample_rate, frame_count, raw_peaks = self._decode_waveform_fn(path)
             duration_ms = int(round(frame_count * 1000 / sample_rate)) if sample_rate > 0 else 0
             peaks = list(raw_peaks)
+        except FileNotFoundError as exc:
+            duration_ms, peaks, decode_error = 0, [], str(exc)
+            cache_result = False
         except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
-            return 0, [], str(exc)
-        with self._waveform_lock:
-            self._waveform_cache[cache_key] = (duration_ms, peaks)
-            self._waveform_cache.move_to_end(cache_key)
-            while len(self._waveform_cache) > _WAVEFORM_CACHE_MAX:
-                self._waveform_cache.popitem(last=False)
-        return duration_ms, list(peaks), ""
+            duration_ms, peaks, decode_error = 0, [], str(exc)
+        if cache_result:
+            with self._waveform_lock:
+                self._waveform_cache[cache_key] = (duration_ms, peaks, decode_error)
+                self._waveform_cache.move_to_end(cache_key)
+                while len(self._waveform_cache) > _WAVEFORM_CACHE_MAX:
+                    self._waveform_cache.popitem(last=False)
+        return duration_ms, list(peaks), decode_error
 
     # ------------------------------------------------------------------
     # Runs / Versions
@@ -1510,84 +1625,187 @@ class WebStudioController:
     # Audio timeline & waveform peaks (chapter + merged)
     # ------------------------------------------------------------------
 
-    def get_chapter_audio_timeline(self, project_id: str, chapter_id: int) -> dict[str, Any]:
+    def _evict_waveform_cache_entry(
+        self,
+        path: Path,
+        file_size: int,
+        file_mtime_ns: int,
+        *,
+        identity: str = "",
+    ) -> None:
+        cache_key = (os.path.normcase(str(path.resolve())), file_size, file_mtime_ns, identity)
+        with self._waveform_lock:
+            self._waveform_cache.pop(cache_key, None)
+
+    def _decode_peaks_verified(
+        self,
+        *,
+        root: Path,
+        safe_path: Path,
+        f_stat: os.stat_result,
+        bound_run_number: int,
+        fingerprint: str,
+        rev: str,
+        expected_run_number: int | None,
+        expected_audio_revision: str | None,
+        resource: str,
+        extra_details: dict[str, Any] | None = None,
+        handle: BinaryIO | None = None,
+        expected_sha256: str | None = None,
+    ) -> tuple[int, list[int], str]:
+        duration_ms, peaks, decode_error = self._lazy_decode_peaks(
+            safe_path, f_stat.st_size, f_stat.st_mtime_ns, identity=rev
+        )
+        try:
+            self._bridge.verify_opened_audio_unchanged(
+                root=root,
+                safe_path=safe_path,
+                f_stat=f_stat,
+                project_run_number=bound_run_number,
+                fingerprint=fingerprint,
+                audio_revision=rev,
+                expected_run_number=expected_run_number,
+                expected_audio_revision=expected_audio_revision,
+                resource=resource,
+                extra_details=extra_details,
+                handle=handle,
+                expected_sha256=expected_sha256,
+            )
+        except WebServiceError:
+            self._evict_waveform_cache_entry(safe_path, f_stat.st_size, f_stat.st_mtime_ns, identity=rev)
+            raise
+        return duration_ms, peaks, decode_error
+
+    def get_chapter_audio_timeline(
+        self,
+        project_id: str,
+        chapter_id: int,
+        *,
+        expected_run_number: int | None = None,
+        expected_audio_revision: str | None = None,
+    ) -> dict[str, Any]:
         validated_chapter = _require_pos_int(
             chapter_id, field="chapter_id", message=t("Mã chương không hợp lệ.")
         )
+        validated_run, validated_rev = self._bridge.validate_media_pins(
+            expected_run_number, expected_audio_revision
+        )
         root = self._bridge.resolve_project_root(project_id)
+        extra_details = {"chapter_id": validated_chapter}
         try:
             with self._bridge.project_read_lease(root):
-                active_run_number, _ = read_project_runs(root)
-                with self._bridge.readonly_project(project_id, root) as project:
-                    chapter = _assert_active_chapter(project, validated_chapter)
-                    target_lang = project.setting("target_language", TARGET) or TARGET
-                    audio_path = project.audio_current_path(chapter.id, target_lang, allow_export=False)
-                    if audio_path is None:
-                        raise WebServiceError(
-                            t("Chương này chưa có tệp MP3 hiện hành."),
-                            status=404,
-                            code="audio_not_available",
-                        )
-                    st = audio_path.stat()
-                    audio_row = project.db.execute(
-                        "SELECT fingerprint FROM audio WHERE chapter=? AND version=?",
-                        (chapter.id, target_lang),
-                    ).fetchone()
-                    audio_fp = str(audio_row[0]) if audio_row else ""
-                    rev = _audio_revision(active_run_number, st.st_size, st.st_mtime_ns, audio_fp)
-
-                    idx = project.get_chapter_audio_index(chapter.id, target_lang)
-                    if (
-                        idx is not None
-                        and idx["audio_fingerprint"] == audio_fp
-                        and idx["file_size"] == st.st_size
-                        and idx["file_mtime_ns"] == st.st_mtime_ns
-                        and idx["sample_rate"] > 0
-                        and idx["frame_count"] > 0
-                    ):
-                        sr = idx["sample_rate"]
-                        duration_ms = int(round(idx["frame_count"] * 1000 / sr))
-                        raw_cues = project.get_chapter_audio_cues(chapter.id, target_lang)
-                        cues: list[dict[str, int]] = []
-                        for ordinal, sid, sf, ef in raw_cues:
-                            start_ms = int(round(sf * 1000 / sr))
-                            end_ms = max(start_ms + 1, int(round(ef * 1000 / sr)))
-                            cues.append(
-                                {
-                                    "span_id": sid,
-                                    "ordinal": ordinal,
-                                    "start_ms": start_ms,
-                                    "end_ms": end_ms,
-                                }
-                            )
-                        return {
-                            "project_id": project_id,
-                            "active_run_number": active_run_number,
-                            "chapter_id": chapter.id,
-                            "audio_revision": rev,
-                            "duration_ms": duration_ms,
-                            "peaks": list(idx["peaks"]),
-                            "timing_available": bool(cues),
-                            "cues": cues,
-                        }
-
-                # Legacy or untimed MP3: lazy bounded decode outside SQLite connection
-                duration_ms, peaks, decode_error = self._lazy_decode_peaks(
-                    audio_path, st.st_size, st.st_mtime_ns
+                active_run_number = self._bridge.assert_media_active_run(
+                    root,
+                    expected_run_number=validated_run,
+                    resource="chapter_timeline",
+                    extra_details=extra_details,
                 )
-                payload: dict[str, Any] = {
-                    "project_id": project_id,
-                    "active_run_number": active_run_number,
-                    "chapter_id": chapter.id,
-                    "audio_revision": rev,
-                    "duration_ms": duration_ms,
-                    "peaks": peaks,
-                    "timing_available": False,
-                    "cues": [],
-                }
-                if decode_error:
-                    payload["decode_error"] = decode_error
-                return payload
+                handle: BinaryIO | None = None
+                try:
+                    with self._bridge.readonly_project(project_id, root) as project:
+                        bound_run = self._bridge.assert_project_bound_run(
+                            root,
+                            project,
+                            active_run_number=active_run_number,
+                            expected_run_number=validated_run,
+                            resource="chapter_timeline",
+                            extra_details=extra_details,
+                        )
+                        chapter = _assert_active_chapter(project, validated_chapter)
+                        target_lang = project.setting("target_language", TARGET) or TARGET
+                        audio_path = project.audio_current_path(chapter.id, target_lang, allow_export=False)
+                        if audio_path is None:
+                            raise WebServiceError(
+                                t("Chương này chưa có tệp MP3 hiện hành."),
+                                status=404,
+                                code="audio_not_available",
+                            )
+                        safe_path = self._bridge.ensure_media_path_within(project, audio_path)
+                        audio_row = project.db.execute(
+                            "SELECT fingerprint FROM audio WHERE chapter=? AND version=?",
+                            (chapter.id, target_lang),
+                        ).fetchone()
+                        audio_fp = str(audio_row[0]) if audio_row else ""
+                        expected_sha256 = project.chapter_audio_digest(chapter.id, target_lang)
+                        handle, f_stat, rev, effective_digest = self._bridge.open_verified_audio_handle(
+                            root=root,
+                            safe_path=safe_path,
+                            project_run_number=bound_run,
+                            fingerprint=audio_fp,
+                            expected_run_number=validated_run,
+                            expected_audio_revision=validated_rev,
+                            resource="chapter_timeline",
+                            extra_details=extra_details,
+                            expected_sha256=expected_sha256,
+                        )
+                        effective_fp = self._bridge.audio_identity_fingerprint(audio_fp, effective_digest)
+
+                        idx = project.get_chapter_audio_index(chapter.id, target_lang)
+                        if (
+                            idx is not None
+                            and idx["audio_fingerprint"] == audio_fp
+                            and idx["file_size"] == f_stat.st_size
+                            and idx["file_mtime_ns"] == f_stat.st_mtime_ns
+                            and idx["sample_rate"] > 0
+                            and idx["frame_count"] > 0
+                        ):
+                            sr = idx["sample_rate"]
+                            duration_ms = int(round(idx["frame_count"] * 1000 / sr))
+                            raw_cues = project.get_chapter_audio_cues(chapter.id, target_lang)
+                            cues: list[dict[str, int]] = []
+                            for ordinal, sid, sf, ef in raw_cues:
+                                start_ms = int(round(sf * 1000 / sr))
+                                end_ms = max(start_ms + 1, int(round(ef * 1000 / sr)))
+                                cues.append(
+                                    {
+                                        "span_id": sid,
+                                        "ordinal": ordinal,
+                                        "start_ms": start_ms,
+                                        "end_ms": end_ms,
+                                    }
+                                )
+                            return {
+                                "project_id": project_id,
+                                "active_run_number": bound_run,
+                                "chapter_id": chapter.id,
+                                "audio_revision": rev,
+                                "duration_ms": duration_ms,
+                                "peaks": list(idx["peaks"]),
+                                "timing_available": bool(cues),
+                                "cues": cues,
+                            }
+
+                    # Legacy or untimed MP3: lazy bounded decode outside SQLite connection while handle stays open
+                    duration_ms, peaks, decode_error = self._decode_peaks_verified(
+                        root=root,
+                        safe_path=safe_path,
+                        f_stat=f_stat,
+                        bound_run_number=bound_run,
+                        fingerprint=effective_fp,
+                        rev=rev,
+                        expected_run_number=validated_run,
+                        expected_audio_revision=validated_rev,
+                        resource="chapter_timeline",
+                        extra_details=extra_details,
+                        handle=handle,
+                        expected_sha256=effective_digest,
+                    )
+                    payload: dict[str, Any] = {
+                        "project_id": project_id,
+                        "active_run_number": bound_run,
+                        "chapter_id": chapter.id,
+                        "audio_revision": rev,
+                        "duration_ms": duration_ms,
+                        "peaks": peaks,
+                        "timing_available": False,
+                        "cues": [],
+                    }
+                    if decode_error:
+                        payload["decode_error"] = decode_error
+                    return payload
+                finally:
+                    if handle is not None:
+                        handle.close()
         except WebServiceError:
             raise
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -1602,60 +1820,107 @@ class WebStudioController:
         project_id: str,
         *,
         volume_id: int | None = None,
+        expected_run_number: int | None = None,
+        expected_audio_revision: str | None = None,
     ) -> dict[str, Any]:
+        validated_run, validated_rev = self._bridge.validate_media_pins(
+            expected_run_number, expected_audio_revision
+        )
         root = self._bridge.resolve_project_root(project_id)
+        extra_details: dict[str, Any] = {"volume_id": volume_id}
         try:
             with self._bridge.project_read_lease(root):
-                active_run_number, _ = read_project_runs(root)
-                with self._bridge.readonly_project(project_id, root) as project:
-                    target_lang = project.setting("target_language", TARGET) or TARGET
-                    volumes = project.volumes()
-                    if volume_id is not None and volume_id not in {v.id for v in volumes}:
-                        raise WebServiceError(t("Tập không tồn tại."), status=404, code="volume_not_found")
-                    merged_path = self._bridge.resolve_current_merged_audio(
-                        project, project.chapters(), volume_id, target_lang
-                    )
-                    if merged_path is None:
-                        raise WebServiceError(
-                            t("Chưa có tệp MP3 gộp hiện hành cho phạm vi này."),
-                            status=404,
-                            code="merged_audio_not_available",
-                        )
-                    st = merged_path.stat()
-                    scope_key = "all" if volume_id is None else str(volume_id)
-                    receipt_raw = project.setting(f"audio_export:{target_lang}:{scope_key}")
-                    ordered_chapter_ids: list[int] = []
-                    if receipt_raw:
-                        try:
-                            parsed = json.loads(receipt_raw)
-                            if is_dict(parsed) and is_list(parsed.get("chapters")):
-                                ordered_chapter_ids = [
-                                    int(row[0])
-                                    for row in parsed["chapters"]
-                                    if is_list(row) and len(row) == 2 and type(row[0]) is int
-                                ]
-                        except ValueError:
-                            pass
-                    rev = _audio_revision(active_run_number, st.st_size, st.st_mtime_ns, merged_path.name)
-
-                duration_ms, peaks, decode_error = self._lazy_decode_peaks(
-                    merged_path, st.st_size, st.st_mtime_ns
+                active_run_number = self._bridge.assert_media_active_run(
+                    root,
+                    expected_run_number=validated_run,
+                    resource="merged_timeline",
+                    extra_details=extra_details,
                 )
-                payload: dict[str, Any] = {
-                    "project_id": project_id,
-                    "active_run_number": active_run_number,
-                    "volume_id": volume_id,
-                    "filename": merged_path.name,
-                    "audio_revision": rev,
-                    "duration_ms": duration_ms,
-                    "peaks": peaks,
-                    "timing_available": False,
-                    "cues": [],
-                    "chapter_ids": ordered_chapter_ids,
-                }
-                if decode_error:
-                    payload["decode_error"] = decode_error
-                return payload
+                handle: BinaryIO | None = None
+                try:
+                    with self._bridge.readonly_project(project_id, root) as project:
+                        bound_run = self._bridge.assert_project_bound_run(
+                            root,
+                            project,
+                            active_run_number=active_run_number,
+                            expected_run_number=validated_run,
+                            resource="merged_timeline",
+                            extra_details=extra_details,
+                        )
+                        target_lang = project.setting("target_language", TARGET) or TARGET
+                        volumes = project.volumes()
+                        if volume_id is not None and volume_id not in {v.id for v in volumes}:
+                            raise WebServiceError(t("Tập không tồn tại."), status=404, code="volume_not_found")
+                        merged_path = self._bridge.resolve_current_merged_audio(
+                            project, project.chapters(), volume_id, target_lang
+                        )
+                        if merged_path is None:
+                            raise WebServiceError(
+                                t("Chưa có tệp MP3 gộp hiện hành cho phạm vi này."),
+                                status=404,
+                                code="merged_audio_not_available",
+                            )
+                        safe_path = self._bridge.ensure_media_path_within(project, merged_path)
+                        merged_scope = self._bridge.merged_scope_for_path(safe_path, volume_id)
+                        expected_sha256 = project.merged_export_digest(target_lang, merged_scope)
+                        receipt_raw = project.setting(f"audio_export:{target_lang}:{merged_scope}")
+                        ordered_chapter_ids: list[int] = []
+                        if receipt_raw:
+                            try:
+                                parsed = json.loads(receipt_raw)
+                                if is_dict(parsed) and is_list(parsed.get("chapters")):
+                                    ordered_chapter_ids = [
+                                        int(row[0])
+                                        for row in parsed["chapters"]
+                                        if is_list(row) and len(row) == 2 and type(row[0]) is int
+                                    ]
+                            except ValueError:
+                                pass
+                        handle, f_stat, rev, effective_digest = self._bridge.open_verified_audio_handle(
+                            root=root,
+                            safe_path=safe_path,
+                            project_run_number=bound_run,
+                            fingerprint=safe_path.name,
+                            expected_run_number=validated_run,
+                            expected_audio_revision=validated_rev,
+                            resource="merged_timeline",
+                            extra_details=extra_details,
+                            expected_sha256=expected_sha256,
+                        )
+                        effective_fp = self._bridge.audio_identity_fingerprint(safe_path.name, effective_digest)
+
+                    duration_ms, peaks, decode_error = self._decode_peaks_verified(
+                        root=root,
+                        safe_path=safe_path,
+                        f_stat=f_stat,
+                        bound_run_number=bound_run,
+                        fingerprint=effective_fp,
+                        rev=rev,
+                        expected_run_number=validated_run,
+                        expected_audio_revision=validated_rev,
+                        resource="merged_timeline",
+                        extra_details=extra_details,
+                        handle=handle,
+                        expected_sha256=effective_digest,
+                    )
+                    payload: dict[str, Any] = {
+                        "project_id": project_id,
+                        "active_run_number": bound_run,
+                        "volume_id": volume_id,
+                        "filename": safe_path.name,
+                        "audio_revision": rev,
+                        "duration_ms": duration_ms,
+                        "peaks": peaks,
+                        "timing_available": False,
+                        "cues": [],
+                        "chapter_ids": ordered_chapter_ids,
+                    }
+                    if decode_error:
+                        payload["decode_error"] = decode_error
+                    return payload
+                finally:
+                    if handle is not None:
+                        handle.close()
         except WebServiceError:
             raise
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -3034,14 +3299,26 @@ def dispatch_studio_get(
     if ch_tl_match is not None:
         project_id = unquote(ch_tl_match.group(1))
         chapter_id = int(ch_tl_match.group(2))
-        return HTTPStatus.OK, controller.get_chapter_audio_timeline(project_id, chapter_id)
+        expected_run, expected_rev = parse_optional_media_pins(query)
+        return HTTPStatus.OK, controller.get_chapter_audio_timeline(
+            project_id,
+            chapter_id,
+            expected_run_number=expected_run,
+            expected_audio_revision=expected_rev,
+        )
 
     merged_tl_match = _MERGED_TIMELINE_GET_RE.fullmatch(path)
     if merged_tl_match is not None:
         project_id = unquote(merged_tl_match.group(1))
         vol_param = query.get("volume_id")
         vol_id = _parse_volume_param(vol_param[0])[0] if vol_param is not None else None
-        return HTTPStatus.OK, controller.get_merged_audio_timeline(project_id, volume_id=vol_id)
+        expected_run, expected_rev = parse_optional_media_pins(query)
+        return HTTPStatus.OK, controller.get_merged_audio_timeline(
+            project_id,
+            volume_id=vol_id,
+            expected_run_number=expected_run,
+            expected_audio_revision=expected_rev,
+        )
 
     return None
 
@@ -3158,10 +3435,10 @@ def dispatch_studio_post(
                 status=400,
                 code="arbitrary_path_forbidden",
             )
-        expected_run = parse_optional_expected_run(body)
+        optional_expected_run = parse_optional_expected_run(body)
         return HTTPStatus.OK, controller.open_audio_folder(
             project_id,
-            expected_run_number=expected_run,
+            expected_run_number=optional_expected_run,
         )
 
     return None

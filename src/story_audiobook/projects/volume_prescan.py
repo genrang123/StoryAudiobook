@@ -802,17 +802,27 @@ def prescan_volume(project: Project, volume_id: int, chat: ChatClient, *,
     if not chapters:
         raise ValueError('Tập không có chương chứa nội dung để quét trước.')
     anchor = chapters[0]['id']
+    volume_chapters = {
+        int(cid)
+        for (cid,) in project.db.execute(
+            'SELECT id FROM active_chapters WHERE volume_id=?', (volume_id,)
+        )
+    }
     uncertain = project.db.execute('''SELECT w.chapter,w.kind,w.version,w.unit FROM work w
         JOIN active_chapters c ON c.id=w.chapter WHERE c.volume_id=? AND w.kind='prescan'
         AND w.state='uncertain' ''', (volume_id,)).fetchall()
-    if retry_uncertain is not True and any(
-        not isinstance(retry_uncertain, set) or tuple(key) not in retry_uncertain for key in uncertain
-    ):
-        raise UncertainError('Yêu cầu quét trước có thể đã tính phí. Xác nhận đúng tập trước khi gửi lại.')
+    receipt = _result(project, volume_id)
+    prescan_receipt_uncertain = receipt is not None and receipt[1] == 'uncertain'
+    if retry_uncertain is not True:
+        authorized: set[tuple[int, str, str, int]] = retry_uncertain if isinstance(retry_uncertain, set) else set()
+        if any(tuple(key) not in authorized for key in uncertain) or (
+            prescan_receipt_uncertain
+            and not any((cid, 'prescan', '', 0) in authorized for cid in volume_chapters)
+        ):
+            raise UncertainError('Yêu cầu quét trước có thể đã tính phí. Xác nhận đúng tập trước khi gửi lại.')
     config = [chat.config.base_url, chat.config.model, getattr(chat.config, 'mode', '')]
     cache = _cache(config)
     fingerprint = _fingerprint(volume_id, run, source, chapters, cache)
-    receipt = _result(project, volume_id)
     prior_done_receipt = receipt if (force and receipt is not None and receipt[1] == 'done') else None
     prior_work_rows = (
         project.db.execute(
