@@ -14,7 +14,6 @@ from ..pipeline.readiness import ComponentStatus, ReadinessReport
 __all__ = [
     "DEFAULT_LOCALE",
     "LOCALE_HEADER",
-    "SUPPORTED_LOCALES",
     "Locale",
     "LocalizedText",
     "PhaseRef",
@@ -46,7 +45,6 @@ __all__ = [
 
 Locale = Literal["vi", "en"]
 DEFAULT_LOCALE: Locale = "vi"
-SUPPORTED_LOCALES: frozenset[str] = frozenset({"vi", "en"})
 LOCALE_HEADER = "X-Studio-Locale"
 
 _CURRENT_LOCALE: ContextVar[Locale] = ContextVar("story_audiobook_studio_locale", default=DEFAULT_LOCALE)

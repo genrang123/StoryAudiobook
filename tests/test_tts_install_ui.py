@@ -13,6 +13,8 @@ from typing import Any, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from story_audiobook.web import http_server as web_http_server
+from story_audiobook.web.middleware import CSP
+from story_audiobook.web.routers.static import ASSETS_DIR, STATIC_ASSETS
 
 from _web_e2e_support import (
     E2E_SCRIPTS_DIR,
@@ -22,9 +24,9 @@ from _web_e2e_support import (
     run_node_cdp_script,
 )
 
-_ASSETS_DIR: Path = Path(web_http_server.__file__).resolve().parent / "assets"
-_CSP: str = str(getattr(web_http_server, "_CSP"))
-_STATIC_ASSETS: dict[str, str] = dict(getattr(web_http_server, "_STATIC_ASSETS"))
+_ASSETS_DIR: Path = ASSETS_DIR
+_CSP: str = CSP
+_STATIC_ASSETS: dict[str, str] = dict(STATIC_ASSETS)
 _CSRF_TOKEN = "test-csrf-token-tts-install"
 
 

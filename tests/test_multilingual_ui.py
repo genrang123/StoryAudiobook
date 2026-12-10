@@ -15,8 +15,10 @@ from urllib.parse import parse_qs, urlparse
 from story_audiobook.projects.importers import DraftChapter
 from story_audiobook.projects.store import AnalysisSpan, Project
 from story_audiobook.speech.local_tts import TtsConfig, list_espeak_voices, model_identity
-from story_audiobook.web import WebService, create_server, http_server as web_http_server
+from story_audiobook.web import WebService, create_server
 from story_audiobook.web.config import WEB_SETTINGS_FILENAME, JsonMachineSettings
+from story_audiobook.web.middleware import CSP
+from story_audiobook.web.routers.static import STATIC_ASSETS
 from story_audiobook.web.studio import WebStudioController
 
 from _web_e2e_support import (
@@ -28,8 +30,8 @@ from _web_e2e_support import (
     running_web_server,
 )
 
-_STATIC_ASSETS: dict[str, str] = dict(getattr(web_http_server, "_STATIC_ASSETS"))
-_CSP: str = str(getattr(web_http_server, "_CSP"))
+_STATIC_ASSETS: dict[str, str] = dict(STATIC_ASSETS)
+_CSP: str = CSP
 
 
 class _MultilingualFixtureState:

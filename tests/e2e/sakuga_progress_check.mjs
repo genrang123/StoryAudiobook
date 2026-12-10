@@ -753,6 +753,8 @@ async function runProgressBrowserCheck({ reducedMotion }) {
       assert.ok(mobile320.stripHeight > 0, "Phase tabs must stay visible on 320px viewport");
       assert.ok(mobile320.dockHeight > 0, "Listening dock must stay visible on 320px viewport");
       assert.ok(mobile320.overflow <= 1, `320px viewport overflow must be <= 1px, got ${mobile320.overflow}`);
+
+      session.assertNoErrors(modeLabel);
     },
   );
 }

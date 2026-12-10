@@ -168,7 +168,6 @@ class DraftChapter:
 
 @dataclass(frozen=True, slots=True)
 class _ManifestItem:
-    item_id: str
     href: str
     media_type: str
     properties: frozenset[str]
@@ -596,7 +595,6 @@ def _parse_opf_xml(
                 media_type = child.attrib.get("media-type", "").strip().lower()
                 props = frozenset(child.attrib.get("properties", "").lower().split())
                 manifest[item_id] = _ManifestItem(
-                    item_id=item_id,
                     href=resolved,
                     media_type=media_type,
                     properties=props,

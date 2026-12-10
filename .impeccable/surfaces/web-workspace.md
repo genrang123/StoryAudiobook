@@ -1,6 +1,6 @@
 # Web Audiobook Workspace (4-Column Light Studio)
 
-Mode: Operate. Target: `src/story_audiobook/web/assets/index.html`, `styles.css`, `reader.js`, `player.js`, `app.js`, `sakuga-feedback.js`, `components/*`, and `_STATIC_ASSETS` in `http_server.py`.
+Mode: Operate. The Studio shell lives in `frontend/src/app/`, the reader and player in `frontend/src/features/`, and their styles in `frontend/src/styles/`. FastAPI serves the packaged UI from `src/story_audiobook/web/static/` through `src/story_audiobook/web/routers/static.py`.
 
 ## Direction contract
 

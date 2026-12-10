@@ -5,8 +5,8 @@
   "extensions": {
     "webPlatform": {
       "platform": "Windows localhost web application (127.0.0.1)",
-      "stack": "Semantic HTML5, vanilla CSS custom properties, vanilla JS, Python loopback HTTP server",
-      "tokenSource": "src/story_audiobook/web/assets/styles.css",
+      "stack": "React 19, Tailwind CSS 3, CSS custom properties, FastAPI and Uvicorn on loopback",
+      "tokenSource": "frontend/src/styles/theme/tokens.css",
       "tokenRecord": "DESIGN.md frontmatter",
       "csp": "default-src 'self'; media-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     },

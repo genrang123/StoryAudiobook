@@ -140,11 +140,6 @@ def _load_supertonic_helpers() -> Any:
     raise ModuleNotFoundError(f"supertonic_spec.py helper not found next to {__file__}")
 
 
-def discover_supertonic_voices(model_dir: Path) -> list[dict[str, str]]:
-    """Discover official stock English Supertonic 3 voices without loading ONNX weights."""
-    return list(_load_supertonic_helpers().discover_supertonic_voices(model_dir))
-
-
 def _read_varint(stream: Any) -> int | None:
     shift = 0
     value = 0
@@ -958,7 +953,7 @@ class Worker:
         voices_dir = model_dir / "voices"
         pth_files = sorted(model_dir.glob("*.pth"))
         if config_json.is_file() and voices_dir.is_dir() and pth_files:
-            self._load_kokoro_native(model_dir, config_json, voices_dir, pth_files, device)
+            self._load_kokoro_native(config_json, voices_dir, pth_files, device)
             return
 
         raise ValueError(
@@ -1033,7 +1028,6 @@ class Worker:
 
     def _load_kokoro_native(
         self,
-        model_dir: Path,
         config_json: Path,
         voices_dir: Path,
         pth_files: list[Path],

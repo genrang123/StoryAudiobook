@@ -103,7 +103,6 @@ def collect_exports(project: Project, include_single: bool, files: dict[Path, st
 @dataclass(frozen=True)
 class _AudioExportReceipt:
     chapter_ids: list[int]
-    file_stat: tuple[int, int]
     sha256: str | None
 
 
@@ -138,7 +137,7 @@ def _parse_audio_export_receipt(raw: str) -> _AudioExportReceipt | None:
         raw_sha256 = saved.get('sha256')
         if isinstance(raw_sha256, str) and _SHA256_RE.fullmatch(raw_sha256):
             sha256 = raw_sha256
-    return _AudioExportReceipt(chapter_ids, (raw_file[0], raw_file[1]), sha256)
+    return _AudioExportReceipt(chapter_ids, sha256)
 
 
 def _audio_export_file(project: Project, version: str, filename: str) -> Path | None:

@@ -50,30 +50,6 @@ _MAX_API_KEY_UTF16_BYTES = 2560
 _SAMPLE_TEXT_VI = "Xin chào, đây là câu mẫu để kiểm tra giọng đọc."
 _SAMPLE_TEXT_EN = "Hello, this is a sample sentence for the voice."
 
-TTS_ENGINE_GUIDANCE: dict[str, str] = {
-    "vieneu": (
-        "Chuẩn bị môi trường Python đã cài vieneu, thư mục snapshot VieNeu "
-        "và bộ nhớ đệm Hugging Face chứa snapshot đó."
-    ),
-    "omnivoice": (
-        "Chuẩn bị môi trường Python đã cài omnivoice và PyTorch; thư mục mô hình "
-        "OmniVoice phải có audio_tokenizer. Không cần bộ nhớ đệm VieNeu."
-    ),
-    "kokoro": (
-        "Chuẩn bị môi trường Python đã cài sherpa-onnx và bộ mô hình Kokoro ONNX "
-        "có dữ liệu phát âm cho ngôn ngữ cần đọc."
-    ),
-    "espeak": (
-        "Chuẩn bị thư mục eSpeak NG chứa tệp espeak-ng và dữ liệu espeak-ng-data "
-        "(chạy CPU ngoại tuyến cho tiếng Anh và tiếng Trung; không cần bộ nhớ đệm VieNeu)."
-    ),
-    "supertonic": (
-        "Chuẩn bị môi trường Python đã cài supertonic (onnxruntime) và thư mục mô hình "
-        "Supertonic 3 ONNX kèm 10 giọng preset gốc F1–F5, M1–M5 (chạy CPU ngoại tuyến cho tiếng Anh; "
-        "Open RAIL-M yêu cầu công bố nội dung do máy tạo và không có bảo đảm pháp lý từ bên thứ ba)."
-    ),
-}
-
 
 class SettingsValidationError(ValueError):
     """Validation error carrying an optional field name and machine-readable code."""

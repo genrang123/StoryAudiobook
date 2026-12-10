@@ -8,7 +8,6 @@ import hashlib
 import json
 from typing import Any
 
-from ..chat.chat_client import ChatConfig
 from ..json_types import is_dict
 from ..pipeline.readiness import ReadinessReport
 from ..pipeline.script_pipeline import is_dialogue_narrator_span
@@ -636,7 +635,6 @@ def evaluate_pipeline_plan(
     job_active: bool,
     active_phase: str | None,
     active_run_number: int,
-    chat_cfg: ChatConfig | None = None,
     tts_identity: str = "",
     catalog_loaded: bool = False,
     catalog_base_voice_ids: set[str] | None = None,

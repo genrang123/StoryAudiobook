@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Run isolated end-to-end real-browser tests for the StoryAudiobook local web UI.
 
@@ -95,10 +95,10 @@ if (-not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) {
 }
 $ResolvedPython = (Resolve-Path -LiteralPath $PythonPath).Path
 
-# Verify Python can import pytest and story_audiobook
-& $ResolvedPython -c "import pytest, story_audiobook" 2>$null
+# Verify Python can import pytest, fastapi, uvicorn, and story_audiobook
+& $ResolvedPython -c "import pytest, fastapi, uvicorn, story_audiobook" 2>$null
 if ($LASTEXITCODE -ne 0) {
-    Fail-Prereq "Python at '$ResolvedPython' cannot import pytest and story_audiobook. Run: $ResolvedPython -m pip install -e .[dev]"
+    Fail-Prereq "Python at '$ResolvedPython' cannot import pytest, fastapi, uvicorn, and story_audiobook. Run: $ResolvedPython -m pip install -e .[dev]"
 }
 
 # 2. Check Node.js >= 22 and native WebSocket
@@ -120,38 +120,148 @@ Write-Step "Python:   $ResolvedPython"
 Write-Step "Node:     $nodeVersion (native WebSocket OK)"
 Write-Step "Browser:  $ResolvedChrome"
 
-# 4. JS syntax checks (frontend web assets + E2E CDP scripts)
+# 4. Verify dev build precondition (npm ci / esbuild) for active React source checks and test-only esbuild fixtures.
+#    (Development/test only — installed Python wheels serve prebuilt assets offline without Node.js or npm.)
+$esbuildCheckOutput = & $nodeCmd.Source -e "const path = require('node:path'); try { console.log(require.resolve('esbuild', { paths: [process.argv[1], path.join(process.argv[1], 'frontend')] })); } catch (err) { console.error(err && err.message ? err.message : String(err)); process.exit(2); }" $RepoRoot 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Fail-Prereq "Frontend dev dependency 'esbuild' is missing from node_modules (needed for React source checks and test-only esbuild fixtures; not required for installed Python wheel startup). Run 'npm ci' at the repo root."
+}
+Write-Step "Dev build precondition OK (esbuild resolved from node_modules)."
+
+# 5. Prebuilt frontend assets + active React source & shipped JS syntax checks
+$staticAssetsDir = Join-Path $RepoRoot "src\story_audiobook\web\static"
+$prebuiltAssets = @(
+    (Join-Path $staticAssetsDir "index.html"),
+    (Join-Path $staticAssetsDir "studio-react.js"),
+    (Join-Path $staticAssetsDir "tailwind.css"),
+    (Join-Path $staticAssetsDir "styles.css"),
+    (Join-Path $staticAssetsDir "omni-batch.css"),
+    (Join-Path $staticAssetsDir "sakuga-feedback.css")
+)
+foreach ($assetFile in $prebuiltAssets) {
+    if (-not (Test-Path -LiteralPath $assetFile -PathType Leaf)) {
+        Fail-Prereq "Prebuilt web asset missing: $assetFile. Run 'npm ci && npm run build' at the repo root."
+    }
+    if ((Get-Item -LiteralPath $assetFile).Length -le 0) {
+        Fail-Prereq "Prebuilt web asset is empty: $assetFile. Run 'npm ci && npm run build' at the repo root."
+    }
+}
+
+$frontendDir = Join-Path $RepoRoot "frontend"
+$frontendSrcDir = Join-Path $frontendDir "src"
+$frontendScriptsDir = Join-Path $frontendDir "scripts"
+if (-not (Test-Path -LiteralPath $frontendSrcDir -PathType Container)) {
+    Fail-Prereq "Frontend React source directory missing: $frontendSrcDir"
+}
+if (-not (Test-Path -LiteralPath $frontendScriptsDir -PathType Container)) {
+    Fail-Prereq "Frontend build scripts directory missing: $frontendScriptsDir"
+}
+$viewsRegistryFile = Join-Path $frontendSrcDir "app\views.js"
+if (-not (Test-Path -LiteralPath $viewsRegistryFile -PathType Leaf)) {
+    Fail-Prereq "Frontend view registry missing: $viewsRegistryFile"
+}
+
+Write-Step "Checking active React/ES module sources, view registry, and build scripts in frontend/ via esbuild..."
+$frontendSourceCheckScript = @'
+const fs = require("node:fs");
+const path = require("node:path");
+const repoRoot = process.argv[1] === "-" ? process.argv[2] : process.argv[1];
+const frontendDir = path.join(repoRoot, "frontend");
+const scanDirs = [
+  path.join(frontendDir, "src"),
+  path.join(frontendDir, "scripts"),
+];
+const explicitFiles = [
+  path.join(frontendDir, "tailwind.config.cjs"),
+];
+const requiredRelative = [
+  "frontend/src/main.jsx",
+  "frontend/src/app/views.js",
+  "frontend/scripts/build.mjs",
+  "frontend/scripts/build-theme.mjs",
+  "frontend/tailwind.config.cjs",
+];
+const esbuild = require(require.resolve("esbuild", { paths: [repoRoot, frontendDir] }));
+const seen = new Set();
+const files = [];
+function addFile(full) {
+  const normalized = path.resolve(full);
+  if (seen.has(normalized)) return;
+  seen.add(normalized);
+  files.push(normalized);
+}
+function walk(dir) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === "node_modules") continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walk(full);
+    } else if (entry.isFile() && /\.(?:jsx|js|mjs|cjs)$/.test(entry.name)) {
+      addFile(full);
+    }
+  }
+}
+for (const dir of scanDirs) {
+  walk(dir);
+}
+for (const file of explicitFiles) {
+  if (fs.existsSync(file) && fs.statSync(file).isFile()) {
+    addFile(file);
+  }
+}
+files.sort((a, b) => a.localeCompare(b));
+if (files.length === 0) {
+  console.error("[web-e2e] No active React/JS source files found under frontend/src or frontend/scripts");
+  process.exit(2);
+}
+const relSet = new Set(files.map((f) => path.relative(repoRoot, f).replace(/\\/g, "/")));
+for (const reqRel of requiredRelative) {
+  if (!relSet.has(reqRel)) {
+    console.error(`[web-e2e] Required frontend file missing from scan: ${reqRel}`);
+    process.exit(2);
+  }
+}
+let failed = 0;
+for (const file of files) {
+  const source = fs.readFileSync(file, "utf8");
+  const ext = path.extname(file).toLowerCase();
+  const loader = ext === ".jsx" ? "jsx" : "js";
+  try {
+    esbuild.transformSync(source, {
+      loader,
+      sourcefile: path.relative(repoRoot, file),
+      target: "es2022",
+      jsx: "automatic",
+    });
+  } catch (err) {
+    console.error(`[web-e2e] Syntax error in ${path.relative(repoRoot, file)}:\n${err.message}`);
+    failed += 1;
+  }
+}
+if (failed > 0) process.exit(1);
+console.log(`[web-e2e] Frontend React/ES module syntax OK (${files.length} files).`);
+'@
+$frontendSourceCheckScript | & $nodeCmd.Source - $RepoRoot
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "[web-e2e] Active frontend React/ES module syntax check failed."
+    exit $LASTEXITCODE
+}
+
 $jsFiles = [System.Collections.Generic.List[string]]@(
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\i18n.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\i18n-shell.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\i18n-workspace.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\i18n-settings.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\i18n-reader.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\sakuga-fx.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\sakuga-feedback.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\slider.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\button.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\toast.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\tabs.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\progress.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\components\sakuga-core.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\components\sakuga-button.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\components\sakuga-select.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\components\sakuga-toggle.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\components\sakuga-checkbox.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\components\sakuga-slider.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\components\sakuga-progress.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\components\sakuga-input.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\components\sakuga-toast.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\components\sakuga-tabs.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\components\demo.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\phase-translation.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\phase-voices.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\reader.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\player.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\app.js"),
-    (Join-Path $RepoRoot "src\story_audiobook\web\assets\omni-batch.js"),
+    (Join-Path $frontendDir "tailwind.config.cjs"),
+    (Join-Path $frontendScriptsDir "build.mjs"),
+    (Join-Path $frontendScriptsDir "build-theme.mjs"),
+    (Join-Path $frontendSrcDir "app\documentTemplate.mjs"),
+    (Join-Path $staticAssetsDir "studio-react.js"),
+    (Join-Path $staticAssetsDir "button.js"),
+    (Join-Path $staticAssetsDir "toast.js"),
+    (Join-Path $staticAssetsDir "tabs.js"),
+    (Join-Path $staticAssetsDir "progress.js"),
+    (Join-Path $staticAssetsDir "components\sakuga-core.js"),
+    (Join-Path $staticAssetsDir "components\sakuga-slider.js"),
     (Join-Path $RepoRoot "tests\e2e\cdp_harness.mjs"),
+    (Join-Path $RepoRoot "tests\e2e\studio_browser_unit_harness.mjs"),
     (Join-Path $RepoRoot "tests\e2e\sakuga_vfx_check.mjs"),
     (Join-Path $RepoRoot "tests\e2e\sakuga_components_check.mjs"),
     (Join-Path $RepoRoot "tests\e2e\sakuga_progress_check.mjs"),
@@ -169,8 +279,8 @@ $jsFiles = [System.Collections.Generic.List[string]]@(
     (Join-Path $RepoRoot "tests\e2e\multilingual_workflow_check.mjs"),
     (Join-Path $RepoRoot "tests\e2e\espeak_settings_check.mjs")
 )
-# Also include any additional web component scripts (e.g. sakuga-action.js, sakuga-choice-row.js)
-$componentsDir = Join-Path $RepoRoot "src\story_audiobook\web\assets\components"
+# Also include any additional web component scripts under static/components/
+$componentsDir = Join-Path $staticAssetsDir "components"
 if (Test-Path -LiteralPath $componentsDir -PathType Container) {
     foreach ($extraJs in (Get-ChildItem -LiteralPath $componentsDir -Filter "*.js" -File | Sort-Object Name)) {
         if (-not $jsFiles.Contains($extraJs.FullName)) {
@@ -178,7 +288,23 @@ if (Test-Path -LiteralPath $componentsDir -PathType Container) {
         }
     }
 }
-Write-Step "Checking JavaScript syntax ($($jsFiles.Count) files)..."
+# Also include any additional non-JSX frontend build/config scripts (.mjs/.cjs) under frontend/src and frontend/scripts
+foreach ($scanRoot in @($frontendSrcDir, $frontendScriptsDir)) {
+    foreach ($extraFrontendJs in (Get-ChildItem -LiteralPath $scanRoot -Recurse -File | Where-Object { $_.Extension -in @(".mjs", ".cjs") -and $_.FullName -notmatch '(^|[\\/])node_modules([\\/]|$)' } | Sort-Object FullName)) {
+        if (-not $jsFiles.Contains($extraFrontendJs.FullName)) {
+            $jsFiles.Add($extraFrontendJs.FullName)
+        }
+    }
+}
+$e2eDir = Join-Path $RepoRoot "tests\e2e"
+if (Test-Path -LiteralPath $e2eDir -PathType Container) {
+    foreach ($extraE2e in (Get-ChildItem -LiteralPath $e2eDir -Filter "*.mjs" -File | Sort-Object Name)) {
+        if (-not $jsFiles.Contains($extraE2e.FullName)) {
+            $jsFiles.Add($extraE2e.FullName)
+        }
+    }
+}
+Write-Step "Checking shipped bundle, Sakuga, build, and E2E JavaScript syntax ($($jsFiles.Count) files)..."
 foreach ($jsFile in $jsFiles) {
     if (-not (Test-Path -LiteralPath $jsFile -PathType Leaf)) {
         Fail-Prereq "Expected JavaScript file missing: $jsFile"
@@ -190,7 +316,7 @@ foreach ($jsFile in $jsFiles) {
     }
 }
 
-# 5. Prepare isolated env + temp JUnit report and run pytest from RepoRoot
+# 6. Prepare isolated env + temp JUnit report and run pytest from RepoRoot
 $junitXml = Join-Path ([IO.Path]::GetTempPath()) ("story-web-e2e-" + [Guid]::NewGuid().ToString("N") + ".xml")
 $prevRequireBrowser = $env:STORY_E2E_REQUIRE_BROWSER
 $prevChromeBin = $env:CHROME_BIN
@@ -212,6 +338,7 @@ $testTargets = @(
 if ($IncludeHttpRegression) {
     $testTargets += @(
         "tests/test_web.py",
+        "tests/test_web_fastapi_transport.py",
         "tests/test_web_studio.py",
         "tests/test_web_media_pinning.py",
         "tests/test_web_run_recovery.py",

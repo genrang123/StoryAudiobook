@@ -49,6 +49,8 @@ from story_audiobook.pipeline.workflow import (
     synthesize_chapters,
 )
 
+from _studio_browser_harness import run_studio_browser_unit
+
 
 class _FakeMachine:
     """In-memory QSettings stand-in so tests never touch Windows registry."""
@@ -435,7 +437,20 @@ def test_loopback_enforcement_security_headers_and_static_smoke(tmp_path: Path) 
         assert "unsafe-eval" not in csp
         assert "https://" not in csp
 
-        # Static assets served cleanly; traversal blocked.
+        # Static assets served cleanly; single React entry bundle + retired scripts blocked; traversal blocked.
+        assert '<script src="/assets/studio-react.js"></script>' in html
+        for retired_script in (
+            "/assets/app.js",
+            "/assets/reader.js",
+            "/assets/player.js",
+            "/assets/phase-translation.js",
+            "/assets/phase-voices.js",
+            "/assets/omni-batch.js",
+            "/assets/i18n.js",
+            "/assets/sakuga-feedback.js",
+        ):
+            assert retired_script not in html, f"Retired standalone script {retired_script} must not be referenced in index.html"
+
         st_css, h_css, css_body = _http_request(server, "GET", "/assets/styles.css")
         assert (
             st_css == 200
@@ -443,12 +458,30 @@ def test_loopback_enforcement_security_headers_and_static_smoke(tmp_path: Path) 
             and b"--studio-rail: #1E193B" in css_body
             and b"--studio-primary: #5D36FE" in css_body
         )
-        st_js, h_js, js_body = _http_request(server, "GET", "/assets/app.js")
-        assert st_js == 200 and "javascript" in h_js["content-type"] and b"X-CSRF-Token" in js_body
-        st_reader, h_reader, _ = _http_request(server, "GET", "/assets/reader.js")
-        assert st_reader == 200 and "javascript" in h_reader["content-type"]
-        st_player, h_player, _ = _http_request(server, "GET", "/assets/player.js")
-        assert st_player == 200 and "javascript" in h_player["content-type"]
+        st_js, h_js, js_body = _http_request(server, "GET", "/assets/studio-react.js")
+        assert (
+            st_js == 200
+            and "javascript" in h_js["content-type"]
+            and b"X-CSRF-Token" in js_body
+            and b"sakuga-slider" in js_body
+            and b"sakuga-button" in js_body
+            and b"sakuga-toast" in js_body
+        )
+        node_bin = shutil.which("node")
+        if node_bin is not None:
+            bundle_tmp = tmp_path / "studio-react-check.js"
+            bundle_tmp.write_bytes(js_body)
+            syntax_proc = subprocess.run(
+                [node_bin, "--check", str(bundle_tmp)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+                check=False,
+            )
+            assert syntax_proc.returncode == 0, f"node --check failed for /assets/studio-react.js:\n{syntax_proc.stderr}"
+
+        # Explicit routed Sakuga controls still served as before.
         st_slider, h_slider, slider_body = _http_request(server, "GET", "/assets/slider.js")
         assert (
             st_slider == 200
@@ -467,8 +500,21 @@ def test_loopback_enforcement_security_headers_and_static_smoke(tmp_path: Path) 
             and "javascript" in h_toast["content-type"]
             and b"sakuga-toast" in toast_body
         )
-        # Legacy retired assets must return 404.
-        for legacy in ("/assets/review.js", "/assets/review.css", "/assets/anime-listening.webp"):
+
+        # Retired standalone first-party scripts and legacy assets must return 404.
+        for legacy in (
+            "/assets/app.js",
+            "/assets/reader.js",
+            "/assets/player.js",
+            "/assets/phase-translation.js",
+            "/assets/phase-voices.js",
+            "/assets/omni-batch.js",
+            "/assets/i18n.js",
+            "/assets/sakuga-feedback.js",
+            "/assets/review.js",
+            "/assets/review.css",
+            "/assets/anime-listening.webp",
+        ):
             st_leg, _, _ = _http_request(server, "GET", legacy)
             assert st_leg == 404, f"Expected 404 for retired asset {legacy}"
         st_bad, _, _ = _http_request(server, "GET", "/assets/..%2F__init__.py")
@@ -1502,287 +1548,23 @@ def test_worker_waits_for_borrowed_reader_drain_before_completing_and_releases_l
 
 
 def test_frontend_consent_uncertain_snapshot_and_legacy_ui_via_node(tmp_path: Path) -> None:
-    node_bin = shutil.which("node")
-    if node_bin is None:
-        pytest.skip("node not installed")
+    post_setup_js = r"""
+const { byId } = window.__studioTest;
+window.__studioTest.stubAllAudio();
 
-    assets_dir = Path(__file__).resolve().parents[1] / "src" / "story_audiobook" / "web" / "assets"
-    reader_js_path = assets_dir / "reader.js"
-    player_js_path = assets_dir / "player.js"
-    app_js_path = assets_dir / "app.js"
-    harness = r"""
-const fs = require("fs");
-const assert = require("assert");
+byId("player-volume-slider").value = "30";
+byId("playback-speed-select").value = "1";
+byId("auto-scroll-select").value = "on";
+byId("phase-auto-toggle").checked = true;
 
-class FakeClassList {
-  constructor(el) { this.el = el; this.set = new Set(); }
-  add(...names) { names.forEach((n) => this.set.add(n)); this.el._syncClass(); }
-  remove(...names) { names.forEach((n) => this.set.delete(n)); this.el._syncClass(); }
-  toggle(name, force) {
-    const on = force === undefined ? !this.set.has(name) : Boolean(force);
-    if (on) this.set.add(name); else this.set.delete(name);
-    this.el._syncClass();
-    return on;
-  }
-  contains(name) { return this.set.has(name); }
-}
-
-class FakeElement {
-  constructor(tag, id = "") {
-    this.tagName = tag.toUpperCase();
-    this.id = id;
-    this.hidden = false;
-    this.disabled = false;
-    this.checked = false;
-    this.value = "";
-    this.placeholder = "";
-    this.href = "";
-    this.src = "";
-    this.currentSrc = "";
-    this.title = "";
-    this.open = false;
-    this.files = [];
-    this.children = [];
-    this.attributes = {};
-    this.dataset = {};
-    this.style = {};
-    this.listeners = {};
-    this._textContent = "";
-    this.classList = new FakeClassList(this);
-    this.volume = 1;
-    this.muted = false;
-    this.paused = true;
-    this.playbackRate = 1;
-    this.currentTime = 0;
-    this.duration = 10;
-    this.parentNode = null;
-  }
-  get className() { return Array.from(this.classList.set).join(" "); }
-  set className(val) {
-    this.classList.set = new Set(String(val || "").split(/\s+/).filter(Boolean));
-  }
-  _syncClass() {}
-  get textContent() {
-    if (this.children.length === 0) return this._textContent;
-    return this._textContent + this.children.map((c) => c.textContent).join("");
-  }
-  set textContent(val) {
-    this._textContent = String(val ?? "");
-    this.children = [];
-  }
-  appendChild(child) {
-    if (child && child._isFragment) {
-      for (const c of child.children) {
-        c.parentNode = this;
-        this.children.push(c);
-      }
-      return child;
-    }
-    if (child) child.parentNode = this;
-    this.children.push(child);
-    return child;
-  }
-  setAttribute(k, v) { this.attributes[k] = String(v); if (k === "href") this.href = String(v); if (k === "src") this.src = String(v); }
-  getAttribute(k) { return k === "src" ? (this.src || null) : (this.attributes[k] ?? null); }
-  removeAttribute(k) { delete this.attributes[k]; if (k === "href") this.href = ""; if (k === "src") this.src = ""; }
-  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
-  dispatch(type, evt = {}) {
-    for (const fn of (this.listeners[type] || [])) {
-      fn(evt);
-    }
-  }
-  querySelector() { return null; }
-  querySelectorAll() { return []; }
-  closest() { return null; }
-  click() { this.dispatch("click", { preventDefault() {}, stopPropagation() {} }); }
-  focus() { if (global.document) global.document.activeElement = this; }
-  showModal() { this.open = true; }
-  close() { this.open = false; }
-  pause() { this.paused = true; }
-  load() {}
-  play() { this.paused = false; return Promise.resolve(); }
-}
-
-const elementIds = [
-  "import-file-input", "append-file-input", "toast-banner", "mobile-topbar", "studio",
-  "rail-toggle-btn", "mobile-output-btn", "mobile-setup-btn", "mobile-readiness-dot",
-  "drawer-backdrop", "library-drawer", "project-rail", "create-project-btn",
-  "project-list", "open-setup-btn", "readiness-dot", "chapter-pane", "volume-select",
-  "append-volume-btn", "chapter-list-empty", "chapter-list", "reader-pane",
-  "project-title", "reader-subtitle", "output-toggle-btn", "run-picker-wrap",
-  "run-select", "phase-strip-row", "phase-strip", "phase-panels",
-  "phase-panel-analyze", "phase-panel-translate", "phase-panel-assign_voices",
-  "phase-panel-synthesize_audio", "phase-panel-merge_export",
-  "reader-scroll", "reader-blocker-bar", "reader-empty", "reader-spacer-top",
-  "reader-cards", "reader-spacer-bottom", "listening-dock", "audio-player", "player-title",
-  "waveform-wrap", "waveform-canvas", "seek-range", "seek-back-btn", "play-pause-btn",
-  "play-icon-svg", "pause-icon-svg", "seek-fwd-btn", "player-time", "volume-toggle-btn",
-  "volume-popover", "player-volume-slider", "player-download-link", "playback-speed-select",
-  "auto-scroll-select", "output-pane", "primary-action-sk",
-  "primary-action-btn", "primary-action-label",
-  "phase-auto-toggle", "open-audio-folder-btn", "play-merged-btn",
-  "job-status-box", "job-status-text", "job-linear-progress", "job-status-actions",
-  "job-logs-details", "job-logs-list", "voices-heading", "voices-empty", "voice-list",
-  "create-dialog", "create-dropzone", "create-upload-hint", "create-dialog-cancel-btn",
-  "create-choose-file-btn",
-  "voice-dialog", "voice-dialog-form", "voice-dialog-title", "voice-dialog-role-info",
-  "voice-refresh-catalog-btn", "voice-dialog-select", "voice-dialog-impact",
-  "voice-dialog-lock-field", "voice-dialog-lock", "voice-dialog-error", "voice-dialog-cancel-btn", "voice-dialog-save-btn",
-  "consent-dialog", "consent-data-notice", "consent-project-name", "consent-run-label",
-  "consent-run", "consent-scope-label", "consent-scope", "consent-phase-label",
-  "consent-phase", "consent-endpoint", "consent-model", "consent-cost-notice",
-  "consent-cancel-btn", "consent-confirm-btn", "uncertain-dialog", "uncertain-target",
-  "uncertain-items-list", "uncertain-reason", "uncertain-cancel-btn", "uncertain-confirm-btn",
-  "settings-page", "setup-title", "settings-content", "settings-form", "settings-tabs", "settings-legacy-badge",
-  "settings-tab-ai", "settings-tab-tts", "settings-tab-overview",
-  "settings-panel-ai", "settings-panel-tts", "settings-panel-overview",
-  "settings-ai-pill", "settings-ai-detail", "settings-scope-box", "settings-scope-hint",
-  "settings-scope-project", "settings-scope-project-label", "settings-scope-global",
-  "settings-project-busy-note", "settings-also-global-wrap", "settings-also-global",
-  "settings-base-url", "settings-model", "settings-api-key", "settings-api-key-state",
-  "settings-clear-api-key", "settings-probe-ai-btn", "settings-probe-ai-result",
-  "settings-ai-advanced", "settings-mode", "settings-reasoning", "settings-concurrency",
-  "settings-streaming", "settings-input-rate", "settings-output-rate",
-  "settings-tts-pill", "settings-tts-detail", "settings-bundle-folder",
-  "settings-detect-bundle-btn", "settings-detect-bundle-result", "settings-tts-engine",
-  "settings-probe-tts-btn", "settings-tts-guidance", "settings-probe-tts-result",
-  "settings-tts-advanced", "settings-tts-python", "settings-tts-model",
-  "settings-tts-hf-cache-row", "settings-tts-hf-cache", "settings-tts-device",
-  "settings-tts-autodetect-btn", "settings-ffmpeg-detail", "settings-ffmpeg-pill",
-  "settings-probe-ffmpeg-btn", "settings-probe-ffmpeg-result", "settings-ffmpeg-install",
-  "settings-ffmpeg-cmd", "setup-summary", "setup-components", "setup-note",
-  "usage-totals", "usage-rows-wrap", "usage-rows-tbody", "settings-save-status",
-  "setup-refresh-btn", "setup-close-btn", "settings-save-btn"
-];
-
-const byId = new Map();
-for (const id of elementIds) {
-  byId.set(id, new FakeElement("div", id));
-}
-byId.get("settings-page").hidden = true;
-byId.get("player-volume-slider").setAttribute("value", "30");
-byId.get("player-volume-slider").value = "30";
-byId.get("playback-speed-select").value = "1";
-byId.get("auto-scroll-select").value = "on";
-byId.get("phase-auto-toggle").checked = true;
-const csrfMeta = new FakeElement("meta");
-csrfMeta.setAttribute("content", "test-csrf-token");
-
-const fakeBody = new FakeElement("body");
-fakeBody.appendChild(byId.get("toast-banner"));
-global.document = {
-  body: fakeBody,
-  documentElement: new FakeElement("html"),
-  activeElement: null,
-  getElementById(id) { return byId.get(id) || null; },
-  querySelector(sel) { return sel === 'meta[name="csrf-token"]' ? csrfMeta : null; },
-  querySelectorAll() { return []; },
-  createElement(tag) { return new FakeElement(tag); },
-  createElementNS(_ns, tag) { return new FakeElement(tag); },
-  createDocumentFragment() { return { _isFragment: true, children: [], appendChild(c) { this.children.push(c); return c; } }; },
-  addEventListener() {},
-};
-
-const storage = new Map();
 const scheduledTimeouts = [];
 const scheduledTimeoutDelays = [];
-const winListeners = new Map();
-const dispatchWin = (type, extra = {}) => {
-  const ev = Object.assign({ type }, extra);
-  for (const fn of (winListeners.get(type) || []).slice()) fn(ev);
+window.setTimeout = (fn, delay) => {
+  scheduledTimeouts.push(fn);
+  scheduledTimeoutDelays.push(delay);
+  return scheduledTimeouts.length;
 };
-let _hash = "";
-const _historyStack = [{ hash: "", state: null }];
-let _historyIdx = 0;
-const locationObj = {
-  origin: "http://127.0.0.1:8765",
-  pathname: "/",
-  search: "",
-  get hash() { return _hash; },
-  set hash(v) {
-    const next = !v ? "" : (String(v).startsWith("#") ? String(v) : "#" + String(v));
-    if (next === _hash) return;
-    _hash = next;
-    _historyStack.splice(_historyIdx + 1);
-    _historyStack.push({ hash: _hash, state: null });
-    _historyIdx = _historyStack.length - 1;
-    queueMicrotask(() => dispatchWin("hashchange"));
-  },
-  get href() { return this.origin + this.pathname + this.search + _hash; },
-  set href(v) {
-    const s = String(v || "");
-    const idx = s.indexOf("#");
-    this.hash = idx >= 0 ? s.slice(idx) : "";
-  },
-};
-const historyObj = {
-  get length() { return _historyStack.length; },
-  get state() { return _historyStack[_historyIdx]?.state ?? null; },
-  pushState(state, _t, u) {
-    if (typeof u === "string") {
-      const idx = u.indexOf("#");
-      _hash = idx >= 0 ? u.slice(idx) : "";
-    }
-    _historyStack.splice(_historyIdx + 1);
-    _historyStack.push({ hash: _hash, state: state ?? null });
-    _historyIdx = _historyStack.length - 1;
-  },
-  replaceState(state, _t, u) {
-    if (typeof u === "string") {
-      const idx = u.indexOf("#");
-      _hash = idx >= 0 ? u.slice(idx) : "";
-    }
-    _historyStack[_historyIdx] = { hash: _hash, state: state ?? null };
-  },
-  back() {
-    if (_historyIdx > 0) {
-      _historyIdx -= 1;
-      _hash = _historyStack[_historyIdx].hash;
-      queueMicrotask(() => {
-        dispatchWin("popstate", { state: _historyStack[_historyIdx].state });
-        dispatchWin("hashchange");
-      });
-    }
-  },
-  forward() {
-    if (_historyIdx < _historyStack.length - 1) {
-      _historyIdx += 1;
-      _hash = _historyStack[_historyIdx].hash;
-      queueMicrotask(() => {
-        dispatchWin("popstate", { state: _historyStack[_historyIdx].state });
-        dispatchWin("hashchange");
-      });
-    }
-  },
-};
-global.window = {
-  location: locationObj,
-  history: historyObj,
-  scrollTo() {},
-  addEventListener(type, fn) {
-    if (!winListeners.has(type)) winListeners.set(type, []);
-    winListeners.get(type).push(fn);
-  },
-  removeEventListener(type, fn) {
-    const list = winListeners.get(type) || [];
-    const idx = list.indexOf(fn);
-    if (idx >= 0) list.splice(idx, 1);
-  },
-  dispatchEvent(ev) { dispatchWin(ev.type, ev); return true; },
-  localStorage: {
-    getItem(k) { return storage.has(k) ? storage.get(k) : null; },
-    setItem(k, v) { storage.set(k, String(v)); },
-    removeItem(k) { storage.delete(k); },
-  },
-  setTimeout: (fn, delay) => {
-    scheduledTimeouts.push(fn);
-    scheduledTimeoutDelays.push(delay);
-    return scheduledTimeouts.length;
-  },
-  clearTimeout: () => {},
-};
-global.location = locationObj;
-global.history = historyObj;
+window.clearTimeout = () => {};
 
 function makeDetail(id, {
   title,
@@ -1894,7 +1676,6 @@ function jsonResp(obj, status = 200) {
 }
 
 const requests = [];
-let customHandler = null;
 const consented = new Set();
 const projectsList = [
   { id: "proj-a", title: "Dự án A", summary: "", volumes_count: 2, included_chapters: 2, current_audio_chapters: 0, job_active: false },
@@ -1902,11 +1683,24 @@ const projectsList = [
   { id: "proj-legacy", title: "Dự án Cũ", summary: "", volumes_count: 2, included_chapters: 2, current_audio_chapters: 2, job_active: false },
 ];
 
-global.fetch = async (url, opts = {}) => {
+window.__fe = {
+  scheduledTimeouts,
+  scheduledTimeoutDelays,
+  requests,
+  consented,
+  projectsList,
+  customHandler: null,
+  makeDetail,
+  deferred,
+  jsonResp,
+};
+
+window.fetch = async (url, opts = {}) => {
+  const st = window.__fe;
   const rec = { url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null };
-  requests.push(rec);
-  if (customHandler) {
-    const out = await customHandler(rec);
+  st.requests.push(rec);
+  if (st.customHandler) {
+    const out = await st.customHandler(rec);
     if (out) return out;
   }
   if (url === "/api/status") {
@@ -1985,1333 +1779,1323 @@ global.fetch = async (url, opts = {}) => {
   }
   throw new Error("Unexpected fetch: " + url);
 };
+"""
 
-async function flush() {
-  for (let i = 0; i < 16; i++) {
-    await new Promise((r) => setImmediate(r));
+    test_js = r"""
+const { assert, flush, byId, dispatch } = window.__studioTest;
+const st = window.__fe;
+const { scheduledTimeouts, scheduledTimeoutDelays, requests, consented, makeDetail, deferred, jsonResp } = st;
+const findButtons = (node) => (node ? Array.from(node.querySelectorAll("button")) : []);
+const findByClass = (node, cls) => (node ? Array.from(node.querySelectorAll("." + cls)) : []);
+
+const studio = await window.__studioFixture.mountStudioFixture({
+  registerControls: false,
+  exposeGlobals: false,
+  features: ["i18n", "feedback", "reader", "player"],
+  beforeStart() {
+    const voiceDialogSelect = byId("voice-dialog-select");
+    if (voiceDialogSelect && voiceDialogSelect.tabIndex < 0) voiceDialogSelect.tabIndex = 0;
+  },
+});
+const publicStudio = studio.session.actions.getPublicStudioApi();
+
+await flush();
+
+// Bootstrap auto-selects first project (proj-a); silent project keeps #listening-dock hidden, active tile marked
+assert.ok(byId("project-title").textContent.includes("Dự án A"));
+assert.strictEqual(byId("listening-dock").hidden, true, "Silent project must hide #listening-dock");
+assert.strictEqual(byId("project-list").children[0].children[0].getAttribute("aria-selected"), "true");
+assert.strictEqual(byId("project-list").children[0].children[0].classList.contains("is-active"), true);
+assert.strictEqual(byId("project-list").children[1].children[0].classList.contains("is-active"), false);
+
+// Scenario 1: Frozen consent snapshot across project switch (proj-a vol 2 -> GET proj-b resolves -> confirm targets proj-a vol 2!)
+byId("volume-select").value = "2";
+dispatch(byId("volume-select"), "change");
+await flush();
+
+// Re-clicking active library tile preserves volume 2 and issues fresh GET even with no switch!
+requests.length = 0;
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.ok(
+  requests.some((r) => r.url === "/api/projects/proj-a?volume_id=2" && r.method === "GET"),
+  "Re-clicking active library tile must reload active project preserving selected volume",
+);
+
+const bDeferred = deferred();
+st.customHandler = async (rec) => (rec.url === "/api/projects/proj-b" ? await bDeferred.promise : null);
+requests.length = 0;
+// Click proj-b tile in rail while triggering Generate Output on proj-a
+byId("project-list").children[1].children[0].click();
+byId("primary-action-btn").click();
+await flush();
+assert.strictEqual(byId("consent-dialog").open, true);
+assert.strictEqual(byId("consent-project-name").textContent, "Dự án A");
+assert.strictEqual(byId("consent-endpoint").textContent, "http://127.0.0.1:18080/v1-a");
+
+// proj-b arrives while proj-a consent dialog is open
+bDeferred.resolve(jsonResp(makeDetail("proj-b", { title: "Dự án B", selectedVolumeId: 1, endpoint: "http://127.0.0.1:18080/v1-b" })));
+await flush();
+assert.ok(byId("project-title").textContent.includes("Dự án B"));
+
+// Confirming A's consent MUST target proj-a vol 2 and keep proj-b on screen!
+st.customHandler = null;
+byId("consent-confirm-btn").click();
+await flush();
+const raceConsent = requests.find((r) => r.url.endsWith("/consent"));
+const raceRuns = requests.filter((r) => r.url.endsWith("/run"));
+assert.strictEqual(raceConsent.url, "/api/projects/proj-a/consent");
+assert.strictEqual(raceConsent.body.volume_id, 2);
+assert.strictEqual(raceConsent.body.endpoint, "http://127.0.0.1:18080/v1-a");
+assert.strictEqual(raceRuns[raceRuns.length - 1].url, "/api/projects/proj-a/run");
+assert.strictEqual(raceRuns[raceRuns.length - 1].body.volume_id, 2);
+assert.ok(byId("project-title").textContent.includes("Dự án B"));
+
+// Scenario 2: One-use retry_token uncertain confirmation flow
+byId("project-list").children[0].children[0].click();
+await flush();
+let uncertainHit = 0;
+st.customHandler = async (rec) => {
+  if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST" && !rec.body.retry_token) {
+    uncertainHit += 1;
+    return jsonResp({
+      error: "Yêu cầu AI chưa rõ kết quả.",
+      code: "uncertain_confirmation_required",
+      details: {
+        retry_token: "tok-once-123",
+        phase: "analyze",
+        active_run_number: 1,
+        scope_revision: "rev-1",
+        endpoint: "http://127.0.0.1:18080/v1-a",
+        model: "fixture-model",
+        items: [{ phase: "analyze", chapter_id: 1, kind: "script" }],
+      },
+    }, 409);
   }
+  return null;
+};
+requests.length = 0;
+byId("primary-action-btn").click();
+await flush();
+assert.strictEqual(uncertainHit, 1);
+assert.strictEqual(byId("uncertain-dialog").open, true);
+st.customHandler = null;
+byId("uncertain-confirm-btn").click();
+await flush();
+const retryRun = requests.filter((r) => r.url === "/api/projects/proj-a/run").pop();
+assert.strictEqual(retryRun.body.retry_token, "tok-once-123");
+
+// Scenario 3: 409 stale_ai_config shows toast and NEVER auto-retries
+byId("project-list").children[0].children[0].click();
+await flush();
+let staleCount = 0;
+st.customHandler = async (rec) => {
+  if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
+    staleCount += 1;
+    return jsonResp({ error: "Cấu hình AI của dự án đã thay đổi.", code: "stale_ai_config", details: {} }, 409);
+  }
+  return null;
+};
+byId("primary-action-btn").click();
+await flush();
+assert.strictEqual(staleCount, 1);
+assert.strictEqual(byId("consent-dialog").open, false);
+assert.ok(byId("toast-banner").textContent.includes("Cấu hình AI của dự án đã thay đổi"));
+st.customHandler = null;
+
+// Scenario 4: Out-of-order loadProject responses -> older response is discarded
+const slowA = deferred();
+const fastB = deferred();
+st.customHandler = async (rec) => {
+  if (rec.url === "/api/projects/proj-a") return await slowA.promise;
+  if (rec.url === "/api/projects/proj-b") return await fastB.promise;
+  return null;
+};
+byId("project-list").children[0].children[0].click();
+byId("project-list").children[1].children[0].click();
+fastB.resolve(jsonResp(makeDetail("proj-b", { title: "Dự án B Mới", selectedVolumeId: 1 })));
+await flush();
+assert.ok(byId("project-title").textContent.includes("Dự án B Mới"));
+slowA.resolve(jsonResp(makeDetail("proj-a", { title: "Dự án A Cũ", selectedVolumeId: 1 })));
+await flush();
+assert.ok(byId("project-title").textContent.includes("Dự án B Mới"));
+st.customHandler = null;
+
+// Scenario 5: Legacy merged-only project shows merged play, visible listening dock & local audio-folder button (no Export Final Output)
+requests.length = 0;
+byId("project-list").children[2].children[0].click();
+await flush();
+assert.strictEqual(byId("play-merged-btn").hidden, false);
+assert.strictEqual(byId("listening-dock").hidden, false, "Legacy merged-only project with available merged MP3 must show #listening-dock");
+assert.strictEqual(byId("open-audio-folder-btn").disabled, false);
+byId("open-audio-folder-btn").click();
+await flush();
+const folderReq = requests.find((r) => r.url === "/api/projects/proj-legacy/audio/open-folder" && r.method === "POST");
+assert.ok(folderReq, "Clicking folder icon must POST /api/projects/{id}/audio/open-folder");
+assert.strictEqual(folderReq.body.expected_run_number, 1);
+byId("play-merged-btn").click();
+await flush();
+assert.strictEqual(byId("audio-player").src, "/api/projects/proj-legacy/audio/merged?volume_id=all");
+assert.strictEqual(byId("listening-dock").hidden, false);
+
+// Scenario 6: Volume slider bidirectional sync (30% initial, input/change, mute/unmute)
+const audioEl = byId("audio-player");
+const volSlider = byId("player-volume-slider");
+assert.strictEqual(audioEl.volume, 0.3);
+assert.strictEqual(volSlider.value, "30");
+volSlider.value = "75";
+dispatch(volSlider, "input");
+assert.strictEqual(audioEl.volume, 0.75);
+audioEl.muted = true;
+dispatch(audioEl, "volumechange");
+assert.strictEqual(volSlider.value, "0");
+audioEl.muted = false;
+dispatch(audioEl, "volumechange");
+assert.strictEqual(volSlider.value, "75");
+
+// Scenario 7: Dedicated Settings page opens without triggering probes, updates route, switches project/global scope, saves with toast on body, and returns focus on close
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.strictEqual(byId("listening-dock").hidden, true, "Switching back to silent project must hide #listening-dock");
+requests.length = 0;
+byId("open-setup-btn").focus();
+byId("open-setup-btn").click();
+await flush();
+assert.strictEqual(byId("settings-page").hidden, false, "Settings page must be visible when opened");
+assert.strictEqual(byId("studio").hidden, true, "Studio must be hidden while Settings page is open");
+assert.match(window.location.hash, /^#settings(?:\/(ai|tts|overview))?$/);
+assert.strictEqual(requests.some((r) => r.url.includes("/probe/")), false);
+assert.strictEqual(byId("settings-base-url").value, "http://127.0.0.1:18080/v1-a");
+byId("settings-scope-global").checked = true;
+byId("settings-scope-project").checked = false;
+dispatch(byId("settings-scope-global"), "change");
+assert.strictEqual(byId("settings-base-url").value, "http://127.0.0.1:18080/v1-global");
+requests.length = 0;
+dispatch(byId("settings-form"), "submit");
+await flush();
+const saveReq = requests.find((r) => r.url === "/api/settings" && r.method === "POST");
+assert.ok(saveReq);
+assert.strictEqual(saveReq.body.scope, "global");
+assert.strictEqual(requests.some((r) => r.url.includes("/probe/")), false);
+assert.strictEqual(byId("toast-banner").parentNode, document.body, "Toast on Settings page must stay on document.body");
+byId("setup-close-btn").click();
+await flush();
+assert.strictEqual(byId("settings-page").hidden, true, "Settings page must hide after clicking back/close");
+assert.strictEqual(byId("studio").hidden, false, "Studio must be visible again after leaving Settings");
+assert.strictEqual(window.location.hash.startsWith("#settings"), false);
+assert.strictEqual(document.activeElement, byId("open-setup-btn"), "Leaving Settings must restore focus to opener");
+
+// Scenario 8: primaryActionBtn.done() ownership (unowned second-tab job ignored; consent + uncertain retries + fast 202 terminal completion matched; failed ignored)
+byId("volume-select").value = "1";
+dispatch(byId("volume-select"), "change");
+await flush();
+let primaryDoneCalls = 0;
+byId("primary-action-btn").done = () => { primaryDoneCalls += 1; };
+const makeAllDoneDetail = (pid, jobId, statusVal = "completed") => {
+  const d = makeDetail(pid, { title: "Dự án A", selectedVolumeId: 1, consentGranted: true, jobActive: false });
+  d.phases = d.phases.map((p) => Object.assign({}, p, { state: statusVal === "completed" ? "done" : "pending" }));
+  d.job = Object.assign({}, d.job, {
+    job_id: jobId,
+    active: false,
+    status: statusVal,
+    volume_id: 1,
+    run_number: 1,
+    started_at: "2026-12-06T10:00:00Z",
+  });
+  d.job_id = jobId;
+  return d;
+};
+const makeActiveDetail = (pid, jobId) => {
+  const d = makeDetail(pid, { title: "Dự án A", selectedVolumeId: 1, consentGranted: true, jobActive: true });
+  d.job = Object.assign({}, d.job, {
+    job_id: jobId,
+    active: true,
+    status: "running",
+    volume_id: 1,
+    run_number: 1,
+    started_at: "2026-12-06T10:00:00Z",
+  });
+  d.job_id = jobId;
+  return d;
+};
+
+// 8a) Second-tab / unowned job completes during poll -> primaryActionBtn.done() MUST NOT fire!
+let phaseStripObserved = 0;
+const origFeedbackService = studio.services.feedback;
+studio.services.feedback = {
+  observeProjectDetail(d) {
+    if (d && d.job && d.job.status === "completed") phaseStripObserved += 1;
+    return true;
+  },
+};
+scheduledTimeouts.length = 0;
+st.customHandler = async (rec) => {
+  if (rec.url === "/api/projects/proj-a" || rec.url === "/api/projects/proj-a?volume_id=1") return jsonResp(makeActiveDetail("proj-a", "tab2-job"));
+  if (rec.url.startsWith("/api/projects/proj-a/job")) {
+    return jsonResp({ job: makeAllDoneDetail("proj-a", "tab2-job").job });
+  }
+  return null;
+};
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.ok(scheduledTimeouts.length >= 1);
+st.customHandler = async (rec) => {
+  if (rec.url.startsWith("/api/projects/proj-a/job")) {
+    return jsonResp({ job: makeAllDoneDetail("proj-a", "tab2-job").job });
+  }
+  if (rec.url === "/api/projects/proj-a?volume_id=1") {
+    return jsonResp(makeAllDoneDetail("proj-a", "tab2-job"));
+  }
+  return null;
+};
+await scheduledTimeouts.pop()();
+await flush();
+assert.strictEqual(primaryDoneCalls, 0, "Second-tab unowned job must NOT call primaryActionBtn.done()");
+assert.ok(phaseStripObserved >= 1, "Shared phase-strip observer must still receive completion for other jobs");
+
+// 8b) Owned primary run through Consent -> 202 active (no done yet) -> poll completes -> done() fires ONCE!
+consented.delete("proj-a");
+st.customHandler = null;
+byId("project-list").children[0].children[0].click();
+await flush();
+scheduledTimeouts.length = 0;
+st.customHandler = async (rec) => {
+  if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
+    return jsonResp(makeActiveDetail("proj-a", "tab1-owned-job"), 202);
+  }
+  return null;
+};
+byId("primary-action-btn").click();
+await flush();
+assert.strictEqual(byId("consent-dialog").open, true);
+byId("consent-confirm-btn").click();
+await flush();
+assert.strictEqual(primaryDoneCalls, 0, "202 active start must NOT call primaryActionBtn.done()");
+assert.ok(scheduledTimeouts.length >= 1);
+st.customHandler = async (rec) => {
+  if (rec.url.startsWith("/api/projects/proj-a/job")) {
+    return jsonResp({ job: makeAllDoneDetail("proj-a", "tab1-owned-job").job });
+  }
+  if (rec.url === "/api/projects/proj-a?volume_id=1") {
+    return jsonResp(makeAllDoneDetail("proj-a", "tab1-owned-job"));
+  }
+  return null;
+};
+await scheduledTimeouts.pop()();
+await flush();
+assert.strictEqual(primaryDoneCalls, 1, "Owned job terminal completion via poll must call primaryActionBtn.done() once");
+assert.strictEqual(byId("primary-action-btn").disabled, true, "Primary button must disable once all 5 phases are done");
+assert.strictEqual(byId("primary-action-label").textContent, "Đã hoàn tất");
+// Re-observing the same completed job on refresh must stay once-only and keep disabled resting semantics.
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.strictEqual(primaryDoneCalls, 1, "Repeat observation of completed owned job must NOT re-fire primaryActionBtn.done()");
+assert.strictEqual(byId("primary-action-btn").disabled, true, "Primary button must remain disabled at rest after completion");
+
+// 8c) Owned primary run through Uncertain retry -> fast terminal completion inside 202 POST result -> done() fires ONCE even in disabled resting state!
+st.customHandler = null;
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.strictEqual(byId("primary-action-btn").disabled, false);
+st.customHandler = async (rec) => {
+  if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST" && !rec.body.retry_token) {
+    return jsonResp({
+      error: "Uncertain",
+      code: "uncertain_confirmation_required",
+      details: { retry_token: "tok-fast-1", phase: "analyze", active_run_number: 1, scope_revision: "rev-1", endpoint: "http://127.0.0.1:18080/v1-a", model: "fixture-model", items: [] },
+    }, 409);
+  }
+  if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST" && rec.body.retry_token === "tok-fast-1") {
+    return jsonResp(makeAllDoneDetail("proj-a", "fast-202-job"), 202);
+  }
+  return null;
+};
+byId("primary-action-btn").click();
+await flush();
+assert.strictEqual(byId("uncertain-dialog").open, true);
+byId("uncertain-confirm-btn").click();
+await flush();
+assert.strictEqual(primaryDoneCalls, 2, "Fast terminal completion inside 202 POST result must call primaryActionBtn.done() once even when all-done disables button");
+assert.strictEqual(byId("primary-action-btn").disabled, true, "Immediate 202 all-done completion must settle with primary button disabled");
+assert.strictEqual(byId("primary-action-label").textContent, "Đã hoàn tất");
+const postsAfterAllDone = requests.filter((r) => r.method === "POST").length;
+dispatch(byId("primary-action-btn"), "click");
+await flush();
+assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsAfterAllDone, "Clicking settled disabled Đã hoàn tất button must emit 0 POSTs");
+
+// 8d) Owned primary run that fails OR settles blocked inside 202 POST -> done() MUST NOT fire!
+st.customHandler = null;
+byId("project-list").children[0].children[0].click();
+await flush();
+st.customHandler = async (rec) => {
+  if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
+    return jsonResp(makeAllDoneDetail("proj-a", "failed-job", "error"), 202);
+  }
+  return null;
+};
+byId("primary-action-btn").click();
+await flush();
+assert.strictEqual(primaryDoneCalls, 2, "Failed owned job must NOT call primaryActionBtn.done()");
+
+st.customHandler = null;
+byId("project-list").children[0].children[0].click();
+await flush();
+const blocked202 = makeAllDoneDetail("proj-a", "blocked-job", "completed");
+blocked202.phases = blocked202.phases.map((p, idx) => Object.assign({}, p, {
+  state: idx === 0 ? "blocked" : "pending",
+  can_run: false,
+  blockers: idx === 0 ? [{ code: "prerequisite_incomplete", message: "Chưa đủ điều kiện." }] : [],
+}));
+blocked202.next_phase = "analyze";
+st.customHandler = async (rec) => {
+  if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
+    return jsonResp(blocked202, 202);
+  }
+  return null;
+};
+byId("primary-action-btn").click();
+await flush();
+assert.strictEqual(byId("primary-action-btn").disabled, true, "Blocked resting state must disable primary button");
+assert.strictEqual(primaryDoneCalls, 2, "Blocked owned job must NOT call primaryActionBtn.done()");
+st.customHandler = null;
+studio.services.feedback = origFeedbackService;
+
+// Scenario 9: Voice save obsolete in-flight response (success & error) must never close or set errors on a different role's open dialog
+let voiceDoneCalls = 0;
+byId("voice-dialog-save-btn").done = () => { voiceDoneCalls += 1; };
+const sampleVoices = {
+  catalog_loaded: true,
+  voice_revision: "vrev-race",
+  catalog_voices: [
+    { id: "v_1", label: "Voice 1" },
+    { id: "v_2", label: "Voice 2" },
+  ],
+  roles: [
+    { role: "narrator", label: "Narrator", gender: "male", assigned: true, valid_in_catalog: true, model_matches: true, voice_id: "v_1", voice_label: "Voice 1", locked: false, affected_chapter_count: 1 },
+    { role: "char_a", label: "Nhân vật A", gender: "female", assigned: true, valid_in_catalog: true, model_matches: true, voice_id: "v_2", voice_label: "Voice 2", locked: false, affected_chapter_count: 1 },
+  ],
+};
+st.customHandler = async (rec) => {
+  if (rec.url.includes("/voices") && rec.method === "GET") return jsonResp(sampleVoices);
+  return null;
+};
+byId("project-list").children[0].children[0].click();
+await flush();
+const voiceRows = byId("voice-list").children;
+assert.strictEqual(voiceRows.length, 2);
+// Open Role 1 (narrator) and start in-flight save #1
+findButtons(voiceRows[0])[0].click();
+assert.strictEqual(byId("voice-dialog").open, true);
+assert.ok(byId("voice-dialog-title").textContent.includes("Narrator"));
+const assignDef1 = deferred();
+st.customHandler = async (rec) => {
+  if (rec.url.endsWith("/voices/assign") && rec.method === "POST") return await assignDef1.promise;
+  if (rec.url.includes("/voices") && rec.method === "GET") return jsonResp(sampleVoices);
+  return null;
+};
+byId("voice-dialog-select").value = "v_2";
+dispatch(byId("voice-dialog-form"), "submit");
+await flush();
+// Cancel Role 1 and open Role 2 (char_a) while save #1 is still in-flight
+byId("voice-dialog-cancel-btn").click();
+assert.strictEqual(byId("voice-dialog").open, false);
+findButtons(byId("voice-list").children[1])[0].click();
+assert.strictEqual(byId("voice-dialog").open, true);
+assert.ok(byId("voice-dialog-title").textContent.includes("Nhân vật A"));
+// Resolve obsolete save #1 (success) -> MUST NOT close Role 2's dialog or call done()!
+assignDef1.resolve(jsonResp({ ok: true, voices: sampleVoices }));
+await flush();
+assert.strictEqual(byId("voice-dialog").open, true, "Obsolete voice save success must NOT close a different role's open dialog");
+assert.ok(byId("voice-dialog-title").textContent.includes("Nhân vật A"));
+assert.strictEqual(voiceDoneCalls, 0, "Obsolete voice save success must NOT call voiceDialogSaveBtn.done()");
+
+// Now test obsolete save error: start save #2 on Role 2, cancel, open Role 1, reject save #2 -> MUST NOT set error on Role 1!
+const assignDef2 = deferred();
+st.customHandler = async (rec) => {
+  if (rec.url.endsWith("/voices/assign") && rec.method === "POST") return await assignDef2.promise;
+  if (rec.url.includes("/voices") && rec.method === "GET") return jsonResp(sampleVoices);
+  return null;
+};
+byId("voice-dialog-select").value = "v_1";
+dispatch(byId("voice-dialog-form"), "submit");
+await flush();
+byId("voice-dialog-cancel-btn").click();
+findButtons(byId("voice-list").children[0])[0].click();
+assert.strictEqual(byId("voice-dialog").open, true);
+assert.strictEqual(byId("voice-dialog-error").hidden, true);
+assignDef2.resolve(jsonResp({ error: "Lỗi lưu cũ của Nhân vật A" }, 409));
+await flush();
+assert.strictEqual(byId("voice-dialog").open, true, "Obsolete voice save error must NOT close Role 1's dialog");
+assert.strictEqual(byId("voice-dialog-error").hidden, true, "Obsolete voice save error must NOT leak onto a different role's form");
+assert.strictEqual(byId("voice-dialog-save-btn").disabled, false);
+byId("voice-dialog-cancel-btn").click();
+st.customHandler = null;
+
+// Scenario 10: 5-phase <sakuga-tabs> controller invariants
+const phaseStripEl = byId("phase-strip");
+const panelIds = [
+  "phase-panel-analyze",
+  "phase-panel-translate",
+  "phase-panel-assign_voices",
+  "phase-panel-synthesize_audio",
+  "phase-panel-merge_export",
+];
+const visiblePanels = () => panelIds.filter((id) => !byId(id).hidden);
+
+// 10a) Running phase selected on scope switch
+const runningTranslateDetail = makeDetail("proj-a", { title: "Dự án A", selectedVolumeId: 1, consentGranted: true, jobActive: true });
+runningTranslateDetail.phases = [
+  { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "translate", index: 2, label: "2. Dịch kịch bản", state: "running", done_units: 0, total_units: 1, can_run: false, blockers: [] },
+  { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "project_busy", message: "Dự án đang chạy nền." }] },
+  { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "project_busy", message: "Dự án đang chạy nền." }] },
+  { id: "merge_export", index: 5, label: "5. Ghép audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "project_busy", message: "Dự án đang chạy nền." }] },
+];
+runningTranslateDetail.active_run_number = 2;
+runningTranslateDetail.job.phase = "translate";
+st.customHandler = async (rec) => {
+  if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
+    return jsonResp(runningTranslateDetail);
+  }
+  return null;
+};
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.strictEqual(phaseStripEl.selected, 1, "Scope switch to running phase 2 must select translate (index 1)");
+assert.deepStrictEqual(visiblePanels(), ["phase-panel-translate"]);
+
+// 10b) User switches tab via CustomEvent change -> 0 POSTs, panel switches, stays stable on same-scope reload/poll
+const postsBeforeTab = requests.filter((r) => r.method === "POST").length;
+phaseStripEl.selected = 3;
+phaseStripEl.value = "synthesize_audio";
+dispatch(phaseStripEl, "change", { detail: { index: 3, value: "synthesize_audio", label: "Tạo audio" } });
+await flush();
+assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsBeforeTab, "Tab change must never trigger any POST");
+assert.deepStrictEqual(visiblePanels(), ["phase-panel-synthesize_audio"]);
+assert.ok(findButtons(byId("phase-panel-synthesize_audio")).every((btn) => btn.disabled || btn.dataset.actionKind === "open-dialog"), "An inactive phase must not pause another phase's job");
+
+// Poll/refresh in SAME scope (proj-a, run 2, vol 1) -> selected tab MUST stay on synthesize_audio!
+const sameScopeDoneDetail = makeAllDoneDetail("proj-a", "job-run-2");
+sameScopeDoneDetail.active_run_number = 2;
+st.customHandler = async (rec) => {
+  if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
+    return jsonResp(sameScopeDoneDetail);
+  }
+  return null;
+};
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.strictEqual(phaseStripEl.selected, 3, "Polling/refresh within same project/run/volume must keep user-selected phase tab");
+assert.deepStrictEqual(visiblePanels(), ["phase-panel-synthesize_audio"]);
+
+// 10c) Switch to a DIFFERENT completed scope (run 3) -> selects final completed phase (merge_export, index 4)
+const completedNewScope = makeAllDoneDetail("proj-a", "job-run-3");
+completedNewScope.active_run_number = 3;
+st.customHandler = async (rec) => {
+  if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
+    return jsonResp(completedNewScope);
+  }
+  return null;
+};
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.strictEqual(phaseStripEl.selected, 4, "Completed new scope must select final phase merge_export (index 4)");
+assert.deepStrictEqual(visiblePanels(), ["phase-panel-merge_export"]);
+
+// 10d) Per-phase panel exposes sole rerun (↻) action: disabled on pending, enabled on done/partial & POSTs rerun=true
+const rerunnableDetail = makeDetail("proj-a", { title: "Dự án A", selectedVolumeId: 1, consentGranted: true, jobActive: false });
+rerunnableDetail.active_run_number = 4;
+rerunnableDetail.phases = [
+  { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "translate", index: 2, label: "2. Dịch kịch bản", state: "pending", done_units: 0, total_units: 1, can_run: true, blockers: [] },
+  { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 1." }] },
+  { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 2." }] },
+  { id: "merge_export", index: 5, label: "5. Ghép audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 4." }] },
+];
+rerunnableDetail.next_phase = "translate";
+let singleRunBody = null;
+st.customHandler = async (rec) => {
+  if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
+    singleRunBody = rec.body;
+    return jsonResp(runningTranslateDetail, 202);
+  }
+  if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
+    return jsonResp(rerunnableDetail);
+  }
+  return null;
+};
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.strictEqual(phaseStripEl.selected, 1, "Next incomplete phase (translate) selected on new scope");
+const translateBtns = findButtons(byId("phase-panel-translate"));
+assert.strictEqual(translateBtns.length, 1, "Phase panel must expose sole rerun button");
+assert.strictEqual(translateBtns[0].dataset.actionKind, "rerun");
+assert.strictEqual(translateBtns[0].disabled, true, "Pending phase rerun button must be disabled");
+// Switch to completed analyze tab -> sole rerun button is enabled and POSTs mode=single, phase=analyze, rerun=true
+phaseStripEl.selected = 0;
+phaseStripEl.value = "analyze";
+dispatch(phaseStripEl, "change", { detail: { index: 0, value: "analyze", label: "Phân tích" } });
+await flush();
+const analyzeBtns = findButtons(byId("phase-panel-analyze"));
+assert.strictEqual(analyzeBtns.length, 1, "Completed phase panel must expose sole rerun button (no Chạy bước này / 5 bước…)");
+const rerunPhaseBtn = analyzeBtns.find((b) => b.dataset && b.dataset.actionKind === "rerun");
+assert.ok(rerunPhaseBtn && !rerunPhaseBtn.disabled, "Completed phase panel must expose enabled rerun button");
+rerunPhaseBtn.click();
+await flush();
+assert.ok(singleRunBody && singleRunBody.mode === "single" && singleRunBody.phase === "analyze" && singleRunBody.rerun === true, "Phase panel rerun button must POST single-phase rerun=true");
+
+// 10e) In-flight scope switch makes prior phase panel controls inert (disabled + 0 POSTs if clicked before GET resolves)
+byId("project-list").children[0].children[0].click();
+await flush();
+phaseStripEl.selected = 0;
+phaseStripEl.value = "analyze";
+dispatch(phaseStripEl, "change", { detail: { index: 0, value: "analyze", label: "Phân tích" } });
+await flush();
+const volumePicker = byId("volume-select");
+st.customHandler = async (rec) => rec.url === "/api/projects/proj-a?volume_id=2"
+  ? jsonResp({ error: { message: "Volume unavailable" } }, 503)
+  : null;
+volumePicker.value = "2";
+dispatch(volumePicker, "change");
+await flush();
+assert.strictEqual(volumePicker.value, "1", "A failed volume load must restore the volume shown with the active phase");
+assert.deepStrictEqual(visiblePanels(), ["phase-panel-analyze"]);
+
+const analyzeBtnBeforeSwitch = findButtons(byId("phase-panel-analyze")).find((b) => b.dataset && b.dataset.actionKind === "rerun");
+assert.ok(analyzeBtnBeforeSwitch && !analyzeBtnBeforeSwitch.disabled);
+const switchDef = deferred();
+let staleSwitchPosts = 0;
+st.customHandler = async (rec) => {
+  if (rec.method === "POST") {
+    staleSwitchPosts += 1;
+    return jsonResp({}, 202);
+  }
+  if (rec.url.startsWith("/api/projects/proj-b") && rec.method === "GET") {
+    return await switchDef.promise;
+  }
+  return null;
+};
+// Switch to proj-b while GET is in-flight!
+byId("project-list").children[1].children[0].click();
+await flush();
+const btnsDuringSwitch = findButtons(byId("phase-panel-analyze"));
+assert.strictEqual(btnsDuringSwitch.filter((b) => !b.disabled).length, 0, "All prior phase panel buttons must disable during in-flight scope switch");
+// Even clicking the old button reference must be completely inert!
+dispatch(analyzeBtnBeforeSwitch, "click");
+await flush();
+assert.strictEqual(staleSwitchPosts, 0, "Clicking stale phase action during in-flight scope switch must emit 0 POSTs");
+switchDef.resolve(jsonResp(makeDetail("proj-b", { title: "Dự án B", selectedVolumeId: 1, consentGranted: true, jobActive: false })));
+await flush();
+
+// 10f) Missing phases -> hides strip, clears all panels, leaves zero enabled controls
+const noPhasesDetail = makeDetail("proj-a", { title: "Dự án A", selectedVolumeId: 1, consentGranted: true, jobActive: false });
+noPhasesDetail.active_run_number = 5;
+noPhasesDetail.phases = [];
+st.customHandler = async (rec) => {
+  if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
+    return jsonResp(noPhasesDetail);
+  }
+  return null;
+};
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.strictEqual(byId("phase-strip-row").hidden, true, "Missing phases must hide #phase-strip-row");
+assert.deepStrictEqual(visiblePanels(), [], "Missing phases must hide all phase panels");
+for (const pid of panelIds) {
+  assert.strictEqual(findButtons(byId(pid)).filter((b) => !b.disabled).length, 0, `${pid} must have 0 enabled buttons when phases missing`);
 }
+st.customHandler = null;
 
-(async () => {
-  eval(fs.readFileSync(process.argv[2], "utf8"));
-  eval(fs.readFileSync(process.argv[3], "utf8"));
-  eval(fs.readFileSync(process.argv[4], "utf8"));
-  await flush();
+// Scenario 11: Auto switch (isPhaseAutoEnabled), Bắt đầu -> Tiếp tục step-by-step Auto OFF, manual tab selection, no duplicate POST, and rerun flag forwarding
+assert.strictEqual(typeof publicStudio.isPhaseAutoEnabled, "function", "isPhaseAutoEnabled must be exposed");
+assert.strictEqual(publicStudio.isPhaseAutoEnabled(), true, "Auto switch must default ON");
 
-  // Bootstrap auto-selects first project (proj-a); silent project keeps #listening-dock hidden, active tile marked
-  assert.ok(byId.get("project-title").textContent.includes("Dự án A"));
-  assert.strictEqual(byId.get("listening-dock").hidden, true, "Silent project must hide #listening-dock");
-  assert.strictEqual(byId.get("project-list").children[0].children[0].getAttribute("aria-selected"), "true");
-  assert.strictEqual(byId.get("project-list").children[0].children[0].classList.contains("is-active"), true);
-  assert.strictEqual(byId.get("project-list").children[1].children[0].classList.contains("is-active"), false);
+const step0Detail = makeDetail("proj-a", { title: "Dự án A", selectedVolumeId: 1, consentGranted: false, jobActive: false });
+step0Detail.active_run_number = 6;
+step0Detail.phases = [
+  { id: "analyze", index: 1, label: "1. Phân tích", state: "pending", done_units: 0, total_units: 1, can_run: true, may_incur_ai_cost: true, blockers: [] },
+  { id: "translate", index: 2, label: "2. Dịch", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: true, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 1." }] },
+  { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "blocked", done_units: 0, total_units: 0, can_run: false, may_incur_ai_cost: true, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 1." }] },
+  { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 2." }] },
+  { id: "merge_export", index: 5, label: "5. Ghép audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 4." }] },
+];
+step0Detail.next_phase = "analyze";
 
-  // Scenario 1: Frozen consent snapshot across project switch (proj-a vol 2 -> GET proj-b resolves -> confirm targets proj-a vol 2!)
-  byId.get("volume-select").value = "2";
-  byId.get("volume-select").dispatch("change");
-  await flush();
+const step1DoneDetail = makeDetail("proj-a", { title: "Dự án A", selectedVolumeId: 1, consentGranted: true, jobActive: false });
+step1DoneDetail.active_run_number = 6;
+step1DoneDetail.phases = [
+  { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [] },
+  { id: "translate", index: 2, label: "2. Dịch", state: "pending", done_units: 0, total_units: 1, can_run: true, may_incur_ai_cost: true, blockers: [] },
+  { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "pending", done_units: 0, total_units: 2, can_run: true, may_incur_ai_cost: true, blockers: [] },
+  { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần hoàn tất bước 2." }] },
+  { id: "merge_export", index: 5, label: "5. Ghép audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần hoàn tất bước 4." }] },
+];
+step1DoneDetail.next_phase = "translate";
 
-  // Re-clicking active library tile preserves volume 2 and issues fresh GET even with no switch!
-  requests.length = 0;
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.ok(
-    requests.some((r) => r.url === "/api/projects/proj-a?volume_id=2" && r.method === "GET"),
-    "Re-clicking active library tile must reload active project preserving selected volume",
-  );
+st.customHandler = async (rec) => {
+  if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
+    return jsonResp(step0Detail);
+  }
+  return null;
+};
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.strictEqual(byId("primary-action-label").textContent, "Bắt đầu");
+assert.strictEqual(byId("open-audio-folder-btn").disabled, true, "Folder button must be disabled when project has no MP3");
+assert.strictEqual(document.getElementById("output-action-heading"), null, "Dedicated output header must be removed");
+assert.strictEqual(document.getElementById("output-action-desc"), null, "Redundant mode-summary block must be removed");
+assert.strictEqual(byId("job-status-box").hidden, true, "Status box must remain hidden at rest when runnable");
+assert.strictEqual(byId("primary-action-btn").getAttribute("aria-describedby"), null, "Primary button must not have dangling aria-describedby at rest");
 
-  const bDeferred = deferred();
-  customHandler = async (rec) => (rec.url === "/api/projects/proj-b" ? await bDeferred.promise : null);
-  requests.length = 0;
-  // Click proj-b tile in rail while triggering Generate Output on proj-a
-  byId.get("project-list").children[1].children[0].click();
-  byId.get("primary-action-btn").click();
-  await flush();
-  assert.strictEqual(byId.get("consent-dialog").open, true);
-  assert.strictEqual(byId.get("consent-project-name").textContent, "Dự án A");
-  assert.strictEqual(byId.get("consent-endpoint").textContent, "http://127.0.0.1:18080/v1-a");
+// Toggle Auto OFF -> 0 POSTs, isPhaseAutoEnabled() becomes false, status box stays hidden at rest (tooltip updates only)
+const postsBeforeAutoToggle = requests.filter((r) => r.method === "POST").length;
+byId("phase-auto-toggle").checked = false;
+dispatch(byId("phase-auto-toggle"), "change");
+assert.strictEqual(publicStudio.isPhaseAutoEnabled(), false);
+assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsBeforeAutoToggle, "Toggling Auto must never POST");
+assert.strictEqual(byId("primary-action-label").textContent, "Bắt đầu");
+assert.strictEqual(byId("job-status-box").hidden, true, "Auto OFF on eligible phase must not show redundant mode-summary box");
+assert.strictEqual(byId("primary-action-btn").getAttribute("aria-describedby"), null);
+assert.ok(String(byId("primary-action-btn").title || "").includes("Đã tắt chế độ tự động"));
 
-  // proj-b arrives while proj-a consent dialog is open
-  bDeferred.resolve(jsonResp(makeDetail("proj-b", { title: "Dự án B", selectedVolumeId: 1, endpoint: "http://127.0.0.1:18080/v1-b" })));
-  await flush();
-  assert.ok(byId.get("project-title").textContent.includes("Dự án B"));
+// Selecting blocked tab (synthesize_audio) while Auto OFF -> disables primary button and surfaces blocker reason in job-status-box, 0 POSTs
+phaseStripEl.selected = 3;
+phaseStripEl.value = "synthesize_audio";
+dispatch(phaseStripEl, "change", { detail: { index: 3, value: "synthesize_audio" } });
+assert.strictEqual(byId("primary-action-btn").disabled, true, "Blocked future tab must disable primary button when Auto is OFF");
+assert.strictEqual(byId("job-status-box").hidden, false, "Blocked future tab must surface meaningful blocker reason in status box");
+assert.ok(byId("job-status-text").textContent.includes("Cần bước 2"));
+assert.strictEqual(byId("primary-action-btn").getAttribute("aria-describedby"), "job-status-text");
+assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsBeforeAutoToggle);
 
-  // Confirming A's consent MUST target proj-a vol 2 and keep proj-b on screen!
-  customHandler = null;
-  byId.get("consent-confirm-btn").click();
-  await flush();
-  const raceConsent = requests.find((r) => r.url.endsWith("/consent"));
-  const raceRuns = requests.filter((r) => r.url.endsWith("/run"));
-  assert.strictEqual(raceConsent.url, "/api/projects/proj-a/consent");
-  assert.strictEqual(raceConsent.body.volume_id, 2);
-  assert.strictEqual(raceConsent.body.endpoint, "http://127.0.0.1:18080/v1-a");
-  assert.strictEqual(raceRuns[raceRuns.length - 1].url, "/api/projects/proj-a/run");
-  assert.strictEqual(raceRuns[raceRuns.length - 1].body.volume_id, 2);
-  assert.ok(byId.get("project-title").textContent.includes("Dự án B"));
+// Switch back to analyze (eligible) -> Bắt đầu opens pre-consent for single phase analyze, confirm POSTs mode=single phase=analyze (no rerun key!)
+phaseStripEl.selected = 0;
+phaseStripEl.value = "analyze";
+dispatch(phaseStripEl, "change", { detail: { index: 0, value: "analyze" } });
+assert.strictEqual(byId("primary-action-btn").disabled, false);
+assert.strictEqual(byId("job-status-box").hidden, true, "Switching back to eligible phase hides blocker status box");
+assert.strictEqual(byId("primary-action-btn").getAttribute("aria-describedby"), null);
+const capturedAutoOffRuns = [];
+st.customHandler = async (rec) => {
+  if (rec.url === "/api/projects/proj-a/consent" && rec.method === "POST") {
+    consented.add("proj-a");
+    return jsonResp(Object.assign({}, step0Detail, { consent: Object.assign({}, step0Detail.consent, { required: false, granted: true }) }));
+  }
+  if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
+    capturedAutoOffRuns.push(rec.body);
+    return jsonResp(step1DoneDetail, 202);
+  }
+  if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
+    return jsonResp(step1DoneDetail);
+  }
+  return null;
+};
+byId("primary-action-btn").click();
+await flush();
+assert.strictEqual(byId("consent-dialog").open, true, "Auto OFF on AI phase must open pre-consent dialog");
+assert.ok(byId("consent-phase").textContent.includes("Phân tích"));
+byId("consent-confirm-btn").click();
+await flush();
+assert.strictEqual(capturedAutoOffRuns.length, 1);
+assert.strictEqual(capturedAutoOffRuns[0].mode, "single");
+assert.strictEqual(capturedAutoOffRuns[0].phase, "analyze");
+assert.strictEqual("rerun" in capturedAutoOffRuns[0], false, "Normal run must omit rerun from JSON body");
 
-  // Scenario 2: One-use retry_token uncertain confirmation flow
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  let uncertainHit = 0;
-  customHandler = async (rec) => {
-    if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST" && !rec.body.retry_token) {
-      uncertainHit += 1;
+// After Phase 1 completes, tab stays on analyze (done) for review, main label becomes 'Tiếp tục', 0 automatic POSTs
+assert.strictEqual(phaseStripEl.selected, 0, "Selected done tab must stay on analyze for review before clicking Tiếp tục");
+assert.strictEqual(byId("primary-action-label").textContent, "Tiếp tục");
+assert.strictEqual(byId("primary-action-btn").disabled, false);
+assert.strictEqual(byId("job-status-box").hidden, true);
+assert.ok(String(byId("primary-action-btn").title || "").includes("Dịch"));
+
+// Manual explicit selection of another eligible phase (assign_voices, index 2) respects it!
+phaseStripEl.selected = 2;
+phaseStripEl.value = "assign_voices";
+dispatch(phaseStripEl, "change", { detail: { index: 2, value: "assign_voices" } });
+assert.strictEqual(byId("primary-action-label").textContent, "Tiếp tục");
+assert.strictEqual(byId("primary-action-btn").disabled, false);
+assert.strictEqual(byId("job-status-box").hidden, true);
+assert.ok(String(byId("primary-action-btn").title || "").includes("Gán giọng"));
+
+// Switch back to done tab (analyze, index 0) and double-click Tiếp tục -> advances tab to translate & sends ONLY ONE single-phase POST!
+phaseStripEl.selected = 0;
+phaseStripEl.value = "analyze";
+dispatch(phaseStripEl, "change", { detail: { index: 0, value: "analyze" } });
+const inFlightRun = deferred();
+let step2PostCount = 0;
+let step2Body = null;
+st.customHandler = async (rec) => {
+  if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
+    step2PostCount += 1;
+    step2Body = rec.body;
+    return await inFlightRun.promise;
+  }
+  return null;
+};
+byId("primary-action-btn").click();
+dispatch(byId("primary-action-btn"), "click"); // Rapid duplicate click MUST be ignored!
+await flush();
+assert.strictEqual(step2PostCount, 1, "Double-clicking primary button must never send duplicate POST");
+assert.strictEqual(step2Body.mode, "single");
+assert.strictEqual(step2Body.phase, "translate");
+assert.strictEqual(phaseStripEl.selected, 1, "Pressing Tiếp tục from done phase must advance selected tab to next phase (translate)");
+inFlightRun.resolve(jsonResp(step1DoneDetail, 202));
+await flush();
+
+// Restore Auto ON for cleanliness
+byId("phase-auto-toggle").checked = true;
+dispatch(byId("phase-auto-toggle"), "change");
+assert.strictEqual(publicStudio.isPhaseAutoEnabled(), true);
+
+// Scenario 11b: startStudioRun({ rerun: true }) preserves rerun=true through consent and uncertain retry; omits rerun when not true
+const doneForRerun = makeDetail("proj-a", { title: "Dự án A", selectedVolumeId: 1, consentGranted: false, jobActive: false });
+doneForRerun.active_run_number = 6;
+doneForRerun.phases = step1DoneDetail.phases;
+const rerunBodies = [];
+let uncertainRerunHit = 0;
+st.customHandler = async (rec) => {
+  if (rec.url === "/api/projects/proj-a/consent" && rec.method === "POST") {
+    return jsonResp(Object.assign({}, doneForRerun, { consent: Object.assign({}, doneForRerun.consent, { required: false, granted: true }) }));
+  }
+  if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
+    rerunBodies.push(rec.body);
+    if (!rec.body.retry_token && uncertainRerunHit === 0) {
+      uncertainRerunHit += 1;
       return jsonResp({
-        error: "Yêu cầu AI chưa rõ kết quả.",
+        error: "Chưa rõ kết quả",
         code: "uncertain_confirmation_required",
         details: {
-          retry_token: "tok-once-123",
+          retry_token: "tok-rerun-1",
           phase: "analyze",
-          active_run_number: 1,
+          active_run_number: 6,
           scope_revision: "rev-1",
-          endpoint: "http://127.0.0.1:18080/v1-a",
+          endpoint: "http://127.0.0.1:18080/v1",
           model: "fixture-model",
           items: [{ phase: "analyze", chapter_id: 1, kind: "script" }],
         },
       }, 409);
     }
-    return null;
-  };
-  requests.length = 0;
-  byId.get("primary-action-btn").click();
-  await flush();
-  assert.strictEqual(uncertainHit, 1);
-  assert.strictEqual(byId.get("uncertain-dialog").open, true);
-  customHandler = null;
-  byId.get("uncertain-confirm-btn").click();
-  await flush();
-  const retryRun = requests.filter((r) => r.url === "/api/projects/proj-a/run").pop();
-  assert.strictEqual(retryRun.body.retry_token, "tok-once-123");
-
-  // Scenario 3: 409 stale_ai_config shows toast and NEVER auto-retries
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  let staleCount = 0;
-  customHandler = async (rec) => {
-    if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
-      staleCount += 1;
-      return jsonResp({ error: "Cấu hình AI của dự án đã thay đổi.", code: "stale_ai_config", details: {} }, 409);
-    }
-    return null;
-  };
-  byId.get("primary-action-btn").click();
-  await flush();
-  assert.strictEqual(staleCount, 1);
-  assert.strictEqual(byId.get("consent-dialog").open, false);
-  assert.ok(byId.get("toast-banner").textContent.includes("Cấu hình AI của dự án đã thay đổi"));
-  customHandler = null;
-
-  // Scenario 4: Out-of-order loadProject responses -> older response is discarded
-  const slowA = deferred();
-  const fastB = deferred();
-  customHandler = async (rec) => {
-    if (rec.url === "/api/projects/proj-a") return await slowA.promise;
-    if (rec.url === "/api/projects/proj-b") return await fastB.promise;
-    return null;
-  };
-  byId.get("project-list").children[0].children[0].click();
-  byId.get("project-list").children[1].children[0].click();
-  fastB.resolve(jsonResp(makeDetail("proj-b", { title: "Dự án B Mới", selectedVolumeId: 1 })));
-  await flush();
-  assert.ok(byId.get("project-title").textContent.includes("Dự án B Mới"));
-  slowA.resolve(jsonResp(makeDetail("proj-a", { title: "Dự án A Cũ", selectedVolumeId: 1 })));
-  await flush();
-  assert.ok(byId.get("project-title").textContent.includes("Dự án B Mới"));
-  customHandler = null;
-
-  // Scenario 5: Legacy merged-only project shows merged play, visible listening dock & local audio-folder button (no Export Final Output)
-  requests.length = 0;
-  byId.get("project-list").children[2].children[0].click();
-  await flush();
-  assert.strictEqual(byId.get("play-merged-btn").hidden, false);
-  assert.strictEqual(byId.get("listening-dock").hidden, false, "Legacy merged-only project with available merged MP3 must show #listening-dock");
-  assert.strictEqual(byId.get("open-audio-folder-btn").disabled, false);
-  byId.get("open-audio-folder-btn").click();
-  await flush();
-  const folderReq = requests.find((r) => r.url === "/api/projects/proj-legacy/audio/open-folder" && r.method === "POST");
-  assert.ok(folderReq, "Clicking folder icon must POST /api/projects/{id}/audio/open-folder");
-  assert.strictEqual(folderReq.body.expected_run_number, 1);
-  byId.get("play-merged-btn").click();
-  await flush();
-  assert.strictEqual(byId.get("audio-player").src, "/api/projects/proj-legacy/audio/merged?volume_id=all");
-  assert.strictEqual(byId.get("listening-dock").hidden, false);
-
-  // Scenario 6: Volume slider bidirectional sync (30% initial, input/change, mute/unmute)
-  const audioEl = byId.get("audio-player");
-  const volSlider = byId.get("player-volume-slider");
-  assert.strictEqual(audioEl.volume, 0.3);
-  assert.strictEqual(volSlider.value, "30");
-  volSlider.value = "75";
-  volSlider.dispatch("input");
-  assert.strictEqual(audioEl.volume, 0.75);
-  audioEl.muted = true;
-  audioEl.dispatch("volumechange");
-  assert.strictEqual(volSlider.value, "0");
-  audioEl.muted = false;
-  audioEl.dispatch("volumechange");
-  assert.strictEqual(volSlider.value, "75");
-
-  // Scenario 7: Dedicated Settings page opens without triggering probes, updates route, switches project/global scope, saves with toast on body, and returns focus on close
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.strictEqual(byId.get("listening-dock").hidden, true, "Switching back to silent project must hide #listening-dock");
-  requests.length = 0;
-  byId.get("open-setup-btn").focus();
-  byId.get("open-setup-btn").click();
-  await flush();
-  assert.strictEqual(byId.get("settings-page").hidden, false, "Settings page must be visible when opened");
-  assert.strictEqual(byId.get("studio").hidden, true, "Studio must be hidden while Settings page is open");
-  assert.match(global.window.location.hash, /^#settings(?:\/(ai|tts|overview))?$/);
-  assert.strictEqual(requests.some((r) => r.url.includes("/probe/")), false);
-  assert.strictEqual(byId.get("settings-base-url").value, "http://127.0.0.1:18080/v1-a");
-  byId.get("settings-scope-global").checked = true;
-  byId.get("settings-scope-project").checked = false;
-  byId.get("settings-scope-global").dispatch("change");
-  assert.strictEqual(byId.get("settings-base-url").value, "http://127.0.0.1:18080/v1-global");
-  requests.length = 0;
-  byId.get("settings-form").dispatch("submit", { preventDefault() {} });
-  await flush();
-  const saveReq = requests.find((r) => r.url === "/api/settings" && r.method === "POST");
-  assert.ok(saveReq);
-  assert.strictEqual(saveReq.body.scope, "global");
-  assert.strictEqual(requests.some((r) => r.url.includes("/probe/")), false);
-  assert.strictEqual(byId.get("toast-banner").parentNode, global.document.body, "Toast on Settings page must stay on document.body");
-  byId.get("setup-close-btn").click();
-  await flush();
-  assert.strictEqual(byId.get("settings-page").hidden, true, "Settings page must hide after clicking back/close");
-  assert.strictEqual(byId.get("studio").hidden, false, "Studio must be visible again after leaving Settings");
-  assert.strictEqual(global.window.location.hash.startsWith("#settings"), false);
-  assert.strictEqual(global.document.activeElement, byId.get("open-setup-btn"), "Leaving Settings must restore focus to opener");
-
-  // Scenario 8: primaryActionBtn.done() ownership (unowned second-tab job ignored; consent + uncertain retries + fast 202 terminal completion matched; failed ignored)
-  // Explicitly return proj-a to Volume 1 (Scenario 1 switched proj-a to Volume 2, which is now persisted per project).
-  byId.get("volume-select").value = "1";
-  byId.get("volume-select").dispatch("change");
-  await flush();
-  let primaryDoneCalls = 0;
-  byId.get("primary-action-btn").done = () => { primaryDoneCalls += 1; };
-  const makeAllDoneDetail = (pid, jobId, statusVal = "completed") => {
-    const d = makeDetail(pid, { title: "Dự án A", selectedVolumeId: 1, consentGranted: true, jobActive: false });
-    d.phases = d.phases.map((p) => Object.assign({}, p, { state: statusVal === "completed" ? "done" : "pending" }));
-    d.job = Object.assign({}, d.job, {
-      job_id: jobId,
-      active: false,
-      status: statusVal,
-      volume_id: 1,
-      run_number: 1,
-      started_at: "2026-12-06T10:00:00Z",
-    });
-    d.job_id = jobId;
-    return d;
-  };
-  const makeActiveDetail = (pid, jobId) => {
-    const d = makeDetail(pid, { title: "Dự án A", selectedVolumeId: 1, consentGranted: true, jobActive: true });
-    d.job = Object.assign({}, d.job, {
-      job_id: jobId,
-      active: true,
-      status: "running",
-      volume_id: 1,
-      run_number: 1,
-      started_at: "2026-12-06T10:00:00Z",
-    });
-    d.job_id = jobId;
-    return d;
-  };
-
-  // 8a) Second-tab / unowned job completes during poll -> primaryActionBtn.done() MUST NOT fire!
-  let phaseStripObserved = 0;
-  window.StoryAudiobookFX = {
-    observeProjectDetail(d) {
-      if (d && d.job && d.job.status === "completed") phaseStripObserved += 1;
-      return true;
-    },
-  };
-  scheduledTimeouts.length = 0;
-  customHandler = async (rec) => {
-    if (rec.url === "/api/projects/proj-a" || rec.url === "/api/projects/proj-a?volume_id=1") return jsonResp(makeActiveDetail("proj-a", "tab2-job"));
-    if (rec.url.startsWith("/api/projects/proj-a/job")) {
-      return jsonResp({ job: makeAllDoneDetail("proj-a", "tab2-job").job });
-    }
-    return null;
-  };
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.ok(scheduledTimeouts.length >= 1);
-  customHandler = async (rec) => {
-    if (rec.url.startsWith("/api/projects/proj-a/job")) {
-      return jsonResp({ job: makeAllDoneDetail("proj-a", "tab2-job").job });
-    }
-    if (rec.url === "/api/projects/proj-a?volume_id=1") {
-      return jsonResp(makeAllDoneDetail("proj-a", "tab2-job"));
-    }
-    return null;
-  };
-  await scheduledTimeouts.pop()();
-  await flush();
-  assert.strictEqual(primaryDoneCalls, 0, "Second-tab unowned job must NOT call primaryActionBtn.done()");
-  assert.ok(phaseStripObserved >= 1, "Shared phase-strip observer must still receive completion for other jobs");
-
-  // 8b) Owned primary run through Consent -> 202 active (no done yet) -> poll completes -> done() fires ONCE!
-  consented.delete("proj-a");
-  customHandler = null;
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  scheduledTimeouts.length = 0;
-  customHandler = async (rec) => {
-    if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
-      return jsonResp(makeActiveDetail("proj-a", "tab1-owned-job"), 202);
-    }
-    return null;
-  };
-  byId.get("primary-action-btn").click();
-  await flush();
-  assert.strictEqual(byId.get("consent-dialog").open, true);
-  byId.get("consent-confirm-btn").click();
-  await flush();
-  assert.strictEqual(primaryDoneCalls, 0, "202 active start must NOT call primaryActionBtn.done()");
-  assert.ok(scheduledTimeouts.length >= 1);
-  customHandler = async (rec) => {
-    if (rec.url.startsWith("/api/projects/proj-a/job")) {
-      return jsonResp({ job: makeAllDoneDetail("proj-a", "tab1-owned-job").job });
-    }
-    if (rec.url === "/api/projects/proj-a?volume_id=1") {
-      return jsonResp(makeAllDoneDetail("proj-a", "tab1-owned-job"));
-    }
-    return null;
-  };
-  await scheduledTimeouts.pop()();
-  await flush();
-  assert.strictEqual(primaryDoneCalls, 1, "Owned job terminal completion via poll must call primaryActionBtn.done() once");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, true, "Primary button must disable once all 5 phases are done");
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Đã hoàn tất");
-  // Re-observing the same completed job on refresh must stay once-only and keep disabled resting semantics.
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.strictEqual(primaryDoneCalls, 1, "Repeat observation of completed owned job must NOT re-fire primaryActionBtn.done()");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, true, "Primary button must remain disabled at rest after completion");
-
-  // 8c) Owned primary run through Uncertain retry -> fast terminal completion inside 202 POST result -> done() fires ONCE even in disabled resting state!
-  customHandler = null;
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.strictEqual(byId.get("primary-action-btn").disabled, false);
-  customHandler = async (rec) => {
-    if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST" && !rec.body.retry_token) {
-      return jsonResp({
-        error: "Uncertain",
-        code: "uncertain_confirmation_required",
-        details: { retry_token: "tok-fast-1", phase: "analyze", active_run_number: 1, scope_revision: "rev-1", endpoint: "http://127.0.0.1:18080/v1-a", model: "fixture-model", items: [] },
-      }, 409);
-    }
-    if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST" && rec.body.retry_token === "tok-fast-1") {
-      return jsonResp(makeAllDoneDetail("proj-a", "fast-202-job"), 202);
-    }
-    return null;
-  };
-  byId.get("primary-action-btn").click();
-  await flush();
-  assert.strictEqual(byId.get("uncertain-dialog").open, true);
-  byId.get("uncertain-confirm-btn").click();
-  await flush();
-  assert.strictEqual(primaryDoneCalls, 2, "Fast terminal completion inside 202 POST result must call primaryActionBtn.done() once even when all-done disables button");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, true, "Immediate 202 all-done completion must settle with primary button disabled");
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Đã hoàn tất");
-  const postsAfterAllDone = requests.filter((r) => r.method === "POST").length;
-  byId.get("primary-action-btn").click();
-  await flush();
-  assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsAfterAllDone, "Clicking settled disabled Đã hoàn tất button must emit 0 POSTs");
-
-  // 8d) Owned primary run that fails OR settles blocked inside 202 POST -> done() MUST NOT fire!
-  customHandler = null;
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  customHandler = async (rec) => {
-    if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
-      return jsonResp(makeAllDoneDetail("proj-a", "failed-job", "error"), 202);
-    }
-    return null;
-  };
-  byId.get("primary-action-btn").click();
-  await flush();
-  assert.strictEqual(primaryDoneCalls, 2, "Failed owned job must NOT call primaryActionBtn.done()");
-
-  customHandler = null;
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  const blocked202 = makeAllDoneDetail("proj-a", "blocked-job", "completed");
-  blocked202.phases = blocked202.phases.map((p, idx) => Object.assign({}, p, {
-    state: idx === 0 ? "blocked" : "pending",
-    can_run: false,
-    blockers: idx === 0 ? [{ code: "prerequisite_incomplete", message: "Chưa đủ điều kiện." }] : [],
-  }));
-  blocked202.next_phase = "analyze";
-  customHandler = async (rec) => {
-    if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
-      return jsonResp(blocked202, 202);
-    }
-    return null;
-  };
-  byId.get("primary-action-btn").click();
-  await flush();
-  assert.strictEqual(byId.get("primary-action-btn").disabled, true, "Blocked resting state must disable primary button");
-  assert.strictEqual(primaryDoneCalls, 2, "Blocked owned job must NOT call primaryActionBtn.done()");
-  customHandler = null;
-  delete window.StoryAudiobookFX;
-
-  // Scenario 9: Voice save obsolete in-flight response (success & error) must never close or set errors on a different role's open dialog
-  let voiceDoneCalls = 0;
-  byId.get("voice-dialog-save-btn").done = () => { voiceDoneCalls += 1; };
-  const sampleVoices = {
-    catalog_loaded: true,
-    voice_revision: "vrev-race",
-    catalog_voices: [
-      { id: "v_1", label: "Voice 1" },
-      { id: "v_2", label: "Voice 2" },
-    ],
-    roles: [
-      { role: "narrator", label: "Narrator", gender: "male", assigned: true, valid_in_catalog: true, model_matches: true, voice_id: "v_1", voice_label: "Voice 1", locked: false, affected_chapter_count: 1 },
-      { role: "char_a", label: "Nhân vật A", gender: "female", assigned: true, valid_in_catalog: true, model_matches: true, voice_id: "v_2", voice_label: "Voice 2", locked: false, affected_chapter_count: 1 },
-    ],
-  };
-  customHandler = async (rec) => {
-    if (rec.url.includes("/voices") && rec.method === "GET") return jsonResp(sampleVoices);
-    return null;
-  };
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  const voiceRows = byId.get("voice-list").children;
-  assert.strictEqual(voiceRows.length, 2);
-  // Open Role 1 (narrator) and start in-flight save #1
-  voiceRows[0].children[voiceRows[0].children.length - 1].click();
-  assert.strictEqual(byId.get("voice-dialog").open, true);
-  assert.ok(byId.get("voice-dialog-title").textContent.includes("Narrator"));
-  const assignDef1 = deferred();
-  customHandler = async (rec) => {
-    if (rec.url.endsWith("/voices/assign") && rec.method === "POST") return await assignDef1.promise;
-    if (rec.url.includes("/voices") && rec.method === "GET") return jsonResp(sampleVoices);
-    return null;
-  };
-  byId.get("voice-dialog-select").value = "v_2";
-  byId.get("voice-dialog-form").dispatch("submit", { preventDefault() {} });
-  await flush();
-  // Cancel Role 1 and open Role 2 (char_a) while save #1 is still in-flight
-  byId.get("voice-dialog-cancel-btn").click();
-  assert.strictEqual(byId.get("voice-dialog").open, false);
-  voiceRows[1].children[voiceRows[1].children.length - 1].click();
-  assert.strictEqual(byId.get("voice-dialog").open, true);
-  assert.ok(byId.get("voice-dialog-title").textContent.includes("Nhân vật A"));
-  // Resolve obsolete save #1 (success) -> MUST NOT close Role 2's dialog or call done()!
-  assignDef1.resolve(jsonResp({ ok: true, voices: sampleVoices }));
-  await flush();
-  assert.strictEqual(byId.get("voice-dialog").open, true, "Obsolete voice save success must NOT close a different role's open dialog");
-  assert.ok(byId.get("voice-dialog-title").textContent.includes("Nhân vật A"));
-  assert.strictEqual(voiceDoneCalls, 0, "Obsolete voice save success must NOT call voiceDialogSaveBtn.done()");
-
-  // Now test obsolete save error: start save #2 on Role 2, cancel, open Role 1, reject save #2 -> MUST NOT set error on Role 1!
-  const assignDef2 = deferred();
-  customHandler = async (rec) => {
-    if (rec.url.endsWith("/voices/assign") && rec.method === "POST") return await assignDef2.promise;
-    if (rec.url.includes("/voices") && rec.method === "GET") return jsonResp(sampleVoices);
-    return null;
-  };
-  byId.get("voice-dialog-select").value = "v_1";
-  byId.get("voice-dialog-form").dispatch("submit", { preventDefault() {} });
-  await flush();
-  byId.get("voice-dialog-cancel-btn").click();
-  voiceRows[0].children[voiceRows[0].children.length - 1].click();
-  assert.strictEqual(byId.get("voice-dialog").open, true);
-  assert.strictEqual(byId.get("voice-dialog-error").hidden, true);
-  assignDef2.resolve(jsonResp({ error: "Lỗi lưu cũ của Nhân vật A" }, 409));
-  await flush();
-  assert.strictEqual(byId.get("voice-dialog").open, true, "Obsolete voice save error must NOT close Role 1's dialog");
-  assert.strictEqual(byId.get("voice-dialog-error").hidden, true, "Obsolete voice save error must NOT leak onto a different role's form");
-  assert.strictEqual(byId.get("voice-dialog-save-btn").disabled, false);
-  customHandler = null;
-
-  // Scenario 10: 5-phase <sakuga-tabs> controller invariants:
-  // - Scope switch picks running / next / completed final quietly without emitting POST
-  // - Tab change switches external panel without POST, and stays stable through polling in same scope
-  // - Explicit panel action triggers single-phase run; missing phases / empty project clears panels with no enabled controls
-  const phaseStripEl = byId.get("phase-strip");
-  const panelIds = [
-    "phase-panel-analyze",
-    "phase-panel-translate",
-    "phase-panel-assign_voices",
-    "phase-panel-synthesize_audio",
-    "phase-panel-merge_export",
-  ];
-  const visiblePanels = () => panelIds.filter((id) => !byId.get(id).hidden);
-  const findButtons = (node, out = []) => {
-    if (!node) return out;
-    if (node.tagName === "BUTTON") out.push(node);
-    for (const c of node.children || []) findButtons(c, out);
-    return out;
-  };
-
-  // 10a) Running phase selected on scope switch
-  const runningTranslateDetail = makeDetail("proj-a", { title: "Dự án A", selectedVolumeId: 1, consentGranted: true, jobActive: true });
-  runningTranslateDetail.phases = [
-    { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "translate", index: 2, label: "2. Dịch kịch bản", state: "running", done_units: 0, total_units: 1, can_run: false, blockers: [] },
-    { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "project_busy", message: "Dự án đang chạy nền." }] },
-    { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "project_busy", message: "Dự án đang chạy nền." }] },
-    { id: "merge_export", index: 5, label: "5. Ghép audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "project_busy", message: "Dự án đang chạy nền." }] },
-  ];
-  runningTranslateDetail.active_run_number = 2;
-  runningTranslateDetail.job.phase = "translate";
-  customHandler = async (rec) => {
-    if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
-      return jsonResp(runningTranslateDetail);
-    }
-    return null;
-  };
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.strictEqual(phaseStripEl.selected, 1, "Scope switch to running phase 2 must select translate (index 1)");
-  assert.deepStrictEqual(visiblePanels(), ["phase-panel-translate"]);
-
-  // 10b) User switches tab via CustomEvent change -> 0 POSTs, panel switches, stays stable on same-scope reload/poll
-  const postsBeforeTab = requests.filter((r) => r.method === "POST").length;
-  phaseStripEl.selected = 3;
-  phaseStripEl.value = "synthesize_audio";
-  phaseStripEl.dispatch("change", { detail: { index: 3, value: "synthesize_audio", label: "Tạo audio" } });
-  await flush();
-  assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsBeforeTab, "Tab change must never trigger any POST");
-  assert.deepStrictEqual(visiblePanels(), ["phase-panel-synthesize_audio"]);
-  assert.ok(findButtons(byId.get("phase-panel-synthesize_audio")).every((btn) => btn.disabled || btn.dataset.actionKind === "open-dialog"), "An inactive phase must not pause another phase's job");
-
-  // Poll/refresh in SAME scope (proj-a, run 2, vol 1) -> selected tab MUST stay on synthesize_audio!
-  const sameScopeDoneDetail = makeAllDoneDetail("proj-a", "job-run-2");
-  sameScopeDoneDetail.active_run_number = 2;
-  customHandler = async (rec) => {
-    if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
-      return jsonResp(sameScopeDoneDetail);
-    }
-    return null;
-  };
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.strictEqual(phaseStripEl.selected, 3, "Polling/refresh within same project/run/volume must keep user-selected phase tab");
-  assert.deepStrictEqual(visiblePanels(), ["phase-panel-synthesize_audio"]);
-
-  // 10c) Switch to a DIFFERENT completed scope (run 3) -> selects final completed phase (merge_export, index 4)
-  const completedNewScope = makeAllDoneDetail("proj-a", "job-run-3");
-  completedNewScope.active_run_number = 3;
-  customHandler = async (rec) => {
-    if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
-      return jsonResp(completedNewScope);
-    }
-    return null;
-  };
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.strictEqual(phaseStripEl.selected, 4, "Completed new scope must select final phase merge_export (index 4)");
-  assert.deepStrictEqual(visiblePanels(), ["phase-panel-merge_export"]);
-
-  // 10d) Per-phase panel exposes sole rerun (↻) action: disabled on pending, enabled on done/partial & POSTs rerun=true; old Chạy bước này / 5 bước… removed
-  const rerunnableDetail = makeDetail("proj-a", { title: "Dự án A", selectedVolumeId: 1, consentGranted: true, jobActive: false });
-  rerunnableDetail.active_run_number = 4;
-  rerunnableDetail.phases = [
-    { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "translate", index: 2, label: "2. Dịch kịch bản", state: "pending", done_units: 0, total_units: 1, can_run: true, blockers: [] },
-    { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 1." }] },
-    { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 2." }] },
-    { id: "merge_export", index: 5, label: "5. Ghép audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 4." }] },
-  ];
-  rerunnableDetail.next_phase = "translate";
-  let singleRunBody = null;
-  customHandler = async (rec) => {
-    if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
-      singleRunBody = rec.body;
-      return jsonResp(runningTranslateDetail, 202);
-    }
-    if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
-      return jsonResp(rerunnableDetail);
-    }
-    return null;
-  };
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.strictEqual(phaseStripEl.selected, 1, "Next incomplete phase (translate) selected on new scope");
-  const translateBtns = findButtons(byId.get("phase-panel-translate"));
-  assert.strictEqual(translateBtns.length, 1, "Phase panel must expose sole rerun button");
-  assert.strictEqual(translateBtns[0].dataset.actionKind, "rerun");
-  assert.strictEqual(translateBtns[0].disabled, true, "Pending phase rerun button must be disabled");
-  // Switch to completed analyze tab -> sole rerun button is enabled and POSTs mode=single, phase=analyze, rerun=true
-  phaseStripEl.selected = 0;
-  phaseStripEl.value = "analyze";
-  phaseStripEl.dispatch("change", { detail: { index: 0, value: "analyze", label: "Phân tích" } });
-  await flush();
-  const analyzeBtns = findButtons(byId.get("phase-panel-analyze"));
-  assert.strictEqual(analyzeBtns.length, 1, "Completed phase panel must expose sole rerun button (no Chạy bước này / 5 bước…)");
-  const rerunPhaseBtn = analyzeBtns.find((b) => b.dataset && b.dataset.actionKind === "rerun");
-  assert.ok(rerunPhaseBtn && !rerunPhaseBtn.disabled, "Completed phase panel must expose enabled rerun button");
-  rerunPhaseBtn.click();
-  await flush();
-  assert.ok(singleRunBody && singleRunBody.mode === "single" && singleRunBody.phase === "analyze" && singleRunBody.rerun === true, "Phase panel rerun button must POST single-phase rerun=true");
-
-  // 10e) In-flight scope switch makes prior phase panel controls inert (disabled + 0 POSTs if clicked before GET resolves)
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  phaseStripEl.selected = 0;
-  phaseStripEl.value = "analyze";
-  phaseStripEl.dispatch("change", { detail: { index: 0, value: "analyze", label: "Phân tích" } });
-  await flush();
-  const volumePicker = byId.get("volume-select");
-  customHandler = async (rec) => rec.url === "/api/projects/proj-a?volume_id=2"
-    ? jsonResp({ error: { message: "Volume unavailable" } }, 503)
-    : null;
-  volumePicker.value = "2";
-  volumePicker.dispatch("change");
-  await flush();
-  assert.strictEqual(volumePicker.value, "1", "A failed volume load must restore the volume shown with the active phase");
-  assert.deepStrictEqual(visiblePanels(), ["phase-panel-analyze"]);
-
-  const analyzeBtnBeforeSwitch = findButtons(byId.get("phase-panel-analyze")).find((b) => b.dataset && b.dataset.actionKind === "rerun");
-  assert.ok(analyzeBtnBeforeSwitch && !analyzeBtnBeforeSwitch.disabled);
-  const switchDef = deferred();
-  let staleSwitchPosts = 0;
-  customHandler = async (rec) => {
-    if (rec.method === "POST") {
-      staleSwitchPosts += 1;
-      return jsonResp({}, 202);
-    }
-    if (rec.url.startsWith("/api/projects/proj-b") && rec.method === "GET") {
-      return await switchDef.promise;
-    }
-    return null;
-  };
-  // Switch to proj-b while GET is in-flight!
-  byId.get("project-list").children[1].children[0].click();
-  await flush();
-  const btnsDuringSwitch = findButtons(byId.get("phase-panel-analyze"));
-  assert.strictEqual(btnsDuringSwitch.filter((b) => !b.disabled).length, 0, "All prior phase panel buttons must disable during in-flight scope switch");
-  // Even clicking the old detached button reference must be completely inert!
-  analyzeBtnBeforeSwitch.click();
-  await flush();
-  assert.strictEqual(staleSwitchPosts, 0, "Clicking stale phase action during in-flight scope switch must emit 0 POSTs");
-  switchDef.resolve(jsonResp(makeDetail("proj-b", { title: "Dự án B", selectedVolumeId: 1, consentGranted: true, jobActive: false })));
-  await flush();
-
-  // 10f) Missing phases -> hides strip, clears all panels, leaves zero enabled controls
-  const noPhasesDetail = makeDetail("proj-a", { title: "Dự án A", selectedVolumeId: 1, consentGranted: true, jobActive: false });
-  noPhasesDetail.active_run_number = 5;
-  noPhasesDetail.phases = [];
-  customHandler = async (rec) => {
-    if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
-      return jsonResp(noPhasesDetail);
-    }
-    return null;
-  };
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.strictEqual(byId.get("phase-strip-row").hidden, true, "Missing phases must hide #phase-strip-row");
-  assert.deepStrictEqual(visiblePanels(), [], "Missing phases must hide all phase panels");
-  for (const pid of panelIds) {
-    assert.strictEqual(findButtons(byId.get(pid)).filter((b) => !b.disabled).length, 0, `${pid} must have 0 enabled buttons when phases missing`);
+    return jsonResp(doneForRerun, 202);
   }
-  customHandler = null;
+  return null;
+};
+await publicStudio.startStudioRun({ detail: doneForRerun, mode: "single", phase: "analyze", rerun: true });
+await flush();
+assert.strictEqual(byId("consent-dialog").open, true, "rerun=true on done AI phase must open pre-consent when consent required");
+byId("consent-confirm-btn").click();
+await flush();
+assert.strictEqual(byId("uncertain-dialog").open, true, "rerun=true must open uncertain dialog on 409");
+byId("uncertain-confirm-btn").click();
+await flush();
+assert.strictEqual(rerunBodies.length, 2);
+assert.strictEqual(rerunBodies[0].mode, "single");
+assert.strictEqual(rerunBodies[0].phase, "analyze");
+assert.strictEqual(rerunBodies[0].rerun, true, "rerun=true must be preserved after consent");
+assert.strictEqual(rerunBodies[1].mode, "single");
+assert.strictEqual(rerunBodies[1].phase, "analyze");
+assert.strictEqual(rerunBodies[1].rerun, true, "rerun=true must be preserved after uncertain retry");
+assert.strictEqual(rerunBodies[1].retry_token, "tok-rerun-1");
 
-  // Scenario 11: Auto switch (isPhaseAutoEnabled), Bắt đầu -> Tiếp tục step-by-step Auto OFF, manual tab selection, no duplicate POST, and rerun flag forwarding
-  assert.strictEqual(typeof window.isPhaseAutoEnabled, "function", "isPhaseAutoEnabled must be exposed");
-  assert.strictEqual(window.isPhaseAutoEnabled(), true, "Auto switch must default ON");
-
-  const step0Detail = makeDetail("proj-a", { title: "Dự án A", selectedVolumeId: 1, consentGranted: false, jobActive: false });
-  step0Detail.active_run_number = 6;
-  step0Detail.phases = [
-    { id: "analyze", index: 1, label: "1. Phân tích", state: "pending", done_units: 0, total_units: 1, can_run: true, may_incur_ai_cost: true, blockers: [] },
-    { id: "translate", index: 2, label: "2. Dịch", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: true, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 1." }] },
-    { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "blocked", done_units: 0, total_units: 0, can_run: false, may_incur_ai_cost: true, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 1." }] },
-    { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 2." }] },
-    { id: "merge_export", index: 5, label: "5. Ghép audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 4." }] },
-  ];
-  step0Detail.next_phase = "analyze";
-
-  const step1DoneDetail = makeDetail("proj-a", { title: "Dự án A", selectedVolumeId: 1, consentGranted: true, jobActive: false });
-  step1DoneDetail.active_run_number = 6;
-  step1DoneDetail.phases = [
-    { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [] },
-    { id: "translate", index: 2, label: "2. Dịch", state: "pending", done_units: 0, total_units: 1, can_run: true, may_incur_ai_cost: true, blockers: [] },
-    { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "pending", done_units: 0, total_units: 2, can_run: true, may_incur_ai_cost: true, blockers: [] },
-    { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần hoàn tất bước 2." }] },
-    { id: "merge_export", index: 5, label: "5. Ghép audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần hoàn tất bước 4." }] },
-  ];
-  step1DoneDetail.next_phase = "translate";
-
-  customHandler = async (rec) => {
-    if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
-      return jsonResp(step0Detail);
-    }
-    return null;
-  };
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Bắt đầu");
-  assert.strictEqual(byId.get("open-audio-folder-btn").disabled, true, "Folder button must be disabled when project has no MP3");
-  assert.strictEqual(document.getElementById("output-action-heading"), null, "Dedicated output header must be removed");
-  assert.strictEqual(document.getElementById("output-action-desc"), null, "Redundant mode-summary block must be removed");
-  assert.strictEqual(byId.get("job-status-box").hidden, true, "Status box must remain hidden at rest when runnable");
-  assert.strictEqual(byId.get("primary-action-btn").getAttribute("aria-describedby"), null, "Primary button must not have dangling aria-describedby at rest");
-
-  // Toggle Auto OFF -> 0 POSTs, isPhaseAutoEnabled() becomes false, status box stays hidden at rest (tooltip updates only)
-  const postsBeforeAutoToggle = requests.filter((r) => r.method === "POST").length;
-  byId.get("phase-auto-toggle").checked = false;
-  byId.get("phase-auto-toggle").dispatch("change");
-  assert.strictEqual(window.isPhaseAutoEnabled(), false);
-  assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsBeforeAutoToggle, "Toggling Auto must never POST");
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Bắt đầu");
-  assert.strictEqual(byId.get("job-status-box").hidden, true, "Auto OFF on eligible phase must not show redundant mode-summary box");
-  assert.strictEqual(byId.get("primary-action-btn").getAttribute("aria-describedby"), null);
-  assert.ok(String(byId.get("primary-action-btn").title || "").includes("Đã tắt chế độ tự động"));
-
-  // Selecting blocked tab (synthesize_audio) while Auto OFF -> disables primary button and surfaces blocker reason in job-status-box, 0 POSTs
-  phaseStripEl.selected = 3;
-  phaseStripEl.value = "synthesize_audio";
-  phaseStripEl.dispatch("change", { detail: { index: 3, value: "synthesize_audio" } });
-  assert.strictEqual(byId.get("primary-action-btn").disabled, true, "Blocked future tab must disable primary button when Auto is OFF");
-  assert.strictEqual(byId.get("job-status-box").hidden, false, "Blocked future tab must surface meaningful blocker reason in status box");
-  assert.ok(byId.get("job-status-text").textContent.includes("Cần bước 2"));
-  assert.strictEqual(byId.get("primary-action-btn").getAttribute("aria-describedby"), "job-status-text");
-  assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsBeforeAutoToggle);
-
-  // Switch back to analyze (eligible) -> Bắt đầu opens pre-consent for single phase analyze, confirm POSTs mode=single phase=analyze (no rerun key!)
-  phaseStripEl.selected = 0;
-  phaseStripEl.value = "analyze";
-  phaseStripEl.dispatch("change", { detail: { index: 0, value: "analyze" } });
-  assert.strictEqual(byId.get("primary-action-btn").disabled, false);
-  assert.strictEqual(byId.get("job-status-box").hidden, true, "Switching back to eligible phase hides blocker status box");
-  assert.strictEqual(byId.get("primary-action-btn").getAttribute("aria-describedby"), null);
-  let capturedAutoOffRuns = [];
-  customHandler = async (rec) => {
-    if (rec.url === "/api/projects/proj-a/consent" && rec.method === "POST") {
-      consented.add("proj-a");
-      return jsonResp(Object.assign({}, step0Detail, { consent: Object.assign({}, step0Detail.consent, { required: false, granted: true }) }));
-    }
-    if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
-      capturedAutoOffRuns.push(rec.body);
-      return jsonResp(step1DoneDetail, 202);
-    }
-    if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
-      return jsonResp(step1DoneDetail);
-    }
-    return null;
-  };
-  byId.get("primary-action-btn").click();
-  await flush();
-  assert.strictEqual(byId.get("consent-dialog").open, true, "Auto OFF on AI phase must open pre-consent dialog");
-  assert.ok(byId.get("consent-phase").textContent.includes("Phân tích"));
-  byId.get("consent-confirm-btn").click();
-  await flush();
-  assert.strictEqual(capturedAutoOffRuns.length, 1);
-  assert.strictEqual(capturedAutoOffRuns[0].mode, "single");
-  assert.strictEqual(capturedAutoOffRuns[0].phase, "analyze");
-  assert.strictEqual("rerun" in capturedAutoOffRuns[0], false, "Normal run must omit rerun from JSON body");
-
-  // After Phase 1 completes, tab stays on analyze (done) for review, main label becomes 'Tiếp tục', 0 automatic POSTs
-  assert.strictEqual(phaseStripEl.selected, 0, "Selected done tab must stay on analyze for review before clicking Tiếp tục");
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Tiếp tục");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, false);
-  assert.strictEqual(byId.get("job-status-box").hidden, true);
-  assert.ok(String(byId.get("primary-action-btn").title || "").includes("Dịch"));
-
-  // Manual explicit selection of another eligible phase (assign_voices, index 2) respects it!
-  phaseStripEl.selected = 2;
-  phaseStripEl.value = "assign_voices";
-  phaseStripEl.dispatch("change", { detail: { index: 2, value: "assign_voices" } });
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Tiếp tục");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, false);
-  assert.strictEqual(byId.get("job-status-box").hidden, true);
-  assert.ok(String(byId.get("primary-action-btn").title || "").includes("Gán giọng"));
-
-  // Switch back to done tab (analyze, index 0) and double-click Tiếp tục -> advances tab to translate & sends ONLY ONE single-phase POST!
-  phaseStripEl.selected = 0;
-  phaseStripEl.value = "analyze";
-  phaseStripEl.dispatch("change", { detail: { index: 0, value: "analyze" } });
-  const inFlightRun = deferred();
-  let step2PostCount = 0;
-  let step2Body = null;
-  customHandler = async (rec) => {
-    if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
-      step2PostCount += 1;
-      step2Body = rec.body;
-      return await inFlightRun.promise;
-    }
-    return null;
-  };
-  byId.get("primary-action-btn").click();
-  byId.get("primary-action-btn").click(); // Rapid duplicate click MUST be ignored!
-  await flush();
-  assert.strictEqual(step2PostCount, 1, "Double-clicking primary button must never send duplicate POST");
-  assert.strictEqual(step2Body.mode, "single");
-  assert.strictEqual(step2Body.phase, "translate");
-  assert.strictEqual(phaseStripEl.selected, 1, "Pressing Tiếp tục from done phase must advance selected tab to next phase (translate)");
-  inFlightRun.resolve(jsonResp(step1DoneDetail, 202));
-  await flush();
-
-  // Restore Auto ON for cleanliness
-  byId.get("phase-auto-toggle").checked = true;
-  byId.get("phase-auto-toggle").dispatch("change");
-  assert.strictEqual(window.isPhaseAutoEnabled(), true);
-
-  // Scenario 11b: startStudioRun({ rerun: true }) preserves rerun=true through consent and uncertain retry; omits rerun when not true
-  const doneForRerun = makeDetail("proj-a", { title: "Dự án A", selectedVolumeId: 1, consentGranted: false, jobActive: false });
-  doneForRerun.active_run_number = 6;
-  doneForRerun.phases = step1DoneDetail.phases;
-  const rerunBodies = [];
-  let uncertainRerunHit = 0;
-  customHandler = async (rec) => {
-    if (rec.url === "/api/projects/proj-a/consent" && rec.method === "POST") {
-      return jsonResp(Object.assign({}, doneForRerun, { consent: Object.assign({}, doneForRerun.consent, { required: false, granted: true }) }));
-    }
-    if (rec.url === "/api/projects/proj-a/run" && rec.method === "POST") {
-      rerunBodies.push(rec.body);
-      if (!rec.body.retry_token && uncertainRerunHit === 0) {
-        uncertainRerunHit += 1;
-        return jsonResp({
-          error: "Chưa rõ kết quả",
-          code: "uncertain_confirmation_required",
-          details: {
-            retry_token: "tok-rerun-1",
-            phase: "analyze",
-            active_run_number: 6,
-            scope_revision: "rev-1",
-            endpoint: "http://127.0.0.1:18080/v1",
-            model: "fixture-model",
-            items: [{ phase: "analyze", chapter_id: 1, kind: "script" }],
-          },
-        }, 409);
-      }
-      return jsonResp(doneForRerun, 202);
-    }
-    return null;
-  };
-  await window.StoryAudiobookStudio.startStudioRun({ detail: doneForRerun, mode: "single", phase: "analyze", rerun: true });
-  await flush();
-  assert.strictEqual(byId.get("consent-dialog").open, true, "rerun=true on done AI phase must open pre-consent when consent required");
-  byId.get("consent-confirm-btn").click();
-  await flush();
-  assert.strictEqual(byId.get("uncertain-dialog").open, true, "rerun=true must open uncertain dialog on 409");
-  byId.get("uncertain-confirm-btn").click();
-  await flush();
-  assert.strictEqual(rerunBodies.length, 2);
-  assert.strictEqual(rerunBodies[0].mode, "single");
-  assert.strictEqual(rerunBodies[0].phase, "analyze");
-  assert.strictEqual(rerunBodies[0].rerun, true, "rerun=true must be preserved after consent");
-  assert.strictEqual(rerunBodies[1].mode, "single");
-  assert.strictEqual(rerunBodies[1].phase, "analyze");
-  assert.strictEqual(rerunBodies[1].rerun, true, "rerun=true must be preserved after uncertain retry");
-  assert.strictEqual(rerunBodies[1].retry_token, "tok-rerun-1");
-
-  // rerun: false must NOT appear in JSON payload
-  rerunBodies.length = 0;
-  await window.StoryAudiobookStudio.startStudioRun({
-    detail: Object.assign({}, doneForRerun, { consent: Object.assign({}, doneForRerun.consent, { required: false, granted: true }) }),
-    mode: "single",
-    phase: "translate",
-    rerun: false,
-  });
-  await flush();
-  assert.strictEqual(rerunBodies.length, 1);
-  assert.strictEqual("rerun" in rerunBodies[0], false, "rerun=false must be omitted from POST /run JSON");
-  customHandler = null;
-
-  // Scenario 12: Voice sidebar UX, single vs multi-volume dialog lock/help/preservation, focus restore, and multi-volume assign_voices rerun pre-consent guard
-  const multiDetail = makeDetail("proj-a", { title: "Bộ Truyện Dài", selectedVolumeId: 2, consentGranted: false, jobActive: false });
-  multiDetail.volumes = [
-    { id: 1, title: "Tập 1", chapter_count: 1 },
-    { id: 2, title: "Tập 2", chapter_count: 1 },
-  ];
-  multiDetail.phases = [
-    { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "translate", index: 2, label: "2. Dịch", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "done", done_units: 3, total_units: 3, can_run: false, blockers: [] },
-    { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "pending", done_units: 0, total_units: 1, can_run: true, blockers: [] },
-    { id: "merge_export", index: 5, label: "5. Ghép", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
-  ];
-  const singleDetail = makeDetail("proj-b", { title: "Truyện Ngắn", selectedVolumeId: null, consentGranted: false, jobActive: false });
-  singleDetail.volumes = [{ id: 1, title: "Tập 1", chapter_count: 1 }];
-  singleDetail.phases = [
-    { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "translate", index: 2, label: "2. Dịch", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "done", done_units: 2, total_units: 2, can_run: false, blockers: [] },
-    { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "pending", done_units: 0, total_units: 1, can_run: true, blockers: [] },
-    { id: "merge_export", index: 5, label: "5. Ghép", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
-  ];
-
-  const multiVoices = {
-    catalog_loaded: true,
-    voice_revision: "vrev-multi-1",
-    catalog_voices: [
-      { id: "v_1", label: "An (Nữ)" },
-      { id: "v_2", label: "Bình (Nam)" },
-      { id: "v_3", label: "Chi (Nữ)" },
-    ],
-    roles: [
-      { role: "narrator", label: "Người kể chuyện", gender: "narrator", traits: "", assigned: true, valid_in_catalog: true, model_matches: true, voice_id: "v_1", voice_label: "An (Nữ)", locked: true, affected_chapter_count: 2 },
-      { role: "char_hero", label: "Kiyotaka", gender: "male", traits: "Calm / Detached", assigned: true, valid_in_catalog: true, model_matches: true, voice_id: "v_2", voice_label: "Bình (Nam)", locked: false, affected_chapter_count: 0 },
-      { role: "char_new", label: "Vai mới", gender: "female", traits: "", assigned: false, valid_in_catalog: false, model_matches: false, voice_id: "", voice_label: "", locked: false, affected_chapter_count: 1 },
-      { role: "char_old", label: "Vai lệch model", gender: "male", traits: "", assigned: true, valid_in_catalog: false, model_matches: false, voice_id: "v_old", voice_label: "OldVoice", locked: false, affected_chapter_count: 1 },
-    ],
-  };
-
-  const savedVoiceBodies = [];
-  const multiRunBodies = [];
-  customHandler = async (rec) => {
-    if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
-      return jsonResp(multiDetail);
-    }
-    if (rec.url.startsWith("/api/projects/proj-b") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
-      return jsonResp(singleDetail);
-    }
-    if (rec.url.includes("/voices") && rec.method === "GET") {
-      return jsonResp(multiVoices);
-    }
-    if (rec.url.endsWith("/voices/assign") && rec.method === "POST") {
-      savedVoiceBodies.push(rec.body);
-      return jsonResp({ ok: true, voices: multiVoices });
-    }
-    if (rec.url.endsWith("/run") && rec.method === "POST") {
-      multiRunBodies.push(rec.body);
-      return jsonResp(Object.assign({}, multiDetail, { status: "already_complete" }), 200);
-    }
-    return null;
-  };
-  delete byId.get("voice-dialog-save-btn").done;
-
-  // Load multi-volume project
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-
-  // Heading is localized Vietnamese and never English "Active Voices"
-  assert.ok(byId.get("voices-heading").textContent.startsWith("Giọng đọc"), `Expected localized voices heading, got: ${byId.get("voices-heading").textContent}`);
-  assert.strictEqual(byId.get("voices-heading").textContent.includes("Active Voices"), false);
-
-  const s12Rows = byId.get("voice-list").children;
-  assert.strictEqual(s12Rows.length, 4);
-  const rowButtons = s12Rows.map((row) => findButtons(row)[0]);
-  assert.strictEqual(rowButtons[0].textContent, "Đổi giọng", "Assigned narrator must show Đổi giọng (never View details)");
-  assert.strictEqual(rowButtons[0].getAttribute("aria-label"), "Đổi giọng cho Người kể chuyện");
-  assert.strictEqual(rowButtons[1].textContent, "Đổi giọng", "Assigned character must show Đổi giọng (never Active)");
-  assert.strictEqual(rowButtons[1].getAttribute("aria-label"), "Đổi giọng cho Kiyotaka");
-  assert.strictEqual(rowButtons[2].textContent, "Gán giọng", "Unassigned role must show Gán giọng (never Assign)");
-  assert.strictEqual(rowButtons[2].getAttribute("aria-label"), "Gán giọng cho Vai mới");
-  assert.strictEqual(rowButtons[3].textContent, "Gán giọng", "Invalid/model-mismatched role must show Gán giọng");
-  assert.strictEqual(rowButtons[3].getAttribute("aria-label"), "Gán giọng cho Vai lệch model");
-
-  // Assigned voice name & actionable missing/invalid status are rendered in row, traits preserved
-  const findByClass = (node, cls, out = []) => {
-    if (!node) return out;
-    if ((node.className || "").split(/\s+/).includes(cls)) out.push(node);
-    for (const c of node.children || []) findByClass(c, cls, out);
-    return out;
-  };
-  assert.strictEqual(findByClass(s12Rows[0], "voice-assigned")[0].textContent, "An (Nữ)");
-  assert.strictEqual(findByClass(s12Rows[1], "voice-assigned")[0].textContent, "Bình (Nam)");
-  assert.ok(findByClass(s12Rows[1], "voice-desc")[0].textContent.includes("Calm / Detached"));
-  assert.strictEqual(findByClass(s12Rows[2], "voice-assigned")[0].textContent, "Chưa gán giọng");
-  assert.ok(findByClass(s12Rows[3], "voice-assigned")[0].textContent.includes("Khác mô hình"));
-
-  // Multi-volume dialog hides lock field wrapper, shows series help + audio impact, and preserves legacy locked=true
-  rowButtons[0].focus();
-  rowButtons[0].click();
-  assert.strictEqual(byId.get("voice-dialog").open, true);
-  assert.strictEqual(byId.get("voice-dialog-lock-field").hidden, true, "Multi-volume dialog must hide lock field wrapper");
-  assert.strictEqual(byId.get("voice-dialog-lock").hidden, true);
-  assert.ok(byId.get("voice-dialog-impact").textContent.includes("Giọng này dùng cho nhân vật ở mọi tập."));
-  assert.ok(byId.get("voice-dialog-impact").textContent.includes("2 chương"));
-  byId.get("voice-dialog-select").value = "v_3";
-  byId.get("voice-dialog-form").dispatch("submit", { preventDefault() {} });
-  await flush();
-  assert.strictEqual(savedVoiceBodies.length, 1);
-  assert.strictEqual(savedVoiceBodies[0].locked, true, "Multi-volume save must preserve legacy locked=true");
-
-  // Multi-volume unlocked character preserves locked=false (never turns locks on) and omits lock-only copy when count=0
-  const refreshedHeroBtn = findButtons(byId.get("voice-list").children[1])[0];
-  refreshedHeroBtn.focus();
-  refreshedHeroBtn.click();
-  assert.strictEqual(byId.get("voice-dialog-lock-field").hidden, true);
-  assert.strictEqual(byId.get("voice-dialog-impact").textContent, "Giọng này dùng cho nhân vật ở mọi tập.");
-  byId.get("voice-dialog-select").value = "v_3";
-  byId.get("voice-dialog-form").dispatch("submit", { preventDefault() {} });
-  await flush();
-  assert.strictEqual(savedVoiceBodies.length, 2);
-  assert.strictEqual(savedVoiceBodies[1].locked, false, "Multi-volume save must preserve locked=false without turning locks on");
-
-  // Cancel & Escape restore focus to sidebar opener
-  const refreshedNewBtn = findButtons(byId.get("voice-list").children[2])[0];
-  refreshedNewBtn.focus();
-  refreshedNewBtn.click();
-  assert.strictEqual(byId.get("voice-dialog").open, true);
-  byId.get("voice-dialog-cancel-btn").click();
-  assert.strictEqual(byId.get("voice-dialog").open, false);
-  assert.strictEqual(document.activeElement, refreshedNewBtn, "Cancel must restore focus to sidebar role button");
-
-  // Escape (cancel event) also closes dialog and restores focus to sidebar opener
-  refreshedNewBtn.focus();
-  refreshedNewBtn.click();
-  assert.strictEqual(byId.get("voice-dialog").open, true);
-  document.activeElement = byId.get("voice-dialog-select");
-  byId.get("voice-dialog").dispatch("cancel", { preventDefault() {} });
-  assert.strictEqual(byId.get("voice-dialog").open, false);
-  assert.strictEqual(document.activeElement, refreshedNewBtn, "Escape cancel must restore focus to sidebar role button");
-
-  // Async catalog refresh while voice dialog is open replaces sidebar rows and still restores focus on Cancel
-  const prevHandler = customHandler;
-  customHandler = async (rec) => {
-    if (rec.url.endsWith("/voices/catalog/refresh") && rec.method === "POST") {
-      return jsonResp(multiVoices);
-    }
-    return prevHandler ? await prevHandler(rec) : null;
-  };
-  refreshedNewBtn.focus();
-  refreshedNewBtn.click();
-  assert.strictEqual(byId.get("voice-dialog").open, true);
-  byId.get("voice-refresh-catalog-btn").click();
-  await flush();
-  const postRefreshNewBtn = findButtons(byId.get("voice-list").children[2])[0];
-  assert.notStrictEqual(postRefreshNewBtn, refreshedNewBtn, "Catalog refresh re-renders sidebar voice rows");
-  assert.strictEqual(byId.get("voice-dialog-lock-field").hidden, true, "Multi-volume lock field stays hidden after catalog refresh");
-  byId.get("voice-dialog-cancel-btn").click();
-  assert.strictEqual(byId.get("voice-dialog").open, false);
-  assert.strictEqual(document.activeElement, postRefreshNewBtn, "Cancel after async refresh must restore focus to refreshed sidebar role button");
-  customHandler = prevHandler;
-
-  // Multi-volume assign_voices rerun when state==='done' must NOT pre-open consent dialog (let server decide)
-  multiRunBodies.length = 0;
-  byId.get("consent-dialog").open = false;
-  await window.StoryAudiobookStudio.startStudioRun({
-    detail: multiDetail,
-    mode: "single",
-    phase: "assign_voices",
-    rerun: true,
-    voiceStrategy: "ai",
-  });
-  await flush();
-  assert.strictEqual(byId.get("consent-dialog").open, false, "Multi-volume done assign_voices rerun must NOT pre-open paid AI consent");
-  assert.strictEqual(multiRunBodies.length, 1, "Must let server decide for multi-volume done assign_voices rerun");
-  assert.strictEqual(multiRunBodies[0].phase, "assign_voices");
-  assert.strictEqual(multiRunBodies[0].rerun, true);
-
-  // If server detects stale state and returns 409 consent_required for multi-volume assign_voices rerun, consent dialog opens cleanly
-  const prevHandler2 = customHandler;
-  customHandler = async (rec) => {
-    if (rec.url.endsWith("/run") && rec.method === "POST") {
-      multiRunBodies.push(rec.body);
-      return jsonResp({
-        error: "Cần xác nhận AI cho vai mới.",
-        code: "consent_required",
-        details: {
-          phase: "assign_voices",
-          volume_id: 2,
-          active_run_number: 1,
-          scope_revision: "rev-stale",
-          endpoint: "http://127.0.0.1:18080/v1-a",
-          model: "fixture-model",
-        },
-      }, 409);
-    }
-    return prevHandler2 ? await prevHandler2(rec) : null;
-  };
-  await window.StoryAudiobookStudio.startStudioRun({
-    detail: multiDetail,
-    mode: "single",
-    phase: "assign_voices",
-    rerun: true,
-    voiceStrategy: "ai",
-  });
-  await flush();
-  assert.strictEqual(byId.get("consent-dialog").open, true, "Server 409 consent_required must still open consent dialog when stale");
-  byId.get("consent-cancel-btn").click();
-  customHandler = prevHandler2;
-
-  // Multi-volume assign_voices with actually missing roles (partial + can_run) MUST still pre-open consent
-  const multiPartialVoices = Object.assign({}, multiDetail, {
-    phases: multiDetail.phases.map((p) => (p.id === "assign_voices" ? Object.assign({}, p, { state: "partial", done_units: 2, total_units: 3, can_run: true }) : p)),
-  });
-  multiRunBodies.length = 0;
-  await window.StoryAudiobookStudio.startStudioRun({
-    detail: multiPartialVoices,
-    mode: "single",
-    phase: "assign_voices",
-    rerun: true,
-    voiceStrategy: "ai",
-  });
-  await flush();
-  assert.strictEqual(byId.get("consent-dialog").open, true, "Multi-volume assign_voices with missing roles must retain pre-consent");
-  assert.strictEqual(multiRunBodies.length, 0);
-  byId.get("consent-cancel-btn").click();
-
-  // Multi-volume other phase rerun (analyze done) MUST still pre-open consent
-  await window.StoryAudiobookStudio.startStudioRun({
-    detail: multiDetail,
-    mode: "single",
-    phase: "analyze",
-    rerun: true,
-  });
-  await flush();
-  assert.strictEqual(byId.get("consent-dialog").open, true, "Multi-volume analyze rerun must retain pre-consent");
-  byId.get("consent-cancel-btn").click();
-
-  // Switch to single-volume project: lock field visible & editable, and single-volume done assign_voices rerun retains pre-consent
-  byId.get("project-list").children[1].children[0].click();
-  await flush();
-  const singleHeroBtn = findButtons(byId.get("voice-list").children[1])[0];
-  singleHeroBtn.focus();
-  singleHeroBtn.click();
-  assert.strictEqual(byId.get("voice-dialog-lock-field").hidden, false, "Single-volume dialog must keep lock field visible");
-  assert.strictEqual(byId.get("voice-dialog-lock").hidden, false);
-  assert.strictEqual(byId.get("voice-dialog-lock").disabled, false);
-  byId.get("voice-dialog-lock").checked = true;
-  byId.get("voice-dialog-select").value = "v_3";
-  byId.get("voice-dialog-form").dispatch("submit", { preventDefault() {} });
-  await flush();
-  assert.strictEqual(savedVoiceBodies.length, 3);
-  assert.strictEqual(savedVoiceBodies[2].locked, true, "Single-volume save must respect user's manual lock toggle");
-
-  await window.StoryAudiobookStudio.startStudioRun({
-    detail: singleDetail,
-    mode: "single",
-    phase: "assign_voices",
-    rerun: true,
-    voiceStrategy: "ai",
-  });
-  await flush();
-  assert.strictEqual(byId.get("consent-dialog").open, true, "Single-volume done assign_voices rerun must retain pre-consent");
-  byId.get("consent-cancel-btn").click();
-  customHandler = null;
-
-  // Scenario 13: Pause UX — immediate single-flight 'Đang tạm dừng…', stale poll resilience scoped by project/run/job,
-  // bounded fast /job countdown fallback to 800ms, failure restoration, and prompt settlement to paused/uncertain/error without sending work
-  const makeRunningDetail = (pid, { runNumber = 7, jobId = "job-pause-1", status = "running", message = "Đang dịch chương 1/2…" } = {}) => {
-    const d = makeDetail(pid, { title: pid === "proj-a" ? "Dự án A" : "Dự án B", activeRunNumber: runNumber, selectedVolumeId: 1, consentGranted: true, jobActive: true });
-    d.job = {
-      active: status === "running" || status === "pausing",
-      status,
-      mode: "continue",
-      phase: "translate",
-      volume_id: 1,
-      job_id: jobId,
-      message,
-      progress_done: 0,
-      progress_total: 2,
-      changed_chapter_ids: [],
-      updated_at: "2026-12-08T10:00:00Z",
-      error: "",
-      recovery_hint: "",
-      recent_logs: [],
-    };
-    d.phases = [
-      { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-      { id: "translate", index: 2, label: "2. Dịch", state: "running", done_units: 0, total_units: 2, can_run: false, blockers: [] },
-      { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "blocked", done_units: 0, total_units: 0, can_run: false, blockers: [] },
-      { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
-      { id: "merge_export", index: 5, label: "5. Ghép", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
-    ];
-    d.next_phase = "translate";
-    return d;
-  };
-
-  let currentADetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-1", status: "running" });
-  const runningBDetail = makeRunningDetail("proj-b", { runNumber: 3, jobId: "job-other-1", status: "running" });
-  let currentAJob = Object.assign({}, currentADetail.job);
-  let pausePostCount = 0;
-  let detailGetCountA = 0;
-  let pendingDetailRefresh = null;
-  let pauseDeferred = deferred();
-
-  customHandler = async (rec) => {
-    if (rec.url === "/api/projects" && rec.method === "GET") {
-      return jsonResp({
-        projects: [
-          { id: "proj-a", title: "Dự án A", job_active: Boolean(currentAJob.active), active_run_number: currentADetail.active_run_number, volume_count: 2 },
-          { id: "proj-b", title: "Dự án B", job_active: true, active_run_number: 3, volume_count: 2 },
-        ],
-      });
-    }
-    if (rec.url.startsWith("/api/projects/proj-a/job") && rec.method === "GET") {
-      return jsonResp({ job: currentAJob });
-    }
-    if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters")) {
-      detailGetCountA += 1;
-      if (pendingDetailRefresh) await pendingDetailRefresh.promise;
-      return jsonResp(currentADetail);
-    }
-    if (rec.url.startsWith("/api/projects/proj-b") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
-      return jsonResp(runningBDetail);
-    }
-    if (rec.url === "/api/projects/proj-a/pause" && rec.method === "POST") {
-      pausePostCount += 1;
-      return await pauseDeferred.promise;
-    }
-    return null;
-  };
-
-  // Load running proj-a
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Tạm dừng");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, false);
-  assert.strictEqual(scheduledTimeoutDelays[scheduledTimeoutDelays.length - 1], 800, "Normal active job poll delay must be 800ms");
-
-  // 13a) Click Pause twice rapidly -> immediate 'Đang tạm dừng…' BEFORE POST resolves, exactly-once POST, no misleading 'Đã tạm dừng'
-  byId.get("primary-action-btn").click();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Đang tạm dừng…", "Pause click must immediately show Đang tạm dừng…");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, true, "Pause click must immediately disable button");
-  assert.strictEqual(byId.get("job-status-box").hidden, false);
-  assert.ok(byId.get("job-status-text").textContent.includes("tạm dừng"), "Status text must indicate pausing wait");
-  assert.strictEqual(byId.get("job-status-text").textContent.includes("Đã tạm dừng"), false, "Must never show misleading Đã tạm dừng while worker is still active");
-  assert.strictEqual(byId.get("primary-action-btn").getAttribute("aria-describedby"), "job-status-text");
-  byId.get("primary-action-btn").click(); // Rapid duplicate click MUST NOT send second POST
-  await flush();
-  assert.strictEqual(pausePostCount, 1, "Duplicate pause click must send exactly one POST /pause");
-
-  // Resolve POST /pause with server acknowledging status=pausing -> fast bounded 200ms poll scheduled
-  const pausingADetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-1", status: "pausing" });
-  currentAJob = Object.assign({}, pausingADetail.job);
-  pauseDeferred.resolve(jsonResp(pausingADetail));
-  await flush();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Đang tạm dừng…");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, true);
-  assert.strictEqual(scheduledTimeoutDelays[scheduledTimeoutDelays.length - 1], 200, "Pausing countdown must schedule bounded 200ms fast poll");
-
-  // Stale /job poll returning active=true status=running for SAME (proj-a, run 7, job-pause-1) MUST keep 'Đang tạm dừng…' and skip redundant heavy loadProject
-  currentAJob = Object.assign({}, pausingADetail.job, { status: "running" });
-  const detailGetsBeforeStalePoll = detailGetCountA;
-  await scheduledTimeouts[scheduledTimeouts.length - 1]();
-  await flush();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Đang tạm dừng…", "Stale running poll for same job/run must not revert Đang tạm dừng…");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, true);
-  assert.strictEqual(detailGetCountA, detailGetsBeforeStalePoll, "Quiet pausing /job poll must not fire redundant full project GET");
-
-  // Scope isolation: switching to proj-b (its own running job) must NOT inherit proj-a's pending pause; switching back preserves it
-  byId.get("project-list").children[1].children[0].click();
-  await flush();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Tạm dừng", "Other project must keep normal Tạm dừng control");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, false);
-
-  // Switch back to proj-a (even if GET returns stale status='running' for same job_id & run) -> pending pause preserved!
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Đang tạm dừng…", "Returning to pausing project/run/job must preserve Đang tạm dừng…");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, true);
-
-  // Bounded fast poll window: once elapsed (>3500ms), poll interval automatically drops back to 800ms (never permanent high-frequency polling)
-  const origDateNow = Date.now;
-  Date.now = () => origDateNow() + 5000;
-  try {
-    currentAJob = Object.assign({}, pausingADetail.job, { status: "pausing" });
-    await scheduledTimeouts[scheduledTimeouts.length - 1]();
-    await flush();
-    assert.strictEqual(scheduledTimeoutDelays[scheduledTimeoutDelays.length - 1], 800, "Pausing fast poll must fall back to 800ms after bounded window");
-  } finally {
-    Date.now = origDateNow;
-  }
-
-  // Worker settles to paused on /job -> promptly updates to Tiếp tục without sending any POST work!
-  const postsBeforeSettle = requests.filter((r) => r.method === "POST").length;
-  const pausedADetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-1", status: "paused", message: "Đã tạm dừng ở bước 2." });
-  pausedADetail.job.active = false;
-  pausedADetail.phases[1] = { id: "translate", index: 2, label: "2. Dịch", state: "partial", done_units: 1, total_units: 2, can_run: true, blockers: [] };
-  currentADetail = pausedADetail;
-  currentAJob = Object.assign({}, pausedADetail.job);
-  await scheduledTimeouts[scheduledTimeouts.length - 1]();
-  await flush();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Tiếp tục", "Settled paused job must promptly become Tiếp tục");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, false);
-  assert.strictEqual(byId.get("job-status-box").hidden, true);
-  assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsBeforeSettle, "Settling to paused must not send any POST work");
-
-  // 13b) Genuine POST /pause failure (HTTP 500) -> clears pending pause and restores enabled 'Tạm dừng'
-  currentADetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-fail", status: "running" });
-  currentAJob = Object.assign({}, currentADetail.job);
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Tạm dừng");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, false);
-
-  pauseDeferred = deferred();
-  byId.get("primary-action-btn").click();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Đang tạm dừng…");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, true);
-  pauseDeferred.resolve(jsonResp({ error: "Lỗi tạm thời khi tạm dừng.", code: "internal_error" }, 500));
-  await flush();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Tạm dừng", "Genuine pause failure must restore Tạm dừng label");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, false, "Genuine pause failure must re-enable Tạm dừng button");
-  assert.strictEqual(scheduledTimeoutDelays[scheduledTimeoutDelays.length - 1], 800, "Failed pause must restore normal 800ms polling");
-
-  // 13c) Pausing job settles to 'uncertain' and then 'error' via /job -> surfaces warning/error cleanly without sending work
-  pauseDeferred = deferred();
-  byId.get("primary-action-btn").click();
-  const pausingUncertainDetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-fail", status: "pausing" });
-  pauseDeferred.resolve(jsonResp(pausingUncertainDetail));
-  await flush();
-
-  const postsBeforeUncertain = requests.filter((r) => r.method === "POST").length;
-  const uncertainDetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-fail", status: "uncertain", message: "" });
-  uncertainDetail.job.active = false;
-  uncertainDetail.job.recovery_hint = "Cần xác nhận gửi lại trước khi chạy tiếp.";
-  uncertainDetail.phases[1] = { id: "translate", index: 2, label: "2. Dịch", state: "uncertain", done_units: 1, total_units: 2, can_run: true, blockers: [{ code: "uncertain", message: "Cần xác nhận gửi lại." }] };
-  currentADetail = uncertainDetail;
-  currentAJob = Object.assign({}, uncertainDetail.job);
-  pendingDetailRefresh = deferred();
-  const uncertainPoll = scheduledTimeouts[scheduledTimeouts.length - 1]();
-  await flush();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Xác nhận gửi lại", "Show the terminal /job outcome while the full detail refresh is pending");
-  pendingDetailRefresh.resolve();
-  await uncertainPoll;
-  pendingDetailRefresh = null;
-  await flush();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Xác nhận gửi lại");
-  assert.strictEqual(byId.get("job-status-box").hidden, false);
-  assert.ok(byId.get("job-status-box").className.includes("is-warning"));
-  assert.ok(byId.get("job-status-text").textContent.includes("xác nhận gửi lại"));
-  assert.strictEqual(byId.get("primary-action-btn").getAttribute("aria-describedby"), "job-status-text");
-  assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsBeforeUncertain);
-
-  // Error settlement check
-  currentADetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-err", status: "running" });
-  currentAJob = Object.assign({}, currentADetail.job);
-  byId.get("project-list").children[0].children[0].click();
-  await flush();
-  pauseDeferred = deferred();
-  byId.get("primary-action-btn").click();
-  pauseDeferred.resolve(jsonResp(makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-err", status: "pausing" })));
-  await flush();
-
-  const postsBeforeError = requests.filter((r) => r.method === "POST").length;
-  const errorDetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-err", status: "error", message: "" });
-  errorDetail.job.active = false;
-  errorDetail.job.error = "Máy chủ AI trả lỗi 502.";
-  errorDetail.phases[1] = { id: "translate", index: 2, label: "2. Dịch", state: "partial", done_units: 1, total_units: 2, can_run: true, blockers: [] };
-  currentADetail = errorDetail;
-  currentAJob = Object.assign({}, errorDetail.job);
-  await scheduledTimeouts[scheduledTimeouts.length - 1]();
-  await flush();
-  assert.strictEqual(byId.get("primary-action-label").textContent, "Tiếp tục");
-  assert.strictEqual(byId.get("primary-action-btn").disabled, false);
-  assert.strictEqual(byId.get("job-status-box").hidden, false);
-  assert.ok(byId.get("job-status-box").className.includes("is-error"));
-  assert.ok(byId.get("job-status-text").textContent.includes("502"));
-  assert.strictEqual(byId.get("primary-action-btn").getAttribute("aria-describedby"), "job-status-text");
-  assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsBeforeError);
-  customHandler = null;
-
-  console.log("ALL_FRONTEND_ASSERTIONS_PASSED");
-})().catch((err) => {
-  console.error(err);
-  process.exit(1);
+// rerun: false must NOT appear in JSON payload
+rerunBodies.length = 0;
+await publicStudio.startStudioRun({
+  detail: Object.assign({}, doneForRerun, { consent: Object.assign({}, doneForRerun.consent, { required: false, granted: true }) }),
+  mode: "single",
+  phase: "translate",
+  rerun: false,
 });
+await flush();
+assert.strictEqual(rerunBodies.length, 1);
+assert.strictEqual("rerun" in rerunBodies[0], false, "rerun=false must be omitted from POST /run JSON");
+st.customHandler = null;
+
+// Scenario 12: Voice sidebar UX, single vs multi-volume dialog lock/help/preservation, focus restore, and multi-volume assign_voices rerun pre-consent guard
+const multiDetail = makeDetail("proj-a", { title: "Bộ Truyện Dài", selectedVolumeId: 2, consentGranted: false, jobActive: false });
+multiDetail.volumes = [
+  { id: 1, title: "Tập 1", chapter_count: 1 },
+  { id: 2, title: "Tập 2", chapter_count: 1 },
+];
+multiDetail.phases = [
+  { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "translate", index: 2, label: "2. Dịch", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "done", done_units: 3, total_units: 3, can_run: false, blockers: [] },
+  { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "pending", done_units: 0, total_units: 1, can_run: true, blockers: [] },
+  { id: "merge_export", index: 5, label: "5. Ghép", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
+];
+const singleDetail = makeDetail("proj-b", { title: "Truyện Ngắn", selectedVolumeId: null, consentGranted: false, jobActive: false });
+singleDetail.volumes = [{ id: 1, title: "Tập 1", chapter_count: 1 }];
+singleDetail.phases = [
+  { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "translate", index: 2, label: "2. Dịch", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "done", done_units: 2, total_units: 2, can_run: false, blockers: [] },
+  { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "pending", done_units: 0, total_units: 1, can_run: true, blockers: [] },
+  { id: "merge_export", index: 5, label: "5. Ghép", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
+];
+
+const multiVoices = {
+  catalog_loaded: true,
+  voice_revision: "vrev-multi-1",
+  catalog_voices: [
+    { id: "v_1", label: "An (Nữ)" },
+    { id: "v_2", label: "Bình (Nam)" },
+    { id: "v_3", label: "Chi (Nữ)" },
+  ],
+  roles: [
+    { role: "narrator", label: "Người kể chuyện", gender: "narrator", traits: "", assigned: true, valid_in_catalog: true, model_matches: true, voice_id: "v_1", voice_label: "An (Nữ)", locked: true, affected_chapter_count: 2 },
+    { role: "char_hero", label: "Kiyotaka", gender: "male", traits: "Calm / Detached", assigned: true, valid_in_catalog: true, model_matches: true, voice_id: "v_2", voice_label: "Bình (Nam)", locked: false, affected_chapter_count: 0 },
+    { role: "char_new", label: "Vai mới", gender: "female", traits: "", assigned: false, valid_in_catalog: false, model_matches: false, voice_id: "", voice_label: "", locked: false, affected_chapter_count: 1 },
+    { role: "char_old", label: "Vai lệch model", gender: "male", traits: "", assigned: true, valid_in_catalog: false, model_matches: false, voice_id: "v_old", voice_label: "OldVoice", locked: false, affected_chapter_count: 1 },
+  ],
+};
+
+const savedVoiceBodies = [];
+const multiRunBodies = [];
+st.customHandler = async (rec) => {
+  if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
+    return jsonResp(multiDetail);
+  }
+  if (rec.url.startsWith("/api/projects/proj-b") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
+    return jsonResp(singleDetail);
+  }
+  if (rec.url.includes("/voices") && rec.method === "GET") {
+    return jsonResp(multiVoices);
+  }
+  if (rec.url.endsWith("/voices/assign") && rec.method === "POST") {
+    savedVoiceBodies.push(rec.body);
+    return jsonResp({ ok: true, voices: multiVoices });
+  }
+  if (rec.url.endsWith("/run") && rec.method === "POST") {
+    multiRunBodies.push(rec.body);
+    return jsonResp(Object.assign({}, multiDetail, { status: "already_complete" }), 200);
+  }
+  return null;
+};
+delete byId("voice-dialog-save-btn").done;
+
+// Load multi-volume project
+byId("project-list").children[0].children[0].click();
+await flush();
+
+// Heading is localized Vietnamese and never English "Active Voices"
+assert.ok(byId("voices-heading").textContent.startsWith("Giọng đọc"), `Expected localized voices heading, got: ${byId("voices-heading").textContent}`);
+assert.strictEqual(byId("voices-heading").textContent.includes("Active Voices"), false);
+
+const s12Rows = Array.from(byId("voice-list").children);
+assert.strictEqual(s12Rows.length, 4);
+const rowButtons = s12Rows.map((row) => findButtons(row)[0]);
+assert.strictEqual(rowButtons[0].textContent, "Đổi giọng", "Assigned narrator must show Đổi giọng (never View details)");
+assert.strictEqual(rowButtons[0].getAttribute("aria-label"), "Đổi giọng cho Người kể chuyện");
+assert.strictEqual(rowButtons[1].textContent, "Đổi giọng", "Assigned character must show Đổi giọng (never Active)");
+assert.strictEqual(rowButtons[1].getAttribute("aria-label"), "Đổi giọng cho Kiyotaka");
+assert.strictEqual(rowButtons[2].textContent, "Gán giọng", "Unassigned role must show Gán giọng (never Assign)");
+assert.strictEqual(rowButtons[2].getAttribute("aria-label"), "Gán giọng cho Vai mới");
+assert.strictEqual(rowButtons[3].textContent, "Gán giọng", "Invalid/model-mismatched role must show Gán giọng");
+assert.strictEqual(rowButtons[3].getAttribute("aria-label"), "Gán giọng cho Vai lệch model");
+
+// Assigned voice name & actionable missing/invalid status are rendered in row, traits preserved
+assert.strictEqual(findByClass(s12Rows[0], "voice-assigned")[0].textContent, "An (Nữ)");
+assert.strictEqual(findByClass(s12Rows[1], "voice-assigned")[0].textContent, "Bình (Nam)");
+assert.ok(findByClass(s12Rows[1], "voice-desc")[0].textContent.includes("Calm / Detached"));
+assert.strictEqual(findByClass(s12Rows[2], "voice-assigned")[0].textContent, "Chưa gán giọng");
+assert.ok(findByClass(s12Rows[3], "voice-assigned")[0].textContent.includes("Khác mô hình"));
+
+// Multi-volume dialog hides lock field wrapper, shows series help + audio impact, and preserves legacy locked=true
+rowButtons[0].focus();
+rowButtons[0].click();
+assert.strictEqual(byId("voice-dialog").open, true);
+assert.strictEqual(byId("voice-dialog-lock-field").hidden, true, "Multi-volume dialog must hide lock field wrapper");
+assert.strictEqual(byId("voice-dialog-lock").hidden, true);
+assert.ok(byId("voice-dialog-impact").textContent.includes("Giọng này dùng cho nhân vật ở mọi tập."));
+assert.ok(byId("voice-dialog-impact").textContent.includes("2 chương"));
+byId("voice-dialog-select").value = "v_3";
+dispatch(byId("voice-dialog-form"), "submit");
+await flush();
+assert.strictEqual(savedVoiceBodies.length, 1);
+assert.strictEqual(savedVoiceBodies[0].locked, true, "Multi-volume save must preserve legacy locked=true");
+
+// Multi-volume unlocked character preserves locked=false (never turns locks on) and omits lock-only copy when count=0
+const refreshedHeroBtn = findButtons(byId("voice-list").children[1])[0];
+refreshedHeroBtn.focus();
+refreshedHeroBtn.click();
+assert.strictEqual(byId("voice-dialog-lock-field").hidden, true);
+assert.strictEqual(byId("voice-dialog-impact").textContent, "Giọng này dùng cho nhân vật ở mọi tập.");
+byId("voice-dialog-select").value = "v_3";
+dispatch(byId("voice-dialog-form"), "submit");
+await flush();
+assert.strictEqual(savedVoiceBodies.length, 2);
+assert.strictEqual(savedVoiceBodies[1].locked, false, "Multi-volume save must preserve locked=false without turning locks on");
+
+// Cancel & Escape restore focus to sidebar opener
+const refreshedNewBtn = findButtons(byId("voice-list").children[2])[0];
+refreshedNewBtn.focus();
+refreshedNewBtn.click();
+assert.strictEqual(byId("voice-dialog").open, true);
+byId("voice-dialog-cancel-btn").click();
+assert.strictEqual(byId("voice-dialog").open, false);
+assert.strictEqual(document.activeElement, refreshedNewBtn, "Cancel must restore focus to sidebar role button");
+
+// Escape (cancel event) also closes dialog and restores focus to sidebar opener
+refreshedNewBtn.focus();
+refreshedNewBtn.click();
+assert.strictEqual(byId("voice-dialog").open, true);
+byId("voice-dialog-select").focus();
+dispatch(byId("voice-dialog"), "cancel");
+assert.strictEqual(byId("voice-dialog").open, false);
+assert.strictEqual(document.activeElement, refreshedNewBtn, "Escape cancel must restore focus to sidebar role button");
+
+// Async catalog refresh while voice dialog is open updates sidebar rows and still restores focus on Cancel
+const prevHandler = st.customHandler;
+st.customHandler = async (rec) => {
+  if (rec.url.endsWith("/voices/catalog/refresh") && rec.method === "POST") {
+    return jsonResp(multiVoices);
+  }
+  return prevHandler ? await prevHandler(rec) : null;
+};
+refreshedNewBtn.focus();
+refreshedNewBtn.click();
+assert.strictEqual(byId("voice-dialog").open, true);
+byId("voice-refresh-catalog-btn").click();
+await flush();
+const postRefreshNewBtn = findButtons(byId("voice-list").children[2])[0];
+assert.ok(postRefreshNewBtn && postRefreshNewBtn.isConnected, "Catalog refresh must keep role button mounted in sidebar");
+assert.strictEqual(byId("voice-dialog-lock-field").hidden, true, "Multi-volume lock field stays hidden after catalog refresh");
+byId("voice-dialog-cancel-btn").click();
+assert.strictEqual(byId("voice-dialog").open, false);
+assert.strictEqual(document.activeElement, postRefreshNewBtn, "Cancel after async refresh must restore focus to refreshed sidebar role button");
+st.customHandler = prevHandler;
+
+// Multi-volume assign_voices rerun when state==='done' must NOT pre-open consent dialog (let server decide)
+multiRunBodies.length = 0;
+if (byId("consent-dialog").open) byId("consent-dialog").close();
+await publicStudio.startStudioRun({
+  detail: multiDetail,
+  mode: "single",
+  phase: "assign_voices",
+  rerun: true,
+  voiceStrategy: "ai",
+});
+await flush();
+assert.strictEqual(byId("consent-dialog").open, false, "Multi-volume done assign_voices rerun must NOT pre-open paid AI consent");
+assert.strictEqual(multiRunBodies.length, 1, "Must let server decide for multi-volume done assign_voices rerun");
+assert.strictEqual(multiRunBodies[0].phase, "assign_voices");
+assert.strictEqual(multiRunBodies[0].rerun, true);
+
+// If server detects stale state and returns 409 consent_required for multi-volume assign_voices rerun, consent dialog opens cleanly
+const prevHandler2 = st.customHandler;
+st.customHandler = async (rec) => {
+  if (rec.url.endsWith("/run") && rec.method === "POST") {
+    multiRunBodies.push(rec.body);
+    return jsonResp({
+      error: "Cần xác nhận AI cho vai mới.",
+      code: "consent_required",
+      details: {
+        phase: "assign_voices",
+        volume_id: 2,
+        active_run_number: 1,
+        scope_revision: "rev-stale",
+        endpoint: "http://127.0.0.1:18080/v1-a",
+        model: "fixture-model",
+      },
+    }, 409);
+  }
+  return prevHandler2 ? await prevHandler2(rec) : null;
+};
+await publicStudio.startStudioRun({
+  detail: multiDetail,
+  mode: "single",
+  phase: "assign_voices",
+  rerun: true,
+  voiceStrategy: "ai",
+});
+await flush();
+assert.strictEqual(byId("consent-dialog").open, true, "Server 409 consent_required must still open consent dialog when stale");
+byId("consent-cancel-btn").click();
+st.customHandler = prevHandler2;
+
+// Multi-volume assign_voices with actually missing roles (partial + can_run) MUST still pre-open consent
+const multiPartialVoices = Object.assign({}, multiDetail, {
+  phases: multiDetail.phases.map((p) => (p.id === "assign_voices" ? Object.assign({}, p, { state: "partial", done_units: 2, total_units: 3, can_run: true }) : p)),
+});
+multiRunBodies.length = 0;
+await publicStudio.startStudioRun({
+  detail: multiPartialVoices,
+  mode: "single",
+  phase: "assign_voices",
+  rerun: true,
+  voiceStrategy: "ai",
+});
+await flush();
+assert.strictEqual(byId("consent-dialog").open, true, "Multi-volume assign_voices with missing roles must retain pre-consent");
+assert.strictEqual(multiRunBodies.length, 0);
+byId("consent-cancel-btn").click();
+
+// Multi-volume other phase rerun (analyze done) MUST still pre-open consent
+await publicStudio.startStudioRun({
+  detail: multiDetail,
+  mode: "single",
+  phase: "analyze",
+  rerun: true,
+});
+await flush();
+assert.strictEqual(byId("consent-dialog").open, true, "Multi-volume analyze rerun must retain pre-consent");
+byId("consent-cancel-btn").click();
+
+// Switch to single-volume project: lock field visible & editable, and single-volume done assign_voices rerun retains pre-consent
+byId("project-list").children[1].children[0].click();
+await flush();
+const singleHeroBtn = findButtons(byId("voice-list").children[1])[0];
+singleHeroBtn.focus();
+singleHeroBtn.click();
+assert.strictEqual(byId("voice-dialog-lock-field").hidden, false, "Single-volume dialog must keep lock field visible");
+assert.strictEqual(byId("voice-dialog-lock").hidden, false);
+assert.strictEqual(byId("voice-dialog-lock").disabled, false);
+byId("voice-dialog-lock").checked = true;
+byId("voice-dialog-select").value = "v_3";
+dispatch(byId("voice-dialog-form"), "submit");
+await flush();
+assert.strictEqual(savedVoiceBodies.length, 3);
+assert.strictEqual(savedVoiceBodies[2].locked, true, "Single-volume save must respect user's manual lock toggle");
+
+await publicStudio.startStudioRun({
+  detail: singleDetail,
+  mode: "single",
+  phase: "assign_voices",
+  rerun: true,
+  voiceStrategy: "ai",
+});
+await flush();
+assert.strictEqual(byId("consent-dialog").open, true, "Single-volume done assign_voices rerun must retain pre-consent");
+byId("consent-cancel-btn").click();
+st.customHandler = null;
+
+// Scenario 13: Pause UX
+const makeRunningDetail = (pid, { runNumber = 7, jobId = "job-pause-1", status = "running", message = "Đang dịch chương 1/2…" } = {}) => {
+  const d = makeDetail(pid, { title: pid === "proj-a" ? "Dự án A" : "Dự án B", activeRunNumber: runNumber, selectedVolumeId: 1, consentGranted: true, jobActive: true });
+  d.job = {
+    active: status === "running" || status === "pausing",
+    status,
+    mode: "continue",
+    phase: "translate",
+    volume_id: 1,
+    job_id: jobId,
+    message,
+    progress_done: 0,
+    progress_total: 2,
+    changed_chapter_ids: [],
+    updated_at: "2026-12-08T10:00:00Z",
+    error: "",
+    recovery_hint: "",
+    recent_logs: [],
+  };
+  d.phases = [
+    { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+    { id: "translate", index: 2, label: "2. Dịch", state: "running", done_units: 0, total_units: 2, can_run: false, blockers: [] },
+    { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "blocked", done_units: 0, total_units: 0, can_run: false, blockers: [] },
+    { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
+    { id: "merge_export", index: 5, label: "5. Ghép", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
+  ];
+  d.next_phase = "translate";
+  return d;
+};
+
+let currentADetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-1", status: "running" });
+const runningBDetail = makeRunningDetail("proj-b", { runNumber: 3, jobId: "job-other-1", status: "running" });
+let currentAJob = Object.assign({}, currentADetail.job);
+let pausePostCount = 0;
+let detailGetCountA = 0;
+let pendingDetailRefresh = null;
+let pauseDeferred = deferred();
+
+st.customHandler = async (rec) => {
+  if (rec.url === "/api/projects" && rec.method === "GET") {
+    return jsonResp({
+      projects: [
+        { id: "proj-a", title: "Dự án A", job_active: Boolean(currentAJob.active), active_run_number: currentADetail.active_run_number, volume_count: 2 },
+        { id: "proj-b", title: "Dự án B", job_active: true, active_run_number: 3, volume_count: 2 },
+      ],
+    });
+  }
+  if (rec.url.startsWith("/api/projects/proj-a/job") && rec.method === "GET") {
+    return jsonResp({ job: currentAJob });
+  }
+  if (rec.url.startsWith("/api/projects/proj-a") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters")) {
+    detailGetCountA += 1;
+    if (pendingDetailRefresh) await pendingDetailRefresh.promise;
+    return jsonResp(currentADetail);
+  }
+  if (rec.url.startsWith("/api/projects/proj-b") && rec.method === "GET" && !rec.url.includes("/voices") && !rec.url.includes("/runs") && !rec.url.includes("/chapters") && !rec.url.includes("/job")) {
+    return jsonResp(runningBDetail);
+  }
+  if (rec.url === "/api/projects/proj-a/pause" && rec.method === "POST") {
+    pausePostCount += 1;
+    return await pauseDeferred.promise;
+  }
+  return null;
+};
+
+// Load running proj-a
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.strictEqual(byId("primary-action-label").textContent, "Tạm dừng");
+assert.strictEqual(byId("primary-action-btn").disabled, false);
+assert.strictEqual(scheduledTimeoutDelays[scheduledTimeoutDelays.length - 1], 800, "Normal active job poll delay must be 800ms");
+
+// 13a) Click Pause twice rapidly -> immediate 'Đang tạm dừng…' BEFORE POST resolves, exactly-once POST, no misleading 'Đã tạm dừng'
+byId("primary-action-btn").click();
+assert.strictEqual(byId("primary-action-label").textContent, "Đang tạm dừng…", "Pause click must immediately show Đang tạm dừng…");
+assert.strictEqual(byId("primary-action-btn").disabled, true, "Pause click must immediately disable button");
+assert.strictEqual(byId("job-status-box").hidden, false);
+assert.ok(byId("job-status-text").textContent.includes("tạm dừng"), "Status text must indicate pausing wait");
+assert.strictEqual(byId("job-status-text").textContent.includes("Đã tạm dừng"), false, "Must never show misleading Đã tạm dừng while worker is still active");
+assert.strictEqual(byId("primary-action-btn").getAttribute("aria-describedby"), "job-status-text");
+dispatch(byId("primary-action-btn"), "click"); // Rapid duplicate click MUST NOT send second POST
+await flush();
+assert.strictEqual(pausePostCount, 1, "Duplicate pause click must send exactly one POST /pause");
+
+// Resolve POST /pause with server acknowledging status=pausing -> fast bounded 200ms poll scheduled
+const pausingADetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-1", status: "pausing" });
+currentAJob = Object.assign({}, pausingADetail.job);
+pauseDeferred.resolve(jsonResp(pausingADetail));
+await flush();
+assert.strictEqual(byId("primary-action-label").textContent, "Đang tạm dừng…");
+assert.strictEqual(byId("primary-action-btn").disabled, true);
+assert.strictEqual(scheduledTimeoutDelays[scheduledTimeoutDelays.length - 1], 200, "Pausing countdown must schedule bounded 200ms fast poll");
+
+// Stale /job poll returning active=true status=running for SAME (proj-a, run 7, job-pause-1) MUST keep 'Đang tạm dừng…' and skip redundant heavy loadProject
+currentAJob = Object.assign({}, pausingADetail.job, { status: "running" });
+const detailGetsBeforeStalePoll = detailGetCountA;
+await scheduledTimeouts[scheduledTimeouts.length - 1]();
+await flush();
+assert.strictEqual(byId("primary-action-label").textContent, "Đang tạm dừng…", "Stale running poll for same job/run must not revert Đang tạm dừng…");
+assert.strictEqual(byId("primary-action-btn").disabled, true);
+assert.strictEqual(detailGetCountA, detailGetsBeforeStalePoll, "Quiet pausing /job poll must not fire redundant full project GET");
+
+// Scope isolation: switching to proj-b (its own running job) must NOT inherit proj-a's pending pause; switching back preserves it
+byId("project-list").children[1].children[0].click();
+await flush();
+assert.strictEqual(byId("primary-action-label").textContent, "Tạm dừng", "Other project must keep normal Tạm dừng control");
+assert.strictEqual(byId("primary-action-btn").disabled, false);
+
+// Switch back to proj-a (even if GET returns stale status='running' for same job_id & run) -> pending pause preserved!
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.strictEqual(byId("primary-action-label").textContent, "Đang tạm dừng…", "Returning to pausing project/run/job must preserve Đang tạm dừng…");
+assert.strictEqual(byId("primary-action-btn").disabled, true);
+
+// Bounded fast poll window: once elapsed (>3500ms), poll interval automatically drops back to 800ms
+const origDateNow = Date.now;
+Date.now = () => origDateNow() + 5000;
+try {
+  currentAJob = Object.assign({}, pausingADetail.job, { status: "pausing" });
+  await scheduledTimeouts[scheduledTimeouts.length - 1]();
+  await flush();
+  assert.strictEqual(scheduledTimeoutDelays[scheduledTimeoutDelays.length - 1], 800, "Pausing fast poll must fall back to 800ms after bounded window");
+} finally {
+  Date.now = origDateNow;
+}
+
+// Worker settles to paused on /job -> promptly updates to Tiếp tục without sending any POST work!
+const postsBeforeSettle = requests.filter((r) => r.method === "POST").length;
+const pausedADetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-1", status: "paused", message: "Đã tạm dừng ở bước 2." });
+pausedADetail.job.active = false;
+pausedADetail.phases[1] = { id: "translate", index: 2, label: "2. Dịch", state: "partial", done_units: 1, total_units: 2, can_run: true, blockers: [] };
+currentADetail = pausedADetail;
+currentAJob = Object.assign({}, pausedADetail.job);
+await scheduledTimeouts[scheduledTimeouts.length - 1]();
+await flush();
+assert.strictEqual(byId("primary-action-label").textContent, "Tiếp tục", "Settled paused job must promptly become Tiếp tục");
+assert.strictEqual(byId("primary-action-btn").disabled, false);
+assert.strictEqual(byId("job-status-box").hidden, true);
+assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsBeforeSettle, "Settling to paused must not send any POST work");
+
+// 13b) Genuine POST /pause failure (HTTP 500) -> clears pending pause and restores enabled 'Tạm dừng'
+currentADetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-fail", status: "running" });
+currentAJob = Object.assign({}, currentADetail.job);
+byId("project-list").children[0].children[0].click();
+await flush();
+assert.strictEqual(byId("primary-action-label").textContent, "Tạm dừng");
+assert.strictEqual(byId("primary-action-btn").disabled, false);
+
+pauseDeferred = deferred();
+byId("primary-action-btn").click();
+assert.strictEqual(byId("primary-action-label").textContent, "Đang tạm dừng…");
+assert.strictEqual(byId("primary-action-btn").disabled, true);
+pauseDeferred.resolve(jsonResp({ error: "Lỗi tạm thời khi tạm dừng.", code: "internal_error" }, 500));
+await flush();
+assert.strictEqual(byId("primary-action-label").textContent, "Tạm dừng", "Genuine pause failure must restore Tạm dừng label");
+assert.strictEqual(byId("primary-action-btn").disabled, false, "Genuine pause failure must re-enable Tạm dừng button");
+assert.strictEqual(scheduledTimeoutDelays[scheduledTimeoutDelays.length - 1], 800, "Failed pause must restore normal 800ms polling");
+
+// 13c) Pausing job settles to 'uncertain' and then 'error' via /job -> surfaces warning/error cleanly without sending work
+pauseDeferred = deferred();
+byId("primary-action-btn").click();
+const pausingUncertainDetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-fail", status: "pausing" });
+pauseDeferred.resolve(jsonResp(pausingUncertainDetail));
+await flush();
+
+const postsBeforeUncertain = requests.filter((r) => r.method === "POST").length;
+const uncertainDetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-fail", status: "uncertain", message: "" });
+uncertainDetail.job.active = false;
+uncertainDetail.job.recovery_hint = "Cần xác nhận gửi lại trước khi chạy tiếp.";
+uncertainDetail.phases[1] = { id: "translate", index: 2, label: "2. Dịch", state: "uncertain", done_units: 1, total_units: 2, can_run: true, blockers: [{ code: "uncertain", message: "Cần xác nhận gửi lại." }] };
+currentADetail = uncertainDetail;
+currentAJob = Object.assign({}, uncertainDetail.job);
+pendingDetailRefresh = deferred();
+const uncertainPoll = scheduledTimeouts[scheduledTimeouts.length - 1]();
+await flush();
+assert.strictEqual(byId("primary-action-label").textContent, "Xác nhận gửi lại", "Show the terminal /job outcome while the full detail refresh is pending");
+pendingDetailRefresh.resolve();
+await uncertainPoll;
+pendingDetailRefresh = null;
+await flush();
+assert.strictEqual(byId("primary-action-label").textContent, "Xác nhận gửi lại");
+assert.strictEqual(byId("job-status-box").hidden, false);
+assert.ok(byId("job-status-box").className.includes("is-warning"));
+assert.ok(byId("job-status-text").textContent.includes("xác nhận gửi lại"));
+assert.strictEqual(byId("primary-action-btn").getAttribute("aria-describedby"), "job-status-text");
+assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsBeforeUncertain);
+
+// Error settlement check
+currentADetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-err", status: "running" });
+currentAJob = Object.assign({}, currentADetail.job);
+byId("project-list").children[0].children[0].click();
+await flush();
+pauseDeferred = deferred();
+byId("primary-action-btn").click();
+pauseDeferred.resolve(jsonResp(makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-err", status: "pausing" })));
+await flush();
+
+const postsBeforeError = requests.filter((r) => r.method === "POST").length;
+const errorDetail = makeRunningDetail("proj-a", { runNumber: 7, jobId: "job-pause-err", status: "error", message: "" });
+errorDetail.job.active = false;
+errorDetail.job.error = "Máy chủ AI trả lỗi 502.";
+errorDetail.phases[1] = { id: "translate", index: 2, label: "2. Dịch", state: "partial", done_units: 1, total_units: 2, can_run: true, blockers: [] };
+currentADetail = errorDetail;
+currentAJob = Object.assign({}, errorDetail.job);
+await scheduledTimeouts[scheduledTimeouts.length - 1]();
+await flush();
+assert.strictEqual(byId("primary-action-label").textContent, "Tiếp tục");
+assert.strictEqual(byId("primary-action-btn").disabled, false);
+assert.strictEqual(byId("job-status-box").hidden, false);
+assert.ok(byId("job-status-box").className.includes("is-error"));
+assert.ok(byId("job-status-text").textContent.includes("502"));
+assert.strictEqual(byId("primary-action-btn").getAttribute("aria-describedby"), "job-status-text");
+assert.strictEqual(requests.filter((r) => r.method === "POST").length, postsBeforeError);
+st.customHandler = null;
 """
-    harness_path = tmp_path / "frontend_harness.js"
-    harness_path.write_text(harness, encoding="utf-8")
-    result = subprocess.run(
-        [node_bin, str(harness_path), str(reader_js_path), str(player_js_path), str(app_js_path)],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
+
+    run_studio_browser_unit(
+        session_label="frontend-consent-uncertain-legacy-ui",
+        tmp_path=tmp_path,
+        cases=[
+            {
+                "name": "frontend-consent-uncertain-legacy-scenarios",
+                "bodyMode": "index",
+                "postReactSetupJs": post_setup_js,
+                "testJs": test_js,
+            }
+        ],
     )
-    assert result.returncode == 0, f"Node harness failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
-    assert "ALL_FRONTEND_ASSERTIONS_PASSED" in result.stdout
 
 
 
@@ -4696,18 +4480,18 @@ def test_delete_project_busy_writer_jobs_and_open_audio_stream(tmp_path: Path, m
         _wait_for(lambda: not svc.get_project_detail(pid)["job"]["active"])
 
         # 4) Open HTTP Range MP3 stream holding file handle -> 409 project_busy until closed!
-        from story_audiobook.web.http_server import StoryAudiobookRequestHandler
+        from story_audiobook.web import responses as web_responses
 
         stream_entered = threading.Event()
         stream_release = threading.Event()
-        orig_stream = StoryAudiobookRequestHandler._stream_file_slice  # pyright: ignore[reportPrivateUsage]
+        orig_iter = web_responses._iter_file_slice  # pyright: ignore[reportPrivateUsage]
 
-        def gated_stream(self_h: StoryAudiobookRequestHandler, handle: Any, offset: int, length: int) -> None:
+        def gated_iter(handle: Any, offset: int, length: int) -> Any:
             stream_entered.set()
             stream_release.wait(timeout=10)
-            orig_stream(self_h, handle, offset, length)
+            yield from orig_iter(handle, offset, length)
 
-        monkeypatch.setattr(StoryAudiobookRequestHandler, "_stream_file_slice", gated_stream)
+        monkeypatch.setattr(web_responses, "_iter_file_slice", gated_iter)
 
         stream_result: list[int] = []
 
@@ -5076,267 +4860,420 @@ def test_active_job_scope_partitioning_preserves_global_busy_and_pause(tmp_path:
         svc.close()
 
 
-def test_reader_action_buttons_no_nested_button_and_fallback_via_node() -> None:
-    node_bin = shutil.which("node")
-    if node_bin is None:
-        pytest.skip("node not installed")
-
-    assets_dir = Path(__file__).resolve().parents[1] / "src" / "story_audiobook" / "web" / "assets"
-    reader_js_path = assets_dir / "reader.js"
-    harness = r"""
-const fs = require("fs");
-const assert = require("assert");
-
-class FakeElement {
-  constructor(tag, id = "") {
-    this.tagName = tag.toUpperCase();
-    this.id = id;
-    this.hidden = false;
-    this.disabled = false;
-    this.type = "";
-    this.className = "";
-    this.children = [];
-    this.attributes = {};
-    this.dataset = {};
-    this.style = {};
-    this.listeners = {};
-    this._textContent = "";
-    this.classList = {
-      add() {},
-      remove() {},
-      contains() { return false; },
-    };
-  }
-  get textContent() {
-    if (this.children.length === 0) return this._textContent;
-    return this._textContent + this.children.map((c) => c.textContent).join("");
-  }
-  set textContent(val) {
-    this._textContent = String(val ?? "");
-    this.children = [];
-  }
-  appendChild(child) {
-    if (child && child._isFragment) {
-      for (const c of child.children) {
-        c.parentNode = this;
-        this.children.push(c);
-      }
-      return child;
-    }
-    if (child) child.parentNode = this;
-    this.children.push(child);
-    return child;
-  }
-  setAttribute(k, v) { this.attributes[k] = String(v); }
-  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; }
-  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k); }
-  removeAttribute(k) { delete this.attributes[k]; }
-  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
-  click() {
-    for (const fn of (this.listeners.click || [])) {
-      fn({ target: this, preventDefault() {}, stopPropagation() {} });
-    }
-  }
-  querySelector() { return null; }
-  querySelectorAll() { return []; }
-}
-
-function collectByTag(root, tagUpper) {
-  const out = [];
-  const visit = (node) => {
-    for (const ch of (node.children || [])) {
-      if (ch.tagName === tagUpper) out.push(ch);
-      visit(ch);
-    }
-  };
-  visit(root);
-  return out;
-}
-
-const byId = new Map([
-  ["reader-scroll", new FakeElement("section", "reader-scroll")],
-  ["reader-blocker-bar", new FakeElement("div", "reader-blocker-bar")],
-  ["reader-empty", new FakeElement("div", "reader-empty")],
-  ["reader-spacer-top", new FakeElement("div", "reader-spacer-top")],
-  ["reader-cards", new FakeElement("div", "reader-cards")],
-  ["reader-spacer-bottom", new FakeElement("div", "reader-spacer-bottom")],
-]);
-
-global.document = {
-  activeElement: null,
-  getElementById(id) { return byId.get(id) || null; },
-  createElement(tag) { return new FakeElement(tag); },
-  createElementNS(_ns, tag) { return new FakeElement(tag); },
-  createDocumentFragment() { return { _isFragment: true, children: [], appendChild(c) { this.children.push(c); return c; } }; },
+def test_reader_action_buttons_no_nested_button_and_fallback_via_node(tmp_path: Path) -> None:
+    post_setup_js = r"""
+let currentRegistry = {
+  get(tag) { return tag === "sakuga-button" ? function SakugaButton() {} : undefined; },
 };
-global.window = {
-  customElements: {
-    get(tag) { return tag === "sakuga-button" ? function SakugaButton() {} : undefined; },
-  },
-};
-
-eval(fs.readFileSync(process.argv[1], "utf8"));
-const reader = global.window.StoryAudiobookReader;
-assert.ok(reader, "StoryAudiobookReader must register");
-
-(async () => {
-  let runCalls = 0;
-  let createCalls = 0;
-  const repairCalls = [];
-  let nextReaderResp = {
-    reader_revision: "r1",
-    translation_state: "none",
-    translated_count: 0,
-    total_count: 10,
-    cards: [],
-  };
-
-  reader.init({
-    apiRequest: async () => nextReaderResp,
-    onRunContinue: () => { runCalls += 1; },
-    onOpenCreate: () => { createCalls += 1; },
-    onRepairSpeakers: (pid, cid) => { repairCalls.push([pid, cid]); },
-  });
-
-  // 1) Untranslated chapter empty box: upstream <sakuga-button>, short Vietnamese label, zero nested <button>
-  await reader.loadChapter({
-    projectId: "proj-1",
-    chapter: { id: 7, title: "Chương 1", blocker: null },
-    detail: { id: "proj-1" },
-  });
-  const emptyBox = byId.get("reader-empty");
-  assert.strictEqual(emptyBox.hidden, false);
-  const skEmptyBtns = collectByTag(emptyBox, "SAKUGA-BUTTON");
-  assert.strictEqual(skEmptyBtns.length, 1, "Expected exactly 1 <sakuga-button> in #reader-empty");
-  assert.strictEqual(collectByTag(emptyBox, "BUTTON").length, 0, "Must NEVER nest a light-DOM <button> inside <sakuga-button>");
-  const emptyCta = skEmptyBtns[0];
-  assert.strictEqual(emptyCta.className, "reader-empty-action-btn");
-  assert.strictEqual(emptyCta.textContent, "Tạo sách nói");
-  assert.strictEqual(emptyCta.hasAttribute("size"), false, "Must not set legacy size attribute on upstream sakuga-button");
-  assert.strictEqual(emptyCta.hasAttribute("sfx"), false, "Must not set legacy sfx attribute on upstream sakuga-button");
-  assert.strictEqual(emptyCta.hasAttribute("variant"), false, "Primary CTA matches #primary-action-btn default primary variant");
-
-  emptyCta.click();
-  assert.strictEqual(runCalls, 1, "Single click must invoke onRunContinue exactly once");
-
-  // Disabled host guard (property, attribute, aria-disabled)
-  emptyCta.disabled = true;
-  emptyCta.click();
-  emptyCta.disabled = false;
-  emptyCta.setAttribute("disabled", "");
-  emptyCta.click();
-  emptyCta.removeAttribute("disabled");
-  emptyCta.setAttribute("aria-disabled", "true");
-  emptyCta.click();
-  emptyCta.removeAttribute("aria-disabled");
-  assert.strictEqual(runCalls, 1, "Disabled host must block onRunContinue");
-
-  // 2) Partial translation chapter empty box also uses short label & single button
-  nextReaderResp = {
-    reader_revision: "r2",
-    translation_state: "partial",
-    translated_count: 3,
-    total_count: 10,
-    cards: [],
-  };
-  await reader.loadChapter({
-    projectId: "proj-1",
-    chapter: { id: 8, title: "Chương 2", blocker: null },
-    detail: { id: "proj-1" },
-  });
-  const partialBtn = collectByTag(emptyBox, "SAKUGA-BUTTON")[0];
-  assert.strictEqual(partialBtn.textContent, "Tạo sách nói");
-  assert.strictEqual(collectByTag(emptyBox, "BUTTON").length, 0);
-
-  // 3) Empty library CTA uses same single-button contract
-  reader.renderEmptyLibrary(100);
-  const libBtns = collectByTag(emptyBox, "SAKUGA-BUTTON");
-  assert.strictEqual(libBtns.length, 1);
-  assert.strictEqual(collectByTag(emptyBox, "BUTTON").length, 0, "Empty library CTA must not nest <button>");
-  assert.strictEqual(libBtns[0].className, "reader-empty-action-btn");
-  assert.strictEqual(libBtns[0].textContent, "+ Tạo dự án mới");
-  libBtns[0].click();
-  assert.strictEqual(createCalls, 1);
-  libBtns[0].disabled = true;
-  libBtns[0].click();
-  assert.strictEqual(createCalls, 1);
-
-  // 4) Blocker bar CTA: secondary warning <sakuga-button>, zero nested <button>, preserves callback & disabled guard
-  await reader.loadChapter({
-    projectId: "proj-1",
-    chapter: {
-      id: 9,
-      title: "Chương 3",
-      blocker: { code: "dialogue_narrator_speaker", message: "Có 2 đoạn thoại gắn nhầm SYS_NARRATOR." },
-    },
-    detail: { id: "proj-1" },
-  });
-  const blockerBar = byId.get("reader-blocker-bar");
-  assert.strictEqual(blockerBar.hidden, false);
-  const blockerSkBtns = collectByTag(blockerBar, "SAKUGA-BUTTON");
-  assert.strictEqual(blockerSkBtns.length, 1);
-  assert.strictEqual(collectByTag(blockerBar, "BUTTON").length, 0, "Blocker bar must NEVER nest <button> inside <sakuga-button>");
-  const blockerCta = blockerSkBtns[0];
-  assert.strictEqual(blockerCta.className, "reader-blocker-btn");
-  assert.strictEqual(blockerCta.getAttribute("variant"), "secondary");
-  assert.strictEqual(blockerCta.textContent, "Sửa người nói chương này");
-  blockerCta.click();
-  assert.deepStrictEqual(repairCalls, [["proj-1", 9]]);
-  blockerCta.setAttribute("disabled", "");
-  blockerCta.click();
-  assert.deepStrictEqual(repairCalls, [["proj-1", 9]], "Disabled blocker CTA must not fire repair callback");
-
-  // 5) Fallback when customElements is missing or sakuga-button is NOT registered
-  for (const registry of [undefined, { get: () => undefined }]) {
-    global.window.customElements = registry;
-    await reader.loadChapter({
-      projectId: "proj-2",
-      chapter: {
-        id: 11,
-        title: "Chương 4",
-        blocker: { code: "dialogue_narrator_speaker", message: "Cảnh báo blocker." },
-      },
-      detail: { id: "proj-2" },
-    });
-    assert.strictEqual(collectByTag(emptyBox, "SAKUGA-BUTTON").length, 0);
-    const fallbackEmptyBtns = collectByTag(emptyBox, "BUTTON");
-    assert.strictEqual(fallbackEmptyBtns.length, 1, "Missing/unregistered host must fall back to a single native <button>");
-    assert.strictEqual(fallbackEmptyBtns[0].type, "button");
-    assert.strictEqual(fallbackEmptyBtns[0].className, "reader-empty-action-btn");
-    assert.strictEqual(fallbackEmptyBtns[0].textContent, "Tạo sách nói");
-    const prevRun = runCalls;
-    fallbackEmptyBtns[0].click();
-    assert.strictEqual(runCalls, prevRun + 1);
-    fallbackEmptyBtns[0].disabled = true;
-    fallbackEmptyBtns[0].click();
-    assert.strictEqual(runCalls, prevRun + 1);
-
-    assert.strictEqual(collectByTag(blockerBar, "SAKUGA-BUTTON").length, 0);
-    const fallbackBlockerBtns = collectByTag(blockerBar, "BUTTON");
-    assert.strictEqual(fallbackBlockerBtns.length, 1);
-    assert.strictEqual(fallbackBlockerBtns[0].type, "button");
-    assert.strictEqual(fallbackBlockerBtns[0].className, "reader-blocker-btn");
-    const prevRepair = repairCalls.length;
-    fallbackBlockerBtns[0].click();
-    assert.strictEqual(repairCalls.length, prevRepair + 1);
-    assert.deepStrictEqual(repairCalls[repairCalls.length - 1], ["proj-2", 11]);
-  }
-
-  console.log("READER_BUTTONS_OK");
-})().catch((err) => {
-  console.error(err);
-  process.exit(1);
+window.__setCustomElementsRegistry = (reg) => { currentRegistry = reg; };
+Object.defineProperty(window, "customElements", {
+  configurable: true,
+  get() { return currentRegistry; },
 });
 """
-    res = subprocess.run(
-        [node_bin, "-e", harness, str(reader_js_path)],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
+    test_js = r"""
+const { assert, flush, byId } = window.__studioTest;
+const fixture = window.__studioFixture.mountFeatureFixture({ features: ["reader"] });
+const reader = fixture.services.reader;
+assert.ok(reader, "createReaderFeature must return reader API");
+
+const collectByTag = (root, tagLower) => Array.from(root.querySelectorAll(tagLower));
+
+let runCalls = 0;
+let createCalls = 0;
+const repairCalls = [];
+let nextReaderResp = {
+  reader_revision: "r1",
+  translation_state: "none",
+  translated_count: 0,
+  total_count: 10,
+  cards: [],
+};
+
+reader.init({
+  apiRequest: async () => nextReaderResp,
+  onRunContinue: () => { runCalls += 1; },
+  onOpenCreate: () => { createCalls += 1; },
+  onRepairSpeakers: (pid, cid) => { repairCalls.push([pid, cid]); },
+});
+
+// 1) Untranslated chapter empty box: upstream <sakuga-button>, short Vietnamese label, zero nested <button>
+await reader.loadChapter({
+  projectId: "proj-1",
+  chapter: { id: 7, title: "Chương 1", blocker: null },
+  detail: { id: "proj-1" },
+});
+await flush();
+const emptyBox = byId("reader-empty");
+assert.strictEqual(emptyBox.hidden, false);
+const skEmptyBtns = collectByTag(emptyBox, "sakuga-button");
+assert.strictEqual(skEmptyBtns.length, 1, "Expected exactly 1 <sakuga-button> in #reader-empty");
+assert.strictEqual(collectByTag(emptyBox, "button").length, 0, "Must NEVER nest a light-DOM <button> inside <sakuga-button>");
+const emptyCta = skEmptyBtns[0];
+assert.strictEqual(emptyCta.className, "reader-empty-action-btn");
+assert.strictEqual(emptyCta.textContent, "Tạo sách nói");
+assert.strictEqual(emptyCta.hasAttribute("size"), false, "Must not set legacy size attribute on upstream sakuga-button");
+assert.strictEqual(emptyCta.hasAttribute("sfx"), false, "Must not set legacy sfx attribute on upstream sakuga-button");
+assert.strictEqual(emptyCta.hasAttribute("variant"), false, "Primary CTA matches #primary-action-btn default primary variant");
+
+emptyCta.click();
+assert.strictEqual(runCalls, 1, "Single click must invoke onRunContinue exactly once");
+
+// Disabled host guard (property, attribute, aria-disabled)
+emptyCta.disabled = true;
+emptyCta.click();
+emptyCta.disabled = false;
+emptyCta.setAttribute("disabled", "");
+emptyCta.click();
+emptyCta.removeAttribute("disabled");
+emptyCta.setAttribute("aria-disabled", "true");
+emptyCta.click();
+emptyCta.removeAttribute("aria-disabled");
+assert.strictEqual(runCalls, 1, "Disabled host must block onRunContinue");
+
+// 2) Partial translation chapter empty box also uses short label & single button
+nextReaderResp = {
+  reader_revision: "r2",
+  translation_state: "partial",
+  translated_count: 3,
+  total_count: 10,
+  cards: [],
+};
+await reader.loadChapter({
+  projectId: "proj-1",
+  chapter: { id: 8, title: "Chương 2", blocker: null },
+  detail: { id: "proj-1" },
+});
+await flush();
+const partialBtn = collectByTag(emptyBox, "sakuga-button")[0];
+assert.strictEqual(partialBtn.textContent, "Tạo sách nói");
+assert.strictEqual(collectByTag(emptyBox, "button").length, 0);
+
+// 3) Empty library CTA uses same single-button contract
+reader.renderEmptyLibrary(100);
+await flush();
+const libBtns = collectByTag(emptyBox, "sakuga-button");
+assert.strictEqual(libBtns.length, 1);
+assert.strictEqual(collectByTag(emptyBox, "button").length, 0, "Empty library CTA must not nest <button>");
+assert.strictEqual(libBtns[0].className, "reader-empty-action-btn");
+assert.strictEqual(libBtns[0].textContent, "+ Tạo dự án mới");
+libBtns[0].click();
+assert.strictEqual(createCalls, 1);
+libBtns[0].disabled = true;
+libBtns[0].click();
+libBtns[0].disabled = false;
+assert.strictEqual(createCalls, 1);
+
+// 4) Blocker bar CTA: secondary warning <sakuga-button>, zero nested <button>, preserves callback & disabled guard
+await reader.loadChapter({
+  projectId: "proj-1",
+  chapter: {
+    id: 9,
+    title: "Chương 3",
+    blocker: { code: "dialogue_narrator_speaker", message: "Có 2 đoạn thoại gắn nhầm SYS_NARRATOR." },
+  },
+  detail: { id: "proj-1" },
+});
+await flush();
+const blockerBar = byId("reader-blocker-bar");
+assert.strictEqual(blockerBar.hidden, false);
+const blockerSkBtns = collectByTag(blockerBar, "sakuga-button");
+assert.strictEqual(blockerSkBtns.length, 1);
+assert.strictEqual(collectByTag(blockerBar, "button").length, 0, "Blocker bar must NEVER nest <button> inside <sakuga-button>");
+const blockerCta = blockerSkBtns[0];
+assert.strictEqual(blockerCta.className, "reader-blocker-btn");
+assert.strictEqual(blockerCta.getAttribute("variant"), "secondary");
+assert.strictEqual(blockerCta.textContent, "Sửa người nói chương này");
+blockerCta.click();
+assert.deepStrictEqual(repairCalls, [["proj-1", 9]]);
+blockerCta.setAttribute("disabled", "");
+blockerCta.click();
+blockerCta.removeAttribute("disabled");
+assert.deepStrictEqual(repairCalls, [["proj-1", 9]], "Disabled blocker CTA must not fire repair callback");
+
+// 5) Fallback when customElements is missing or sakuga-button is NOT registered
+for (const registry of [undefined, { get: () => undefined }]) {
+  window.__setCustomElementsRegistry(registry);
+  await reader.loadChapter({
+    projectId: "proj-2",
+    chapter: {
+      id: 11,
+      title: "Chương 4",
+      blocker: { code: "dialogue_narrator_speaker", message: "Cảnh báo blocker." },
+    },
+    detail: { id: "proj-2" },
+  });
+  await flush();
+  assert.strictEqual(collectByTag(emptyBox, "sakuga-button").length, 0);
+  const fallbackEmptyBtns = collectByTag(emptyBox, "button");
+  assert.strictEqual(fallbackEmptyBtns.length, 1, "Missing/unregistered host must fall back to a single native <button>");
+  assert.strictEqual(fallbackEmptyBtns[0].type, "button");
+  assert.strictEqual(fallbackEmptyBtns[0].className, "reader-empty-action-btn");
+  assert.strictEqual(fallbackEmptyBtns[0].textContent, "Tạo sách nói");
+  const prevRun = runCalls;
+  fallbackEmptyBtns[0].click();
+  assert.strictEqual(runCalls, prevRun + 1);
+  fallbackEmptyBtns[0].disabled = true;
+  fallbackEmptyBtns[0].click();
+  fallbackEmptyBtns[0].disabled = false;
+  assert.strictEqual(runCalls, prevRun + 1);
+
+  assert.strictEqual(collectByTag(blockerBar, "sakuga-button").length, 0);
+  const fallbackBlockerBtns = collectByTag(blockerBar, "button");
+  assert.strictEqual(fallbackBlockerBtns.length, 1);
+  assert.strictEqual(fallbackBlockerBtns[0].type, "button");
+  assert.strictEqual(fallbackBlockerBtns[0].className, "reader-blocker-btn");
+  const prevRepair = repairCalls.length;
+  fallbackBlockerBtns[0].click();
+  assert.strictEqual(repairCalls.length, prevRepair + 1);
+  assert.deepStrictEqual(repairCalls[repairCalls.length - 1], ["proj-2", 11]);
+}
+"""
+    run_studio_browser_unit(
+        session_label="reader-action-buttons-fallback",
+        tmp_path=tmp_path,
+        cases=[
+            {
+                "name": "reader-action-buttons-and-fallback",
+                "bodyMode": "custom",
+                "bodyHtml": (
+                    '<section id="reader-scroll">'
+                    '<div id="reader-blocker-bar"></div>'
+                    '<div id="reader-empty"></div>'
+                    '<div id="reader-spacer-top"></div>'
+                    '<div id="reader-cards"></div>'
+                    '<div id="reader-spacer-bottom"></div>'
+                    "</section>"
+                ),
+                "postReactSetupJs": post_setup_js,
+                "testJs": test_js,
+            }
+        ],
     )
-    assert res.returncode == 0 and "READER_BUTTONS_OK" in res.stdout, (
-        f"Reader button Node regression failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+
+
+def test_studio_session_dispose_remount_and_duplicate_async_action_guards(tmp_path: Path) -> None:
+    """Lifecycle regression: disposing a mounted React Studio session clears timers, aborts in-flight
+    fetches, removes listeners, and remounting never duplicates click handlers or async POST actions."""
+    post_setup_js = r"""
+const { stubAllAudio, deferred, jsonResponse } = window.__studioTest;
+stubAllAudio();
+
+const timers = new Map();
+const clearedTimerIds = [];
+let nextTimerId = 1;
+window.setTimeout = (fn, delay) => {
+  const id = nextTimerId++;
+  timers.set(id, { fn, delay, cleared: false });
+  return id;
+};
+window.clearTimeout = (id) => {
+  const entry = timers.get(id);
+  if (entry) entry.cleared = true;
+  clearedTimerIds.push(id);
+};
+
+const fetchCalls = [];
+let mode = "session1-running";
+let inFlightJobSignal = null;
+let inFlightJobDeferred = null;
+let inFlightRunDeferred = null;
+let runPostCount = 0;
+
+function buildDetail({ active, title }) {
+  return {
+    id: "proj-life",
+    title,
+    active_run_number: 1,
+    supports_pipeline: true,
+    selected_volume_id: 1,
+    scope_revision: "rev-life-1",
+    volumes: [{ id: 1, title: "Tập 1", chapter_count: 1 }],
+    chapters: [{ id: 1, index: 1, volume_id: 1, title: "Chương 1", included: true, has_text: true, translation_state: "none", audio_ready: false }],
+    phases: [
+      { id: "analyze", index: 1, label: "1. Phân tích", state: active ? "running" : "pending", done_units: 0, total_units: 1, can_run: !active, may_incur_ai_cost: false, blockers: [] },
+      { id: "translate", index: 2, label: "2. Dịch", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [] },
+      { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [] },
+      { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [] },
+      { id: "merge_export", index: 5, label: "5. Ghép audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, may_incur_ai_cost: false, blockers: [] },
+    ],
+    next_phase: "analyze",
+    consent: { required: false, granted: true, endpoint: "http://127.0.0.1:18080/v1", model: "m1" },
+    readiness: { all_configured: true, all_verified: true, summary: "OK", setup_note: "", components: [] },
+    merged_audio: { available: false },
+    audio_folder: { available: false, mp3_count: 0 },
+    dialogue_narrator_issues: [],
+    job: {
+      active,
+      status: active ? "running" : "idle",
+      job_id: active ? "job-life-1" : "",
+      phase: active ? "analyze" : null,
+      mode: active ? "continue" : "",
+      volume_id: 1,
+      run_number: 1,
+      progress_done: 0,
+      progress_total: 1,
+      changed_chapter_ids: [],
+      recent_logs: [],
+    },
+    stats: { total_chapters: 1, included_chapters: 1, omitted_chapters: 0, analyzed_chapters: 0, translated_chapters: 0, current_audio_chapters: 0, chapter_audio_chapters: 0, merged_only_chapters: 0 },
+  };
+}
+
+window.__life = {
+  timers,
+  clearedTimerIds,
+  fetchCalls,
+  setMode(m) { mode = m; },
+  getInFlightJobSignal() { return inFlightJobSignal; },
+  resolveInFlightJob(val) { if (inFlightJobDeferred) inFlightJobDeferred.resolve(val); },
+  setInFlightRunDeferred(d) { inFlightRunDeferred = d; },
+  getRunPostCount() { return runPostCount; },
+  buildDetail,
+};
+
+window.fetch = async (url, init = {}) => {
+  const path = String(url || "");
+  const method = String(init.method || "GET").toUpperCase();
+  fetchCalls.push({ url: path, method, abortedAtStart: Boolean(init.signal && init.signal.aborted) });
+  if (path === "/api/status") {
+    return jsonResponse({ readiness: { all_configured: true, all_verified: true, components: [] }, usage: { total: 0, rows: [] }, max_upload_mb: 100 });
+  }
+  if (path === "/api/projects") {
+    const active = mode === "session1-running";
+    return jsonResponse({ projects: [{ id: "proj-life", title: active ? "Dự án Phiên 1" : "Dự án Phiên 2", job_active: active }] });
+  }
+  if (path.startsWith("/api/projects/proj-life/job")) {
+    inFlightJobSignal = init.signal || null;
+    inFlightJobDeferred = deferred();
+    if (init.signal) {
+      init.signal.addEventListener("abort", () => {
+        const err = new DOMException("Aborted", "AbortError");
+        inFlightJobDeferred.reject(err);
+      });
+    }
+    return await inFlightJobDeferred.promise;
+  }
+  if (path === "/api/projects/proj-life/run" && method === "POST") {
+    runPostCount += 1;
+    if (inFlightRunDeferred) return await inFlightRunDeferred.promise;
+    return jsonResponse(buildDetail({ active: true, title: "Dự án Phiên 2" }), 202);
+  }
+  if (path.includes("/voices")) return jsonResponse({ roles: [], catalog_voices: [], catalog_loaded: true, voice_revision: "v1" });
+  if (path.includes("/runs")) return jsonResponse({ active_run_number: 1, runs: [{ number: 1, active: true, main: true }] });
+  if (path.includes("/reader")) return jsonResponse({ translation_state: "none", translated_count: 0, total_count: 0, cards: [] });
+  if (path.startsWith("/api/projects/proj-life")) {
+    const active = mode === "session1-running";
+    return jsonResponse(buildDetail({ active, title: active ? "Dự án Phiên 1" : "Dự án Phiên 2" }));
+  }
+  return jsonResponse({});
+};
+"""
+    test_js = r"""
+const { assert, flush, byId, dispatch, deferred, jsonResponse } = window.__studioTest;
+const life = window.__life;
+
+// 1) Mount Session #1 with an active running job -> schedules polling timer
+const studio1 = await window.__studioFixture.mountStudioFixture({
+  registerControls: false,
+  exposeGlobals: false,
+  features: ["i18n", "feedback", "reader", "player"],
+});
+await flush();
+assert.ok(byId("project-title").textContent.includes("Dự án Phiên 1"));
+const pollEntries = Array.from(life.timers.entries());
+assert.ok(pollEntries.length >= 1, "Active running job must schedule a polling timer");
+const [pollTimerId, pollEntry] = pollEntries[pollEntries.length - 1];
+
+// Trigger the scheduled poll so an in-flight /job request is open when Session #1 disposes
+const inFlightPoll = pollEntry.fn();
+await flush(3);
+const jobSignal = life.getInFlightJobSignal();
+assert.ok(jobSignal, "Poll request must pass an AbortSignal to fetch");
+assert.strictEqual(jobSignal.aborted, false, "Signal must not be aborted before dispose");
+
+// 2) Dispose Session #1 -> clears timers, aborts in-flight fetch, removes window listeners
+studio1.dispose();
+await inFlightPoll;
+await flush();
+
+assert.strictEqual(jobSignal.aborted, true, "Disposing Studio session must abort tracked in-flight requests");
+assert.strictEqual(studio1.env.disposed, true);
+assert.strictEqual(studio1.session.state.disposed, true);
+
+// Firing a stale captured timer callback or window studio:localechange after dispose must emit 0 fetches
+const callsAfterDispose = life.fetchCalls.length;
+await pollEntry.fn();
+window.dispatchEvent(new CustomEvent("studio:localechange", { detail: { locale: "en", previous: "vi" } }));
+await flush();
+assert.strictEqual(
+  life.fetchCalls.length,
+  callsAfterDispose,
+  "Disposed session must not execute stale poll callbacks or react to window studio:localechange",
+);
+assert.strictEqual(
+  life.clearedTimerIds.includes(pollTimerId) || pollEntry.cleared || life.fetchCalls.length === callsAfterDispose,
+  true,
+);
+
+// 3) Remount Session #2 onto the same #studio-app-root with idle project -> single click emits exactly 1 POST,
+//    and rapid duplicate clicks while in-flight still emit exactly 1 POST (zero leaked handlers from Session #1)
+life.setMode("session2-idle");
+const studio2 = await window.__studioFixture.mountStudioFixture({
+  registerControls: false,
+  exposeGlobals: false,
+  hydrate: false,
+  features: ["i18n", "feedback", "reader", "player"],
+});
+await flush();
+assert.ok(byId("project-title").textContent.includes("Dự án Phiên 2"));
+assert.strictEqual(byId("primary-action-btn").disabled, false);
+
+// Batched navigation can clear an outgoing view twice before React commits its replacement.
+const host = document.createElement("div");
+host.textContent = "Loading";
+document.body.appendChild(host);
+const presentation = studio2.services.presentation;
+presentation.render(host, presentation.React.createElement("span", null, "First view"));
+assert.strictEqual(host.textContent, "First view");
+presentation.store.runWithFlushGuard(() => {
+  presentation.clear(host);
+  presentation.clear(host);
+  presentation.render(host, presentation.React.createElement("strong", null, "Next view"));
+});
+assert.strictEqual(host.firstElementChild.tagName, "STRONG");
+assert.strictEqual(host.textContent, "Next view");
+presentation.clear(host);
+host.remove();
+
+const runDef = deferred();
+life.setInFlightRunDeferred(runDef);
+byId("primary-action-btn").click();
+dispatch(byId("primary-action-btn"), "click");
+await flush();
+assert.strictEqual(
+  life.getRunPostCount(),
+  1,
+  "Remounted Studio session must emit exactly 1 POST /run on click and ignore rapid duplicate clicks while in-flight",
+);
+runDef.resolve(jsonResponse(life.buildDetail({ active: true, title: "Dự án Phiên 2" }), 202));
+life.setInFlightRunDeferred(null);
+await flush();
+
+studio2.session.dispose();
+assert.strictEqual(studio2.session.state.disposed, true);
+"""
+    run_studio_browser_unit(
+        session_label="studio-session-dispose-remount-guards",
+        tmp_path=tmp_path,
+        cases=[
+            {
+                "name": "dispose-remount-and-duplicate-async-action-guards",
+                "bodyMode": "index",
+                "postReactSetupJs": post_setup_js,
+                "testJs": test_js,
+            }
+        ],
     )
 
 

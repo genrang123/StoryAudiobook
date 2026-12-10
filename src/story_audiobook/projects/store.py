@@ -1278,37 +1278,6 @@ class Project:
             if (min(source, target), max(source, target)) not in rejected
         )
 
-    def reject_merge_suggestion(self, first: int, second: int) -> None:
-        if first == second:
-            raise ValueError('Hai nhân vật cần tách phải khác nhau.')
-        existing = {
-            i for (i,) in self.db.execute('SELECT id FROM characters WHERE id IN (?,?)', (first, second))
-        }
-        if existing != {first, second}:
-            raise ValueError('Nhân vật không tồn tại.')
-        lo, hi = (first, second) if first < second else (second, first)
-        with self.script_transaction():
-            self.db.execute(
-                'INSERT OR IGNORE INTO suggestion_rejections (first,second) VALUES (?,?)',
-                (lo, hi),
-            )
-
-    def pending_identity_pairs(self) -> list[tuple[int, int]]:
-        active = {
-            char_id
-            for (char_id,) in self.db.execute(
-                '''SELECT DISTINCT s.character FROM spans s
-                   JOIN active_chapters c ON c.id = s.chapter
-                   WHERE c.included = 1 AND trim(c.text) != ''
-                     AND s.character IS NOT NULL AND trim(substr(c.text,s.start+1,s.end-s.start)) != '' '''
-            )
-        }
-        return [
-            (source, target)
-            for source, target in self.merge_suggestions()
-            if source in active and target in active
-        ]
-
     def _alias_owners(self, name: str) -> set[int]:
         exact = {i for (i,) in self.db.execute('SELECT character FROM aliases WHERE folded=?', (name.casefold(),))}
         if exact:
@@ -2463,14 +2432,6 @@ class Project:
 
     def approved(self, kind: str, version: str) -> bool:
         return self.setting(f'approved:{kind}:{version}') == '1'
-
-    def approve(self, kind: str, version: str) -> None:
-        candidates = [c for c in self.chapters() if c.included and self.status(c.id, kind, version) == 'done']
-        if kind == 'analyze':
-            candidates = [c for c in candidates if all(s.role != 'review' for s in self.spans(c.id))]
-        if not candidates:
-            raise ValueError('Cần hoàn thành và kiểm tra một chương mẫu trước.')
-        self.set_setting(f'approved:{kind}:{version}', '1')
 
     def allow_endpoint(self, base: str) -> None:
         with self.script_transaction():

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -44,24 +45,100 @@ _PROGRESS_SHA256 = "195ee9641c1267fc159f48dae178dba67b46d779719bd40fbfaf6958274d
 _MIT_COPYRIGHT = "Copyright (c) 2026 Justin Finkelman"
 _MIT_CLAUSE = "Permission is hereby granted, free of charge, to any person obtaining a copy"
 
-_COMPONENT_JS_FILES = (
-    "sakuga-core.js",
-    "sakuga-button.js",
-    "sakuga-select.js",
-    "sakuga-toggle.js",
-    "sakuga-checkbox.js",
-    "sakuga-slider.js",
-    "sakuga-progress.js",
-    "sakuga-input.js",
-    "sakuga-toast.js",
-    "sakuga-tabs.js",
-    "demo.js",
-)
+_FRONTEND_SAKUGA_DIR = _REPO_ROOT / "frontend" / "src" / "shared" / "sakuga"
+_PINNED_THIRD_PARTY_JS = ("button.js", "toast.js", "tabs.js", "progress.js")
 _COMPONENT_CSS_FILES = (
     "sakuga-tokens.css",
     "sakuga-controls.css",
     "demo.css",
 )
+_EXPECTED_SAKUGA_SOURCE_MODULES = (
+    "controls.jsx",
+    "feedback.jsx",
+    "demo.jsx",
+    "action.jsx",
+    "button.jsx",
+    "checkbox.jsx",
+    "choiceRow.jsx",
+    "input.jsx",
+    "progress.jsx",
+    "select.jsx",
+    "shadowAdapter.jsx",
+    "tabs.jsx",
+    "toast.jsx",
+    "toggle.jsx",
+)
+_LEGACY_HTML_SCRIPT_URLS = (
+    "/assets/components/sakuga-core.js",
+    "/assets/components/sakuga-button.js",
+    "/assets/components/sakuga-action.js",
+    "/assets/components/sakuga-select.js",
+    "/assets/components/sakuga-choice-row.js",
+    "/assets/components/sakuga-toggle.js",
+    "/assets/components/sakuga-checkbox.js",
+    "/assets/components/sakuga-slider.js",
+    "/assets/components/sakuga-progress.js",
+    "/assets/components/sakuga-input.js",
+    "/assets/components/sakuga-toast.js",
+    "/assets/components/sakuga-tabs.js",
+    "/assets/components/demo.js",
+    "/assets/button.js",
+    "/assets/toast.js",
+    "/assets/tabs.js",
+    "/assets/progress.js",
+    "/assets/sakuga-feedback.js",
+    "/assets/phase-translation.js",
+    "/assets/reader.js",
+    "/assets/phase-voices.js",
+    "/assets/player.js",
+    "/assets/omni-batch.js",
+    "/assets/app.js",
+    "/assets/i18n.js",
+    "/assets/i18n-shell.js",
+    "/assets/i18n-workspace.js",
+    "/assets/i18n-settings.js",
+    "/assets/i18n-reader.js",
+)
+_SCRIPT_TAG_RE = re.compile(r"<script\b([^>]*)>([\s\S]*?)</script>", re.IGNORECASE)
+_SCRIPT_SRC_RE = re.compile(r'\bsrc=["\']([^"\']+)["\']', re.IGNORECASE)
+
+
+def _extract_script_srcs(html: str) -> list[str]:
+    srcs: list[str] = []
+    for attrs, body in _SCRIPT_TAG_RE.findall(html):
+        assert not body.strip(), f"Inline <script> body is forbidden under strict CSP: {body[:120]!r}"
+        match = _SCRIPT_SRC_RE.search(attrs)
+        assert match is not None, f"<script> tag missing src attribute: <script{attrs}>"
+        srcs.append(match.group(1))
+    return srcs
+
+
+def _bundle_frontend_module_cjs(node_bin: str, entry_path: Path, outfile: Path) -> None:
+    """Compile an authored frontend ES/JSX module to CJS in tmp_path via test-only esbuild."""
+    esbuild_runner = (
+        "const esbuild = require('esbuild');"
+        "esbuild.build({"
+        "  entryPoints: [process.argv[1]],"
+        "  outfile: process.argv[2],"
+        "  bundle: true,"
+        "  format: 'cjs',"
+        "  platform: 'node',"
+        "  target: ['node22'],"
+        "  jsx: 'automatic',"
+        "  define: { 'process.env.NODE_ENV': '\"production\"' },"
+        "}).catch((err) => { console.error(err); process.exit(1); });"
+    )
+    proc = subprocess.run(
+        [node_bin, "-e", esbuild_runner, str(entry_path), str(outfile)],
+        cwd=str(_REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0 and outfile.is_file(), (
+        f"Test-only esbuild failed for {entry_path.name}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
 
 
 class _FakeMachine:
@@ -114,37 +191,16 @@ def test_sakuga_static_assets_csp_and_mit_packaging(tmp_path: Path) -> None:
         html = body_idx.decode("utf-8")
         assert '<link rel="stylesheet" href="/assets/components/sakuga-tokens.css">' in html
         assert '<link rel="stylesheet" href="/assets/sakuga-feedback.css">' in html
-        assert '<script src="/assets/components/sakuga-core.js" defer></script>' in html
-        assert '<script src="/assets/button.js" defer></script>' in html
-        assert '<script src="/assets/toast.js" defer></script>' in html
-        assert '<script src="/assets/tabs.js" defer></script>' in html
-        assert '<script src="/assets/progress.js" defer></script>' in html
-        assert '<script src="/assets/components/sakuga-button.js" defer></script>' in html
-        assert '<script src="/assets/components/sakuga-slider.js" defer></script>' in html
-        assert '<script src="/assets/components/sakuga-tabs.js" defer></script>' in html
-        assert "/assets/components/sakuga-toast.js" not in html
-        assert "/assets/components/sakuga-progress.js" not in html
+        index_scripts = _extract_script_srcs(html)
+        assert index_scripts == ["/assets/studio-react.js"], (
+            f"Shipped index.html must boot only the single React bundle, got: {index_scripts}"
+        )
+        for legacy_src in _LEGACY_HTML_SCRIPT_URLS:
+            assert legacy_src not in html, f"Legacy standalone script tag must not appear in index.html: {legacy_src}"
         assert 'id="job-linear-progress"' not in html
         assert '<sakuga-progress id="phase-progress"' in html
         assert 'id="phase-translation-view"' in html
         assert 'id="phase-voices-view"' in html
-        assert '<script src="/assets/sakuga-feedback.js" defer></script>' in html
-        assert '<script src="/assets/reader.js" defer></script>' in html
-        assert '<script src="/assets/player.js" defer></script>' in html
-        assert (
-            html.index("/assets/components/sakuga-core.js")
-            < html.index("/assets/button.js")
-            < html.index("/assets/toast.js")
-            < html.index("/assets/tabs.js")
-            < html.index("/assets/progress.js")
-            < html.index("/assets/components/sakuga-button.js")
-            < html.index("/assets/components/sakuga-slider.js")
-            < html.index("/assets/components/sakuga-tabs.js")
-            < html.index("/assets/sakuga-feedback.js")
-            < html.index("/assets/reader.js")
-            < html.index("/assets/player.js")
-            < html.index("/assets/app.js")
-        )
         assert '<sakuga-toast id="toast-banner" class="studio-toast"></sakuga-toast>' in html
         assert '<sakuga-tabs id="phase-strip" class="header-phase-tabs" label="Tiến trình 5 bước">' in html
         assert '<option value="analyze">Phân tích</option>' in html
@@ -190,50 +246,88 @@ def test_sakuga_static_assets_csp_and_mit_packaging(tmp_path: Path) -> None:
         assert "pointer-events: none" in css_text
         assert "prefers-reduced-motion: reduce" in css_text
 
-        # All shared component JS/CSS/HTML assets served cleanly under strict style-src 'self'.
+        # All shared component CSS assets and the React bundle served cleanly under strict style-src 'self'.
         for css_name in _COMPONENT_CSS_FILES:
             st_c, h_c, b_c = _http_get(server, f"/assets/components/{css_name}")
             assert st_c == 200, f"Expected 200 for components/{css_name}"
             assert "text/css" in h_c["content-type"]
             assert len(b_c) > 0
 
-        for js_name in _COMPONENT_JS_FILES:
-            st_j, h_j, b_j = _http_get(server, f"/assets/components/{js_name}")
-            assert st_j == 200, f"Expected 200 for components/{js_name}"
-            assert "javascript" in h_j["content-type"]
-            js_text = b_j.decode("utf-8")
-            assert "createElement('style')" not in js_text
-            assert 'createElement("style")' not in js_text
-            assert "`<style>" not in js_text
-            assert "'<style>" not in js_text
-            assert '"<style>' not in js_text
+        st_bundle, h_bundle, bundle_bytes = _http_get(server, "/assets/studio-react.js")
+        assert st_bundle == 200
+        assert "javascript" in h_bundle["content-type"]
+        assert len(bundle_bytes) > 0
+        bundle_text = bundle_bytes.decode("utf-8")
+        assert "SakugaFX" in bundle_text
+        assert "StoryAudiobookSakugaFX" in bundle_text
+        assert "sakuga-action" in bundle_text
+        assert "sakuga-choice-row" in bundle_text
+        assert "sakuga-select" in bundle_text
+        assert "sakuga-slider" in bundle_text
 
+        # Authored frontend/src/shared/sakuga ES/JSX modules must stay CSP-clean (zero runtime <style> injection).
+        for mod_name in _EXPECTED_SAKUGA_SOURCE_MODULES:
+            mod_path = _FRONTEND_SAKUGA_DIR / mod_name
+            assert mod_path.is_file(), f"Missing authored React Sakuga module: {mod_path}"
+            mod_text = mod_path.read_text(encoding="utf-8")
+            assert "createElement('style')" not in mod_text
+            assert 'createElement("style")' not in mod_text
+            assert "`<style>" not in mod_text
+            assert "'<style>" not in mod_text
+            assert '"<style>' not in mod_text
+        feedback_src = (_FRONTEND_SAKUGA_DIR / "feedback.jsx").read_text(encoding="utf-8")
+        assert "export function createFeedbackFeature" in feedback_src
+        assert 'addEventListener("playing"' in feedback_src
+        controls_src = (_FRONTEND_SAKUGA_DIR / "controls.jsx").read_text(encoding="utf-8")
+        assert "export function registerSakugaControls" in controls_src
+        demo_src = (_FRONTEND_SAKUGA_DIR / "demo.jsx").read_text(encoding="utf-8")
+        assert "export function StudioControlsDemo" in demo_src
+
+        # Real packaged demo /assets/components/demo.html now boots the single React bundle.
         st_demo, h_demo, demo_bytes = _http_get(server, "/assets/components/demo.html")
         assert st_demo == 200
         assert "text/html" in h_demo["content-type"]
+        demo_csp = h_demo.get("content-security-policy", "")
+        assert "style-src 'self';" in demo_csp
+        assert "script-src 'self'" in demo_csp
+        assert "unsafe-inline" not in demo_csp
         demo_html = demo_bytes.decode("utf-8")
         assert "<style" not in demo_html
-        assert "/assets/components/sakuga-core.js" in demo_html
+        assert 'id="studio-controls-demo-root"' in demo_html
+        demo_scripts = _extract_script_srcs(demo_html)
+        assert demo_scripts == ["/assets/studio-react.js"], (
+            f"React demo.html must boot only /assets/studio-react.js, got: {demo_scripts}"
+        )
+        for legacy_src in _LEGACY_HTML_SCRIPT_URLS:
+            assert legacy_src not in demo_html, f"Legacy standalone script must not appear in demo.html: {legacy_src}"
 
-        # Legacy URLs stay backward-compatible and CSP-clean; sakuga-core.js and sakuga-fx.js stay byte-identical.
+        # Public core + slider aliases stay backward-compatible and CSP-clean.
         st_fx, h_fx, fx_bytes = _http_get(server, "/assets/sakuga-fx.js")
         assert st_fx == 200
         assert "javascript" in h_fx["content-type"]
-        assert fx_bytes == (_ASSETS_DIR / "components" / "sakuga-core.js").read_bytes()
+        assert len(fx_bytes) > 0
+        core_file = _ASSETS_DIR / "components" / "sakuga-core.js"
+        if core_file.is_file():
+            assert fx_bytes == core_file.read_bytes()
         fx_text = fx_bytes.decode("utf-8")
         assert _UPSTREAM_SHA in fx_text
         assert _MIT_COPYRIGHT in fx_text
         assert _MIT_CLAUSE in fx_text
-        assert "window.SakugaFX = api" in fx_text
-        assert "window.StoryAudiobookSakugaFX = api" in fx_text
+        assert "SakugaFX" in fx_text
+        assert "StoryAudiobookSakugaFX" in fx_text
         assert "createElement('style')" not in fx_text
         assert 'createElement("style")' not in fx_text
+        assert not re.search(r"[\"'`]<style\b", fx_text, re.IGNORECASE)
 
         st_slider, h_slider, slider_bytes = _http_get(server, "/assets/slider.js")
         assert st_slider == 200
         assert "javascript" in h_slider["content-type"]
+        assert len(slider_bytes) > 0
+        slider_file = _ASSETS_DIR / "components" / "sakuga-slider.js"
+        if core_file.is_file() and slider_file.is_file():
+            assert slider_bytes == core_file.read_bytes() + b"\n" + slider_file.read_bytes()
         slider_text = slider_bytes.decode("utf-8")
-        assert "window.SakugaFX = api" in slider_text
+        assert "SakugaFX" in slider_text
         assert "sakuga-slider" in slider_text
         assert "createElement('style')" not in slider_text
         assert 'createElement("style")' not in slider_text
@@ -272,22 +366,14 @@ def test_sakuga_static_assets_csp_and_mit_packaging(tmp_path: Path) -> None:
         assert hashlib.sha256(prog_bytes).hexdigest() == _PROGRESS_SHA256
         assert hashlib.sha256((_ASSETS_DIR / "progress.js").read_bytes()).hexdigest() == _PROGRESS_SHA256
         gitattrs_text = (_REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
-        assert "src/story_audiobook/web/assets/progress.js -text" in gitattrs_text
+        assert "src/story_audiobook/web/static/progress.js -text" in gitattrs_text
 
         # Exact unmodified upstream slider.js archived in vendor/sakuga-vfx/slider.js.
         vendor_slider = _REPO_ROOT / "vendor" / "sakuga-vfx" / "slider.js"
         assert vendor_slider.is_file()
         assert hashlib.sha256(vendor_slider.read_bytes()).hexdigest() == _SLIDER_SHA256
 
-        st_fb, h_fb, fb_bytes = _http_get(server, "/assets/sakuga-feedback.js")
-        assert st_fb == 200
-        assert "javascript" in h_fb["content-type"]
-        fb_text = fb_bytes.decode("utf-8")
-        assert "StoryAudiobookFX" in fb_text
-        assert "window.StoryAudiobookSakugaFX" in fb_text
-        assert 'addEventListener("playing"' in fb_text
-
-        # Flat packaged MIT notice exists in assets/* but stays outside the HTTP allowlist.
+        # Flat packaged MIT notice exists in static/* but stays outside the HTTP allowlist.
         license_path = _ASSETS_DIR / "sakuga-fx.LICENSE.txt"
         assert license_path.is_file()
         lic_text = license_path.read_text(encoding="utf-8")
@@ -299,7 +385,7 @@ def test_sakuga_static_assets_csp_and_mit_packaging(tmp_path: Path) -> None:
         assert _PROGRESS_SHA256 in lic_text
         assert _MIT_COPYRIGHT in lic_text
         assert _MIT_CLAUSE in lic_text
-        assert "sakuga-core.js" in lic_text
+        assert any(marker in lic_text for marker in ("sakuga-core.js", "frontend/src/shared/sakuga", "core.js"))
         for bad_path in (
             "/assets/sakuga-fx.LICENSE.txt",
             "/assets/components/..%2Fsakuga-fx.LICENSE.txt",
@@ -327,8 +413,8 @@ def test_sakuga_static_assets_csp_and_mit_packaging(tmp_path: Path) -> None:
         assert "vendor/sakuga-vfx/slider.js" in notices_text
 
         pyproject_text = (_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        assert '"assets/components/*"' in pyproject_text
-        assert '"assets/fonts/*"' in pyproject_text
+        assert '"static/components/*"' in pyproject_text
+        assert '"static/fonts/*"' in pyproject_text
 
 
 _EXPECTED_FONT_WOFF2_SHA256: dict[str, str] = {
@@ -419,23 +505,49 @@ def test_self_hosted_fonts_assets_csp_licenses_and_wheel_packaging(
     assert len(wheels) == 1
     with zipfile.ZipFile(wheels[0]) as zf:
         names = set(zf.namelist())
-        assert "story_audiobook/web/assets/fonts.css" in names
+        assert "story_audiobook/web/static/fonts.css" in names
         for name in _EXPECTED_FONT_WOFF2_SHA256:
-            assert f"story_audiobook/web/assets/fonts/{name}" in names
+            assert f"story_audiobook/web/static/fonts/{name}" in names
         for lic_name in _EXPECTED_FONT_LICENSE_FILES:
-            assert f"story_audiobook/web/assets/fonts/{lic_name}" in names
+            assert f"story_audiobook/web/static/fonts/{lic_name}" in names
 
 
-def test_sakuga_js_syntax_check() -> None:
+def test_sakuga_js_syntax_check(tmp_path: Path) -> None:
     node_bin = shutil.which("node")
     if node_bin is None:
         pytest.skip("node not installed")
+
+    # Fetch the actual served public alias payloads so syntax check tracks real runtime output.
+    svc = WebService(
+        tmp_path / "lib",
+        machine=_FakeMachine({}),
+        installed_tts_fn=lambda _: {},
+        which_fn=lambda _: "ffmpeg",
+        get_secret_fn=lambda _: "",
+        set_secret_fn=lambda _u, _v: None,
+    )
+    server = create_server(library_dir=tmp_path / "lib", port=0, service=svc)
+    core_alias = tmp_path / "sakuga-fx-alias.js"
+    slider_alias = tmp_path / "slider-alias.js"
+    with running_web_server(server):
+        st_fx, _, fx_bytes = _http_get(server, "/assets/sakuga-fx.js")
+        st_sl, _, sl_bytes = _http_get(server, "/assets/slider.js")
+        assert st_fx == 200 and len(fx_bytes) > 0
+        assert st_sl == 200 and len(sl_bytes) > 0
+        core_alias.write_bytes(fx_bytes)
+        slider_alias.write_bytes(sl_bytes)
+
     js_paths = [
-        *(_ASSETS_DIR / name for name in ("sakuga-fx.js", "sakuga-feedback.js", "slider.js", "button.js", "toast.js", "tabs.js", "progress.js", "reader.js", "player.js", "app.js")),
-        *(_ASSETS_DIR / "components" / name for name in _COMPONENT_JS_FILES),
+        _ASSETS_DIR / "studio-react.js",
+        *(_ASSETS_DIR / name for name in _PINNED_THIRD_PARTY_JS),
+        core_alias,
+        slider_alias,
+        E2E_SCRIPTS_DIR / "sakuga_vfx_check.mjs",
         E2E_SCRIPTS_DIR / "sakuga_components_check.mjs",
         E2E_SCRIPTS_DIR / "sakuga_frame_sheets.mjs",
+        E2E_SCRIPTS_DIR / "sakuga_progress_check.mjs",
         E2E_SCRIPTS_DIR / "sakuga_select_check.mjs",
+        E2E_SCRIPTS_DIR / "sakuga_visual_acceptance.mjs",
     ]
     for path in js_paths:
         proc = subprocess.run(
@@ -447,16 +559,45 @@ def test_sakuga_js_syntax_check() -> None:
         )
         assert proc.returncode == 0, f"node --check failed for {path.name}:\n{proc.stderr}"
 
+    # Verify authored React Sakuga modules compile cleanly via test-only esbuild.
+    for entry_name in ("feedback.jsx", "controls.jsx", "demo.jsx"):
+        out_cjs = tmp_path / f"{entry_name}.cjs"
+        _bundle_frontend_module_cjs(node_bin, _FRONTEND_SAKUGA_DIR / entry_name, out_cjs)
+        proc = subprocess.run(
+            [node_bin, "--check", str(out_cjs)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, f"node --check failed for compiled {entry_name}:\n{proc.stderr}"
 
-def test_sakuga_fx_and_feedback_behavior_via_node() -> None:
+
+def test_sakuga_fx_and_feedback_behavior_via_node(tmp_path: Path) -> None:
     node_bin = shutil.which("node")
     if node_bin is None:
         pytest.skip("node not installed")
 
-    fx_path = _ASSETS_DIR / "components" / "sakuga-core.js"
-    fb_path = _ASSETS_DIR / "sakuga-feedback.js"
+    # Serve the canonical core alias (/assets/sakuga-fx.js) and compile frontend/src/shared/sakuga/feedback.jsx via test-only esbuild.
+    svc = WebService(
+        tmp_path / "lib",
+        machine=_FakeMachine({}),
+        installed_tts_fn=lambda _: {},
+        which_fn=lambda _: "ffmpeg",
+        get_secret_fn=lambda _: "",
+        set_secret_fn=lambda _u, _v: None,
+    )
+    server = create_server(library_dir=tmp_path / "lib", port=0, service=svc)
+    fx_path = tmp_path / "sakuga-fx.js"
+    with running_web_server(server):
+        st_fx, _, fx_bytes = _http_get(server, "/assets/sakuga-fx.js")
+        assert st_fx == 200 and len(fx_bytes) > 0
+        fx_path.write_bytes(fx_bytes)
 
-    # 1) Minimal Node harness (no Canvas2D/Path2D/rAF/matchMedia) -> harmless no-op.
+    fb_module_path = tmp_path / "feedback.cjs"
+    _bundle_frontend_module_cjs(node_bin, _FRONTEND_SAKUGA_DIR / "feedback.jsx", fb_module_path)
+
+    # 1) Minimal Node harness (no Canvas2D/Path2D/rAF/matchMedia) -> harmless no-op + clean dispose().
     minimal_script = r"""
 const fs = require("fs");
 const assert = require("assert");
@@ -466,23 +607,30 @@ global.document = {
   createElement: () => ({}),
 };
 eval(fs.readFileSync(process.argv[1], "utf8"));
-eval(fs.readFileSync(process.argv[2], "utf8"));
+const { createFeedbackFeature } = require(process.argv[2]);
+assert.strictEqual(typeof createFeedbackFeature, "function");
+const fb = createFeedbackFeature({ win: global.window, doc: global.document });
 assert.strictEqual(typeof window.StoryAudiobookSakugaFX, "object");
+assert.strictEqual(window.SakugaFX, window.StoryAudiobookSakugaFX);
 assert.strictEqual(typeof window.StoryAudiobookFX, "object");
+assert.strictEqual(window.StoryAudiobookFX, fb);
 assert.strictEqual(window.StoryAudiobookSakugaFX.isRunning, false);
 assert.strictEqual(window.StoryAudiobookSakugaFX.canvas, null);
-assert.strictEqual(window.StoryAudiobookFX.onImportSuccess({ mode: "import" }), false);
-assert.strictEqual(window.StoryAudiobookFX.observeProjectDetail({
+assert.strictEqual(fb.onImportSuccess({ mode: "import" }), false);
+assert.strictEqual(fb.observeProjectDetail({
   id: "p1", action: "finished", selected_volume_id: 1, active_run_number: 1,
   stats: { included_chapters: 1, current_audio_chapters: 1 },
   job: { active: false, status: "completed", volume_id: 1, run_number: 1, started_at: "t1" }
 }), false);
-const fakeAudio = { src: "/a.mp3", addEventListener() {} };
-assert.strictEqual(window.StoryAudiobookFX.armPlayback(fakeAudio, { key: "k", src: "/a.mp3" }), true);
+const fakeAudio = { src: "/a.mp3", addEventListener() {}, removeEventListener() {} };
+assert.strictEqual(fb.armPlayback(fakeAudio, { key: "k", src: "/a.mp3" }), true);
+fb.dispose();
+assert.strictEqual(window.StoryAudiobookFX, undefined);
+assert.strictEqual(fb.armPlayback(fakeAudio, { key: "k2", src: "/b.mp3" }), false);
 console.log("MINIMAL_OK");
 """
     res_min = subprocess.run(
-        [node_bin, "-e", minimal_script, str(fx_path), str(fb_path)],
+        [node_bin, "-e", minimal_script, str(fx_path), str(fb_module_path)],
         capture_output=True,
         text=True,
         timeout=15,
@@ -490,10 +638,11 @@ console.log("MINIMAL_OK");
     )
     assert res_min.returncode == 0 and "MINIMAL_OK" in res_min.stdout, res_min.stderr
 
-    # 2) Rich DOM + Canvas2D + matchMedia mock harness verifying all triggers, gating, and reduced motion.
+    # 2) Rich DOM + Canvas2D + matchMedia mock harness verifying all triggers, gating, reduced motion, and dispose().
     rich_script = r"""
 const fs = require("fs");
 const assert = require("assert");
+const { createFeedbackFeature } = require(process.argv[2]);
 
 function runScenario(initialReducedMotion) {
   const createdCanvases = [];
@@ -560,7 +709,13 @@ function runScenario(initialReducedMotion) {
       return c;
     }
     addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
-    dispatch(type, evt = {}) { for (const fn of (this.listeners[type] || [])) fn(evt); }
+    removeEventListener(type, fn) {
+      const list = this.listeners[type];
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }
+    dispatch(type, evt = {}) { for (const fn of (this.listeners[type] || []).slice()) fn(evt); }
     getContext(kind) {
       if (kind !== "2d") return null;
       this._ctx = this._ctx || new MockCtx();
@@ -628,7 +783,7 @@ function runScenario(initialReducedMotion) {
   };
 
   eval(fs.readFileSync(process.argv[1], "utf8"));
-  eval(fs.readFileSync(process.argv[2], "utf8"));
+  const fb = createFeedbackFeature({ win: global.window, doc: global.document });
 
   function drainFrames(maxSteps = 40, stepMs = 20) {
     let steps = 0;
@@ -644,7 +799,7 @@ function runScenario(initialReducedMotion) {
 
   return {
     fx: window.StoryAudiobookSakugaFX,
-    fb: window.StoryAudiobookFX,
+    fb,
     mql, body, toastEl, audioEl,
     createdCanvases, drawOps, rafQueue,
     getCanceledRafs: () => canceledRafs,
@@ -802,6 +957,12 @@ function runScenario(initialReducedMotion) {
   assert.strictEqual(s.body.children.length, 0);
   assert.ok(s.getCanceledRafs() >= 1);
 
+  // 5) Clean unmount disposal removes audio listeners and global alias.
+  s.fb.dispose();
+  assert.strictEqual((s.audioEl.listeners.playing || []).length, 0);
+  assert.strictEqual((s.audioEl.listeners.error || []).length, 0);
+  assert.strictEqual(window.StoryAudiobookFX, undefined);
+
   // Scenario B: prefers-reduced-motion initially ON -> zero canvas ever created!
   const r = runScenario(true);
   assert.strictEqual(r.fx.calm, true);
@@ -813,12 +974,13 @@ function runScenario(initialReducedMotion) {
   assert.strictEqual(r.fx.canvas, null);
   assert.strictEqual(r.fx.isRunning, false);
   assert.strictEqual(r.rafQueue.size, 0);
+  r.fb.dispose();
 
   console.log("RICH_OK");
 })().catch((err) => { console.error(err); process.exit(1); });
 """
     res_rich = subprocess.run(
-        [node_bin, "-e", rich_script, str(fx_path), str(fb_path)],
+        [node_bin, "-e", rich_script, str(fx_path), str(fb_module_path)],
         capture_output=True,
         text=True,
         timeout=15,

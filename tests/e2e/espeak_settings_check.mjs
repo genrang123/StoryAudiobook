@@ -223,8 +223,8 @@ async function main() {
         }
       })()`);
       await session.waitFor(
-        `!document.getElementById("phase-voices-view")?.hidden && Boolean(document.querySelector("#phase-voices-view [data-pv-edition-engine-select]"))`,
-        { timeoutMs: 8000, label: "Phase 3 renders compact per-edition engine override in personal mode" },
+        `Boolean(document.querySelector("#phase-voices-view:not([hidden]) .pv-edition-engine-row:not([hidden]) [data-pv-edition-engine-select]"))`,
+        { timeoutMs: 8000, label: "Phase 3 shows the engine selector after loading the personal voice catalog" },
       );
       const personalPhase3 = await session.evalJs(`(() => ({
         pvEngineValue: document.querySelector("#phase-voices-view [data-pv-edition-engine-select]")?.value || "",

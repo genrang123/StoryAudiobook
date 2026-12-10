@@ -47,12 +47,9 @@ __all__ = [
     "MAX_TEXT_FIELD_BYTES",
     "MAX_VOICE_NAME_BYTES",
     "MAX_VOICE_NAME_CHARS",
-    "MIN_AUDIO_SECONDS",
     "OMNI_EMOTIONS",
     "OPTIONAL_OMNI_EMOTIONS",
     "PATCH_UPLOAD_FIELDS",
-    "REQUIRED_UPLOAD_FIELDS",
-    "SUPPORTED_AUDIO_FORMATS",
     "OmniPatchPayload",
     "OmniUploadError",
     "create_omni_voice_preset",
@@ -75,8 +72,6 @@ CREATE_UPLOAD_FIELDS: frozenset[str] = frozenset({"name", *OMNI_EMOTIONS})
 PATCH_UPLOAD_FIELDS: frozenset[str] = frozenset(
     {"revision", "name", *OMNI_EMOTIONS, "remove", "primary_neutral"}
 )
-REQUIRED_UPLOAD_FIELDS: frozenset[str] = frozenset({"name", "neutral"})
-SUPPORTED_AUDIO_FORMATS: tuple[str, ...] = ("wav", "mp3", "m4a", "flac", "ogg")
 
 MAX_VOICE_NAME_CHARS = 80
 MAX_VOICE_NAME_BYTES = 1024
@@ -86,7 +81,6 @@ MAX_MULTIPART_REQUEST_BYTES = 4 * MAX_AUDIO_PART_BYTES + 1024 * 1024
 MAX_NEUTRAL_SAMPLES = 8
 MAX_MULTIPART_PARTS = 16
 
-MIN_AUDIO_SECONDS = 1.0
 MAX_AUDIO_SECONDS = 20.0
 MAX_AUDIO_CHANNELS = 2
 MAX_AUDIO_SAMPLE_RATE = 96_000

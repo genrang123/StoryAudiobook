@@ -83,7 +83,7 @@ A crisp light workspace (`#FFFFFF`) anchored by a deep indigo icon project rail 
 
 ## Colors & Tokens
 
-Design tokens are defined in `src/story_audiobook/web/assets/components/sakuga-tokens.css` and `src/story_audiobook/web/assets/styles.css`. High-contrast overrides (`@media (prefers-contrast: more)`) darken `--studio-active-ink` to `#1B7D46` and strengthen borders/muted ink.
+Design tokens are defined in `src/story_audiobook/web/static/components/sakuga-tokens.css` and `frontend/src/styles/theme/` (compiled to `src/story_audiobook/web/static/styles.css`, served publicly at `/assets/styles.css`). High-contrast overrides (`@media (prefers-contrast: more)`) darken `--studio-active-ink` to `#1B7D46` and strengthen borders/muted ink.
 
 ## Typography & Browser Surfaces
 
@@ -94,7 +94,7 @@ Design tokens are defined in `src/story_audiobook/web/assets/components/sakuga-t
 
 ## Sakuga VFX & Shared Components
 
-- Shared engine and 9 components live in `src/story_audiobook/web/assets/components/`.
+- Shared canonical engine (`sakuga-core.js`), canonical slider (`sakuga-slider.js`), tokens/controls CSS, and gallery shell/CSS (`demo.html`, `demo.css`) live in `src/story_audiobook/web/static/components/` (served publicly under `/assets/components/`), while Studio's React 19 Shadow DOM adapters, feedback bridge, gallery view, and deferred Sakuga runtime bridge live in `frontend/src/shared/sakuga/` and ship inside the single prebuilt `/assets/studio-react.js` bundle.
 - Plain flat appearance at rest with `0` idle canvases and `0` idle RAF loops; reactive spring physics and crisp cel-shaded canvas reactions on real user interactions and milestones (import/append success, first `playing` per track, Phase 5 / full 5-phase completion).
 - Full `prefers-reduced-motion: reduce` opt-out removes canvas effects while keeping all state updates and controls instant.
 - `<sakuga-select>` keeps a real native `<select>` as the single source of semantics, keyboard/pointer interaction, `FormData`, reset, and disabled propagation; progressive `@supports (appearance: base-select)` styles both closed trigger and top-layer `::picker(select)` / `::picker-icon` / `option::checkmark` surfaces (rounded Nunito, ink/violet border, compact hard lavender offset shadow, single chevron, pale selected row) while falling back cleanly to the styled closed control plus native OS menu on unsupported engines.

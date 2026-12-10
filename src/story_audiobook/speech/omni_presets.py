@@ -415,7 +415,6 @@ class _ParsedGroupedFolder:
     has_manifest: bool = True
     base_audio_name: str = "neutral.wav"
     neutral_clips: tuple[_NeutralClip, ...] = ()
-    raw_manifest: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -659,7 +658,6 @@ def _parse_grouped_manifest(
         has_manifest=True,
         base_audio_name=base_wav.name,
         neutral_clips=tuple(neutral_clips),
-        raw_manifest=data,
     )
 
 
@@ -718,7 +716,6 @@ def _parse_manual_folder(folder: Path, resolved_folder: Path) -> _ParsedGroupedF
         has_manifest=False,
         base_audio_name=neutral_wav.name,
         neutral_clips=neutral_clips,
-        raw_manifest=None,
     )
 
 
@@ -1482,7 +1479,6 @@ class _ResolvedPreset:
     neutral_clips: tuple[_NeutralClip, ...]
     primary_folder: Path
     grouped_folder: _ParsedGroupedFolder | None = None
-    legacy_base: _ParsedLegacyBase | None = None
     legacy_variants: tuple[_ParsedLegacyVariant, ...] = ()
     all_legacy_folders: tuple[Path, ...] = ()
 
@@ -1598,7 +1594,6 @@ def _resolve_preset(root: Path, voice_id: str) -> _ResolvedPreset | None:
         variants=variants_map,
         neutral_clips=neutral_clips_legacy,
         primary_folder=legacy_base.folder,
-        legacy_base=legacy_base,
         legacy_variants=tuple(matching_legacy_vars),
         all_legacy_folders=(legacy_base.folder, *(lv.folder for lv in matching_legacy_vars)),
     )
@@ -1724,7 +1719,6 @@ def _resolve_updated_variant_label(
     existing: OmniSample | None,
     *,
     old_base_label: str,
-    new_base_label: str,
     emotion: str,
 ) -> str | None:
     if existing is None:
@@ -2009,7 +2003,6 @@ def update_omni_preset(
             custom_nlabel = _resolve_updated_variant_label(
                 old_neutral_variant,
                 old_base_label=old_base_label,
-                new_base_label=new_label,
                 emotion="neutral",
             )
             if custom_nlabel is not None:
@@ -2057,7 +2050,6 @@ def update_omni_preset(
                 custom_vlabel = _resolve_updated_variant_label(
                     existing_variant,
                     old_base_label=old_base_label,
-                    new_base_label=new_label,
                     emotion=emotion,
                 )
                 if custom_vlabel is not None:
@@ -2085,7 +2077,6 @@ def update_omni_preset(
                 custom_vlabel = _resolve_updated_variant_label(
                     existing_variant,
                     old_base_label=old_base_label,
-                    new_base_label=new_label,
                     emotion=emotion,
                 )
                 if custom_vlabel is not None:

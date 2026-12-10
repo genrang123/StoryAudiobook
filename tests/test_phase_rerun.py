@@ -8,7 +8,6 @@ import json
 import math
 from pathlib import Path
 import struct
-import subprocess
 import sys
 import threading
 import time
@@ -32,6 +31,8 @@ from story_audiobook.speech.audio import (
 )
 from story_audiobook.speech.local_tts import Voice
 from story_audiobook.web import WebServer, WebService, create_server
+
+from _studio_browser_harness import run_studio_browser_unit
 
 
 class _FakeMachine:
@@ -876,165 +877,85 @@ def test_all_five_phases_early_failure_and_uncertain_preserve_last_usable_output
         thread.join(timeout=3)
 
 
-def test_phase_panel_rerun_icon_button_ui_states_and_guards() -> None:
-    """Verify real app.js renders ONLY the accessible ↻ rerun button per phase panel with proper guards."""
-    app_js = Path(__file__).resolve().parents[1] / "src" / "story_audiobook" / "web" / "assets" / "app.js"
-    source_text = app_js.read_text(encoding="utf-8")
+def test_phase_panel_rerun_icon_button_ui_states_and_guards(tmp_path: Path) -> None:
+    """Verify real React studio modules + views render ONLY the accessible ↻ rerun button per phase panel with proper guards."""
+    repo_root = Path(__file__).resolve().parents[1]
+    static_dir = repo_root / "src" / "story_audiobook" / "web" / "static"
+    phases_src = repo_root / "frontend" / "src" / "features" / "studio" / "phases.js"
+    phase_view_src = repo_root / "frontend" / "src" / "features" / "studio" / "components" / "WorkspacePhase.jsx"
+    studio_react_js = static_dir / "studio-react.js"
+    source_text = phases_src.read_text(encoding="utf-8") + "\n" + phase_view_src.read_text(encoding="utf-8")
     assert "rerun: true" in source_text
-    assert 'dataset.actionKind = "rerun"' in source_text
+    bundle_text = studio_react_js.read_text(encoding="utf-8") if studio_react_js.is_file() else ""
+    assert (
+        'data-action-kind="rerun"' in source_text
+        or '"data-action-kind": "rerun"' in source_text
+        or '"data-action-kind": "rerun"' in bundle_text
+        or 'data-action-kind="rerun"' in bundle_text
+        or 'actionKind:"rerun"' in bundle_text
+        or '"data-action-kind":"rerun"' in bundle_text
+    ), "Expected rerun button action-kind semantic marker in React phase source or studio-react.js"
 
-    harness = r"""
-const assert = require("assert");
-const fs = require("fs");
-const vm = require("vm");
+    post_setup_js = r"""
+const { byId } = window.__studioTest;
+const voiceStrategy = document.getElementById("phase-voice-strategy");
+if (voiceStrategy) voiceStrategy.value = "ai";
 
-class FakeClassList {
-  constructor(owner) { this._owner = owner; this._set = new Set(); }
-  add(...names) { for (const n of names) if (n) this._set.add(n); }
-  remove(...names) { for (const n of names) this._set.delete(n); }
-  toggle(name, force) {
-    const on = force === undefined ? !this._set.has(name) : Boolean(force);
-    if (on) this._set.add(name); else this._set.delete(name);
-    return on;
-  }
-  contains(name) { return this._set.has(name); }
-}
-
-class FakeElement {
-  constructor(tag, id = "") {
-    this.tagName = tag.toUpperCase();
-    this.id = id;
-    this.hidden = false;
-    this.disabled = false;
-    this.value = "";
-    this._textContent = "";
-    this.title = "";
-    this.type = "";
-    this.className = "";
-    this.dataset = {};
-    this.style = {};
-    this.children = [];
-    this.attributes = new Map();
-    this.listeners = new Map();
-    this.classList = new FakeClassList(this);
-    this.open = false;
-    this.selected = 0;
-    this.shadowRoot = null;
-    this.parentNode = null;
-  }
-  get textContent() { return this._textContent; }
-  set textContent(v) {
-    this._textContent = String(v == null ? "" : v);
-    if (this._textContent === "") this.children = [];
-  }
-  setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === "id") this.id = String(v); if (k === "class") this.className = String(v); }
-  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
-  removeAttribute(k) { this.attributes.delete(k); }
-  appendChild(child) {
-    if (child && child._isFragment) {
-      for (const c of child.children) this.appendChild(c);
-      return child;
-    }
-    if (child) { child.parentNode = this; this.children.push(child); }
-    return child;
-  }
-  addEventListener(ev, fn) {
-    if (!this.listeners.has(ev)) this.listeners.set(ev, []);
-    this.listeners.get(ev).push(fn);
-  }
-  dispatch(ev, evtObj = {}) {
-    const fns = this.listeners.get(ev) || [];
-    const e = Object.assign({ target: this, currentTarget: this, preventDefault() {}, stopPropagation() {} }, evtObj);
-    for (const fn of fns) fn(e);
-  }
-  click() { if (!this.disabled) this.dispatch("click"); }
-  focus() { document.activeElement = this; }
-  contains(node) {
-    let cur = node;
-    while (cur) { if (cur === this) return true; cur = cur.parentNode; }
-    return false;
-  }
-  showModal() { this.open = true; }
-  close() { this.open = false; }
-  querySelectorAll() { return []; }
-  querySelector() { return null; }
-  closest() { return null; }
-}
-
-const byId = new Map();
-const makeId = (id, tag = "div") => { const el = new FakeElement(tag, id); byId.set(id, el); return el; };
-
-for (const id of [
-  "project-list", "project-title", "reader-subtitle", "volume-select", "volume-group", "chapter-list",
-  "phase-strip-row", "phase-strip", "phase-panels",
-  "phase-panel-analyze", "phase-panel-translate", "phase-panel-assign_voices",
-  "phase-panel-synthesize_audio", "phase-panel-merge_export",
-  "output-pane", "primary-action-btn", "refresh-project-btn", "phase-voice-strategy",
-  "phase-dialog", "phase-dialog-list", "phase-dialog-continue-btn",
-  "studio", "mobile-topbar", "consent-dialog", "uncertain-dialog", "settings-page", "setup-title", "settings-content", "delete-project-btn", "project-actions-btn",
-  "reader-scroll", "reader-cards", "reader-empty", "reader-blocker-bar",
-  "phase-progress-wrap", "phase-progress-bar", "phase-workspace-host",
-]) makeId(id, id.endsWith("-btn") ? "button" : id.endsWith("-select") ? "select" : "div");
-byId.get("settings-page").hidden = true;
-byId.get("phase-voice-strategy").value = "ai";
-
-const document = {
-  activeElement: null,
-  body: new FakeElement("body"),
-  getElementById(id) { return byId.get(id) || null; },
-  createElement(tag) { return new FakeElement(tag); },
-  createElementNS(_ns, tag) { return new FakeElement(tag); },
-  createDocumentFragment() { return { _isFragment: true, children: [], appendChild(c) { this.children.push(c); return c; } }; },
-  querySelector(sel) {
-    if (sel === 'meta[name="csrf-token"]') return { getAttribute: () => "tok-csrf" };
-    return null;
+window.__rerun = {
+  postLog: [],
+  currentDetail: null,
+  pendingSwitch: null,
+  postDeferred: null,
+  makeDetail(phases, opts = {}) {
+    return {
+      id: opts.id || "proj-1",
+      title: "Test Book",
+      active_run_number: opts.runNumber || 1,
+      supports_pipeline: opts.supportsPipeline !== undefined ? opts.supportsPipeline : true,
+      selected_volume_id: 1,
+      volumes: [{ id: 1, label: "Tập 1", chapters_count: 1 }],
+      phases,
+      next_phase: opts.nextPhase || null,
+      scope_revision: opts.scopeRev || "rev-1",
+      dialogue_narrator_issues: [],
+      consent: { required: false, granted: true, endpoint: "http://127.0.0.1:18080/v1", model: "m1" },
+      readiness: { all_configured: true, all_verified: true, summary: "OK", setup_note: "", components: [] },
+      chapters: [{ id: 1, index: 1, volume_id: 1, title: "Ch 1", included: true, analyzed: true, translated: true, audio_ready: true }],
+      merged_audio: { available: true, filename: "tap-0001.mp3" },
+      job: { status: opts.jobActive ? "running" : "idle", active: Boolean(opts.jobActive), phase: opts.jobPhase || null, recent_logs: [] },
+      stats: {
+        total_chapters: 1,
+        included_chapters: opts.includedChapters !== undefined ? opts.includedChapters : 1,
+        omitted_chapters: 0,
+        analyzed_chapters: 1,
+        translated_chapters: 1,
+        current_audio_chapters: 1,
+        chapter_audio_chapters: opts.mergedOnly ? 0 : 1,
+        merged_only_chapters: opts.mergedOnly ? 1 : 0,
+      },
+    };
   },
-  querySelectorAll() { return []; },
-  addEventListener() {},
 };
 
-const postLog = [];
-let currentDetail = null;
-let pendingSwitch = null;
+window.__rerun.currentDetail = window.__rerun.makeDetail([
+  { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "translate", index: 2, label: "2. Dịch", state: "partial", done_units: 1, total_units: 2, can_run: true, blockers: [] },
+  { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "pending", done_units: 0, total_units: 2, can_run: true, blockers: [] },
+  { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 2, can_run: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 2" }] },
+  { id: "merge_export", index: 5, label: "5. Ghép audio", state: "uncertain", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "uncertain_confirmation_required", message: "Chưa rõ" }] },
+]);
 
-function makeDetail(phases, opts = {}) {
-  return {
-    id: opts.id || "proj-1",
-    title: "Test Book",
-    active_run_number: opts.runNumber || 1,
-    supports_pipeline: opts.supportsPipeline !== undefined ? opts.supportsPipeline : true,
-    selected_volume_id: 1,
-    volumes: [{ id: 1, label: "Tập 1", chapters_count: 1 }],
-    phases,
-    next_phase: opts.nextPhase || null,
-    scope_revision: opts.scopeRev || "rev-1",
-    dialogue_narrator_issues: [],
-    consent: { required: false, granted: true, endpoint: "http://127.0.0.1:18080/v1", model: "m1" },
-    readiness: { all_configured: true, all_verified: true, summary: "OK", setup_note: "", components: [] },
-    chapters: [{ id: 1, index: 1, volume_id: 1, title: "Ch 1", included: true, analyzed: true, translated: true, audio_ready: true }],
-    merged_audio: { available: true, filename: "tap-0001.mp3" },
-    job: { status: opts.jobActive ? "running" : "idle", active: Boolean(opts.jobActive), phase: opts.jobPhase || null, recent_logs: [] },
-    stats: {
-      total_chapters: 1,
-      included_chapters: opts.includedChapters !== undefined ? opts.includedChapters : 1,
-      omitted_chapters: 0,
-      analyzed_chapters: 1,
-      translated_chapters: 1,
-      current_audio_chapters: 1,
-      chapter_audio_chapters: opts.mergedOnly ? 0 : 1,
-      merged_only_chapters: opts.mergedOnly ? 1 : 0,
-    },
-  };
-}
+window.setTimeout = () => 1;
+window.clearTimeout = () => {};
 
-let postDeferred = null;
-const fetch = async (url, init = {}) => {
+window.fetch = async (url, init = {}) => {
+  const st = window.__rerun;
   const method = (init.method || "GET").toUpperCase();
   const body = init.body ? JSON.parse(init.body) : null;
   if (method === "POST") {
-    postLog.push({ url, body });
-    if (postDeferred) return await postDeferred.promise;
-    return { ok: true, status: 202, async json() { return Object.assign({}, currentDetail, { status: "started", job_id: "j-1" }); } };
+    st.postLog.push({ url, body });
+    if (st.postDeferred) return await st.postDeferred.promise;
+    return { ok: true, status: 202, async json() { return Object.assign({}, st.currentDetail, { status: "started", job_id: "j-1" }); } };
   }
   if (url === "/api/status") {
     return { ok: true, status: 200, async json() { return { readiness: { all_configured: true, all_verified: true, components: [] }, usage: { total: 0, rows: [] } }; } };
@@ -1054,251 +975,192 @@ const fetch = async (url, init = {}) => {
     };
   }
   if ((url.startsWith("/api/projects/proj-1") || url.startsWith("/api/projects/proj-2")) && !url.includes("/job") && !url.includes("/voices") && !url.includes("/runs") && !url.includes("/chapters")) {
-    if (pendingSwitch) return await pendingSwitch;
-    return { ok: true, status: 200, async json() { return currentDetail; } };
+    if (st.pendingSwitch) return await st.pendingSwitch;
+    return { ok: true, status: 200, async json() { return st.currentDetail; } };
   }
   return { ok: true, status: 200, async json() { return {}; } };
 };
-
-const windowObj = {
-  document,
-  fetch,
-  addEventListener() {},
-  removeEventListener() {},
-  location: { origin: "http://127.0.0.1:8765", pathname: "/", search: "", hash: "", href: "http://127.0.0.1:8765/" },
-  history: {
-    length: 1,
-    state: null,
-    pushState(_s, _t, u) {
-      if (typeof u === "string") {
-        const idx = u.indexOf("#");
-        windowObj.location.hash = idx >= 0 ? u.slice(idx) : "";
-      }
-    },
-    replaceState(_s, _t, u) {
-      if (typeof u === "string") {
-        const idx = u.indexOf("#");
-        windowObj.location.hash = idx >= 0 ? u.slice(idx) : "";
-      }
-    },
-    back() {},
-    forward() {},
-  },
-  scrollTo() {},
-  setTimeout: () => 1,
-  clearTimeout: () => {},
-  requestAnimationFrame: (fn) => fn(),
-  HTMLElement: FakeElement,
-  CustomEvent: class CustomEvent { constructor(t, o) { this.type = t; this.detail = o && o.detail; } },
-  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-};
-
-const ctx = vm.createContext(Object.assign({
-  window: windowObj,
-  location: windowObj.location,
-  history: windowObj.history,
-  document,
-  fetch,
-  console,
-  setTimeout: () => 1,
-  clearTimeout: () => {},
-  requestAnimationFrame: (fn) => fn(),
-  URLSearchParams,
-  encodeURIComponent,
-  CustomEvent: windowObj.CustomEvent,
-  localStorage: windowObj.localStorage,
-}, {}));
-
-const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r)); };
-const findButtons = (node, out = []) => {
-  if (!node) return out;
-  if (node.tagName === "BUTTON") out.push(node);
-  for (const c of node.children || []) findButtons(c, out);
-  return out;
-};
-
-currentDetail = makeDetail([
-  { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-  { id: "translate", index: 2, label: "2. Dịch", state: "partial", done_units: 1, total_units: 2, can_run: true, blockers: [] },
-  { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "pending", done_units: 0, total_units: 2, can_run: true, blockers: [] },
-  { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 2, can_run: false, blockers: [{ code: "prerequisite_incomplete", message: "Cần bước 2" }] },
-  { id: "merge_export", index: 5, label: "5. Ghép audio", state: "uncertain", done_units: 0, total_units: 1, can_run: false, blockers: [{ code: "uncertain_confirmation_required", message: "Chưa rõ" }] },
-]);
-
-const code = fs.readFileSync(process.argv[1], "utf8");
-vm.runInContext(code, ctx);
-
-(async () => {
-  await flush();
-  const strip = byId.get("phase-strip");
-
-  const selectTab = async (idx, pid) => {
-    strip.selected = idx;
-    strip.value = pid;
-    strip.dispatch("change", { detail: { index: idx, value: pid } });
-    await flush();
-  };
-
-  const reloadProject = async () => {
-    const firstItem = byId.get("project-list").children[0];
-    assert.ok(firstItem && firstItem.children[0], "Project rail item must exist");
-    firstItem.children[0].click();
-    await flush();
-  };
-
-  // 1) Done phase (analyze) -> ONLY 1 button (rerun), enabled, accessible name, SVG icon
-  await selectTab(0, "analyze");
-  let btns = findButtons(byId.get("phase-panel-analyze"));
-  assert.strictEqual(btns.length, 1, "Phase panel must only render the single rerun icon button");
-  assert.strictEqual(btns[0].type, "button");
-  assert.strictEqual(btns[0].dataset.actionKind, "rerun");
-  assert.strictEqual(btns[0].dataset.phase, "analyze");
-  assert.strictEqual(btns[0].getAttribute("aria-label"), "Chạy lại 1. Phân tích");
-  assert.strictEqual(btns[0].title, "Chạy lại 1. Phân tích");
-  assert.strictEqual(btns[0].disabled, false);
-  assert.strictEqual(btns[0].children.length, 1);
-  assert.strictEqual(btns[0].children[0].tagName, "SVG");
-
-  // Click rerun -> POST /run with mode=single, phase=analyze, rerun=true; duplicate rapid click while in-flight emits 0 extra POSTs!
-  postLog.length = 0;
-  let resolvePost;
-  postDeferred = { promise: new Promise((res) => { resolvePost = res; }) };
-  btns[0].click();
-  assert.strictEqual(btns[0].disabled, true, "Rerun button must disable immediately while POST is in-flight");
-  btns[0].dispatch("click");
-  await flush();
-  assert.strictEqual(postLog.length, 1, "Rapid duplicate click while in-flight must emit only 1 POST");
-  assert.strictEqual(postLog[0].body.mode, "single");
-  assert.strictEqual(postLog[0].body.phase, "analyze");
-  assert.strictEqual(postLog[0].body.rerun, true);
-  resolvePost({ ok: true, status: 202, async json() { return Object.assign({}, currentDetail, { status: "started", job_id: "j-1" }); } });
-  postDeferred = null;
-  await flush();
-
-  // 2) Partial phase with done_units > 0 (translate) -> enabled
-  await selectTab(1, "translate");
-  btns = findButtons(byId.get("phase-panel-translate"));
-  assert.strictEqual(btns.length, 1);
-  assert.strictEqual(btns[0].getAttribute("aria-label"), "Chạy lại 2. Dịch");
-  assert.strictEqual(btns[0].disabled, false);
-
-  // 3) Pending phase (assign_voices) -> disabled
-  await selectTab(2, "assign_voices");
-  btns = findButtons(byId.get("phase-panel-assign_voices"));
-  assert.strictEqual(btns.length, 1);
-  assert.strictEqual(btns[0].getAttribute("aria-label"), "Chạy lại 3. Gán giọng");
-  assert.strictEqual(btns[0].disabled, true);
-
-  // 4) Blocked phase (synthesize_audio) -> disabled
-  await selectTab(3, "synthesize_audio");
-  btns = findButtons(byId.get("phase-panel-synthesize_audio"));
-  assert.strictEqual(btns.length, 1);
-  assert.strictEqual(btns[0].disabled, true);
-
-  // 5) Uncertain phase (merge_export) -> disabled
-  await selectTab(4, "merge_export");
-  btns = findButtons(byId.get("phase-panel-merge_export"));
-  assert.strictEqual(btns.length, 1);
-  assert.strictEqual(btns[0].disabled, true);
-
-  // 6) Active running job -> rerun disabled on done phase too
-  currentDetail = makeDetail([
-    { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "translate", index: 2, label: "2. Dịch", state: "running", done_units: 0, total_units: 1, can_run: false, blockers: [] },
-    { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
-    { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
-    { id: "merge_export", index: 5, label: "5. Ghép audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
-  ], { jobActive: true, jobPhase: "translate", scopeRev: "rev-running" });
-  await reloadProject();
-  await selectTab(0, "analyze");
-  btns = findButtons(byId.get("phase-panel-analyze"));
-  assert.strictEqual(btns[0].disabled, true, "Rerun must be disabled while any job is active");
-
-  // 7) Legacy merged-only project -> merge_export rerun disabled
-  currentDetail = makeDetail([
-    { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "translate", index: 2, label: "2. Dịch", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "merge_export", index: 5, label: "5. Ghép audio", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-  ], { mergedOnly: true, scopeRev: "rev-merged-only" });
-  await reloadProject();
-  await selectTab(4, "merge_export");
-  btns = findButtons(byId.get("phase-panel-merge_export"));
-  assert.strictEqual(btns[0].disabled, true, "Merged-only scope must disable merge_export rerun");
-
-  // 8) Unsupported pipeline -> disabled
-  currentDetail = makeDetail([
-    { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "translate", index: 2, label: "2. Dịch", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "merge_export", index: 5, label: "5. Ghép audio", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-  ], { supportsPipeline: false, scopeRev: "rev-unsupported" });
-  await reloadProject();
-  await selectTab(0, "analyze");
-  btns = findButtons(byId.get("phase-panel-analyze"));
-  assert.strictEqual(btns[0].disabled, true, "Unsupported language pipeline must disable rerun");
-
-  // 9) In-flight scope switch disables rerun button and stale click emits 0 POSTs
-  currentDetail = makeDetail([
-    { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "translate", index: 2, label: "2. Dịch", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "merge_export", index: 5, label: "5. Ghép audio", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-  ], { scopeRev: "rev-ready-again" });
-  await reloadProject();
-  await selectTab(0, "analyze");
-  const staleBtn = findButtons(byId.get("phase-panel-analyze"))[0];
-  assert.strictEqual(staleBtn.disabled, false);
-  let resolveSwitch;
-  pendingSwitch = new Promise((res) => { resolveSwitch = res; });
-  postLog.length = 0;
-  byId.get("project-list").children[1].children[0].click();
-  await flush();
-  assert.strictEqual(findButtons(byId.get("phase-panel-analyze"))[0].disabled, true, "Rerun must disable during in-flight scope switch");
-  staleBtn.dispatch("click");
-  await flush();
-  assert.strictEqual(postLog.length, 0, "Clicking stale rerun button during scope switch must emit 0 POSTs");
-  resolveSwitch({ ok: true, status: 200, async json() { return makeDetail(currentDetail.phases, { id: "proj-2", scopeRev: "rev-proj-2" }); } });
-  pendingSwitch = null;
-  await flush();
-
-  // 10) Multi-volume Phase 3 rerun tooltip clarifies keeping assigned voices across volumes
-  currentDetail = makeDetail([
-    { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "translate", index: 2, label: "2. Dịch", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
-    { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "done", done_units: 2, total_units: 2, can_run: false, blockers: [] },
-    { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "pending", done_units: 0, total_units: 1, can_run: true, blockers: [] },
-    { id: "merge_export", index: 5, label: "5. Ghép audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
-  ], { scopeRev: "rev-multi-voices" });
-  currentDetail.volumes = [
-    { id: 1, label: "Tập 1", chapters_count: 1 },
-    { id: 2, label: "Tập 2", chapters_count: 1 },
-  ];
-  await reloadProject();
-  await selectTab(2, "assign_voices");
-  btns = findButtons(byId.get("phase-panel-assign_voices"));
-  assert.strictEqual(btns.length, 1);
-  assert.strictEqual(btns[0].getAttribute("aria-label"), "Chạy lại 3. Gán giọng");
-  assert.ok(btns[0].title.includes("giữ nguyên giọng đã gán"), `Expected multi-volume voice rerun tooltip to explain keeping voices, got: ${btns[0].title}`);
-
-  console.log("PHASE_PANEL_RERUN_UI_OK");
-})().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
 """
-    proc = subprocess.run(
-        ["node", "-e", harness, str(app_js)],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
+
+    test_js = r"""
+const { assert, flush, byId, dispatch } = window.__studioTest;
+const st = window.__rerun;
+
+await window.__studioFixture.mountStudioFixture({
+  registerControls: false,
+  exposeGlobals: false,
+  features: ["i18n", "feedback", "reader", "player"],
+});
+await flush();
+
+const strip = byId("phase-strip");
+const findButtons = (node) => (node ? Array.from(node.querySelectorAll("button")) : []);
+
+const selectTab = async (idx, pid) => {
+  strip.selected = idx;
+  strip.value = pid;
+  dispatch(strip, "change", { detail: { index: idx, value: pid } });
+  await flush();
+};
+
+const reloadProject = async () => {
+  const firstItem = byId("project-list").children[0];
+  assert.ok(firstItem && firstItem.children[0], "Project rail item must exist");
+  firstItem.children[0].click();
+  await flush();
+};
+
+// 1) Done phase (analyze) -> ONLY 1 button (rerun), enabled, accessible name, SVG icon
+await selectTab(0, "analyze");
+let btns = findButtons(byId("phase-panel-analyze"));
+assert.strictEqual(btns.length, 1, "Phase panel must only render the single rerun icon button");
+assert.strictEqual(btns[0].type, "button");
+assert.strictEqual(btns[0].dataset.actionKind, "rerun");
+assert.strictEqual(btns[0].dataset.phase, "analyze");
+assert.strictEqual(btns[0].getAttribute("aria-label"), "Chạy lại 1. Phân tích");
+assert.strictEqual(btns[0].title, "Chạy lại 1. Phân tích");
+assert.strictEqual(btns[0].disabled, false);
+assert.strictEqual(btns[0].children.length, 1);
+assert.strictEqual(btns[0].children[0].tagName.toLowerCase(), "svg");
+
+// Click rerun -> POST /run with mode=single, phase=analyze, rerun=true; duplicate rapid click while in-flight emits 0 extra POSTs!
+st.postLog.length = 0;
+let resolvePost;
+st.postDeferred = { promise: new Promise((res) => { resolvePost = res; }) };
+btns[0].click();
+assert.strictEqual(btns[0].disabled, true, "Rerun button must disable immediately while POST is in-flight");
+dispatch(btns[0], "click");
+await flush();
+assert.strictEqual(st.postLog.length, 1, "Rapid duplicate click while in-flight must emit only 1 POST");
+assert.strictEqual(st.postLog[0].body.mode, "single");
+assert.strictEqual(st.postLog[0].body.phase, "analyze");
+assert.strictEqual(st.postLog[0].body.rerun, true);
+resolvePost({ ok: true, status: 202, async json() { return Object.assign({}, st.currentDetail, { status: "started", job_id: "j-1" }); } });
+st.postDeferred = null;
+await flush();
+
+// 2) Partial phase with done_units > 0 (translate) -> enabled
+await selectTab(1, "translate");
+btns = findButtons(byId("phase-panel-translate"));
+assert.strictEqual(btns.length, 1);
+assert.strictEqual(btns[0].getAttribute("aria-label"), "Chạy lại 2. Dịch");
+assert.strictEqual(btns[0].disabled, false);
+
+// 3) Pending phase (assign_voices) -> disabled
+await selectTab(2, "assign_voices");
+btns = findButtons(byId("phase-panel-assign_voices"));
+assert.strictEqual(btns.length, 1);
+assert.strictEqual(btns[0].getAttribute("aria-label"), "Chạy lại 3. Gán giọng");
+assert.strictEqual(btns[0].disabled, true);
+
+// 4) Blocked phase (synthesize_audio) -> disabled
+await selectTab(3, "synthesize_audio");
+btns = findButtons(byId("phase-panel-synthesize_audio"));
+assert.strictEqual(btns.length, 1);
+assert.strictEqual(btns[0].disabled, true);
+
+// 5) Uncertain phase (merge_export) -> disabled
+await selectTab(4, "merge_export");
+btns = findButtons(byId("phase-panel-merge_export"));
+assert.strictEqual(btns.length, 1);
+assert.strictEqual(btns[0].disabled, true);
+
+// 6) Active running job -> rerun disabled on done phase too
+st.currentDetail = st.makeDetail([
+  { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "translate", index: 2, label: "2. Dịch", state: "running", done_units: 0, total_units: 1, can_run: false, blockers: [] },
+  { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
+  { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
+  { id: "merge_export", index: 5, label: "5. Ghép audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
+], { jobActive: true, jobPhase: "translate", scopeRev: "rev-running" });
+await reloadProject();
+await selectTab(0, "analyze");
+btns = findButtons(byId("phase-panel-analyze"));
+assert.strictEqual(btns[0].disabled, true, "Rerun must be disabled while any job is active");
+
+// 7) Legacy merged-only project -> merge_export rerun disabled
+st.currentDetail = st.makeDetail([
+  { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "translate", index: 2, label: "2. Dịch", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "merge_export", index: 5, label: "5. Ghép audio", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+], { mergedOnly: true, scopeRev: "rev-merged-only" });
+await reloadProject();
+await selectTab(4, "merge_export");
+btns = findButtons(byId("phase-panel-merge_export"));
+assert.strictEqual(btns[0].disabled, true, "Merged-only scope must disable merge_export rerun");
+
+// 8) Unsupported pipeline -> disabled
+st.currentDetail = st.makeDetail([
+  { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "translate", index: 2, label: "2. Dịch", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "merge_export", index: 5, label: "5. Ghép audio", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+], { supportsPipeline: false, scopeRev: "rev-unsupported" });
+await reloadProject();
+await selectTab(0, "analyze");
+btns = findButtons(byId("phase-panel-analyze"));
+assert.strictEqual(btns[0].disabled, true, "Unsupported language pipeline must disable rerun");
+
+// 9) In-flight scope switch disables rerun button and stale click emits 0 POSTs
+st.currentDetail = st.makeDetail([
+  { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "translate", index: 2, label: "2. Dịch", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "merge_export", index: 5, label: "5. Ghép audio", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+], { scopeRev: "rev-ready-again" });
+await reloadProject();
+await selectTab(0, "analyze");
+const staleBtn = findButtons(byId("phase-panel-analyze"))[0];
+assert.strictEqual(staleBtn.disabled, false);
+let resolveSwitch;
+st.pendingSwitch = new Promise((res) => { resolveSwitch = res; });
+st.postLog.length = 0;
+byId("project-list").children[1].children[0].click();
+await flush();
+assert.strictEqual(findButtons(byId("phase-panel-analyze"))[0].disabled, true, "Rerun must disable during in-flight scope switch");
+dispatch(staleBtn, "click");
+await flush();
+assert.strictEqual(st.postLog.length, 0, "Clicking stale rerun button during scope switch must emit 0 POSTs");
+resolveSwitch({ ok: true, status: 200, async json() { return st.makeDetail(st.currentDetail.phases, { id: "proj-2", scopeRev: "rev-proj-2" }); } });
+st.pendingSwitch = null;
+await flush();
+
+// 10) Multi-volume Phase 3 rerun tooltip clarifies keeping assigned voices across volumes
+st.currentDetail = st.makeDetail([
+  { id: "analyze", index: 1, label: "1. Phân tích", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "translate", index: 2, label: "2. Dịch", state: "done", done_units: 1, total_units: 1, can_run: false, blockers: [] },
+  { id: "assign_voices", index: 3, label: "3. Gán giọng", state: "done", done_units: 2, total_units: 2, can_run: false, blockers: [] },
+  { id: "synthesize_audio", index: 4, label: "4. Tạo audio", state: "pending", done_units: 0, total_units: 1, can_run: true, blockers: [] },
+  { id: "merge_export", index: 5, label: "5. Ghép audio", state: "blocked", done_units: 0, total_units: 1, can_run: false, blockers: [] },
+], { scopeRev: "rev-multi-voices" });
+st.currentDetail.volumes = [
+  { id: 1, label: "Tập 1", chapters_count: 1 },
+  { id: 2, label: "Tập 2", chapters_count: 1 },
+];
+await reloadProject();
+await selectTab(2, "assign_voices");
+btns = findButtons(byId("phase-panel-assign_voices"));
+assert.strictEqual(btns.length, 1);
+assert.strictEqual(btns[0].getAttribute("aria-label"), "Chạy lại 3. Gán giọng");
+assert.ok(btns[0].title.includes("giữ nguyên giọng đã gán"), `Expected multi-volume voice rerun tooltip to explain keeping voices, got: ${btns[0].title}`);
+"""
+
+    run_studio_browser_unit(
+        session_label="phase-panel-rerun-ui",
+        tmp_path=tmp_path,
+        cases=[
+            {
+                "name": "phase-panel-rerun-button-states",
+                "bodyMode": "index",
+                "postReactSetupJs": post_setup_js,
+                "testJs": test_js,
+            }
+        ],
     )
-    assert proc.returncode == 0, f"Node UI test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    assert "PHASE_PANEL_RERUN_UI_OK" in proc.stdout
 
 
 def test_staged_analyze_rerun_replay_with_consumed_token_omitting_scope_revision_is_rejected(

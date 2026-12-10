@@ -7,7 +7,6 @@ from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
-from http import HTTPStatus
 import json
 import os
 from pathlib import Path
@@ -19,7 +18,7 @@ import tempfile
 import threading
 from time import monotonic
 from typing import Any, BinaryIO, Literal, TypeGuard
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 from ..json_types import is_dict, is_list
 from ..pipeline.script_pipeline import (
@@ -64,9 +63,6 @@ from .i18n import (
 from .service import (
     WebService,
     WebServiceError,
-    parse_optional_expected_run,
-    parse_optional_media_language,
-    parse_optional_media_pins,
     resolve_selected_volume,
 )
 from .settings import EffectiveProjectSettings, resolve_engine_tts_profile
@@ -88,26 +84,12 @@ from .studio_editing import (
     resolve_edition_tts_config,
     write_single_voice_setting,
 )
-from .studio_routes import (
-    dispatch_studio_sentence_and_voice_post,
-    dispatch_studio_sentence_patch,
-    dispatch_studio_voice_get,
-    is_studio_sentence_or_voice_post_path,
-    is_studio_sentence_patch_path,
-    parse_optional_query_language,
-)
 
 __all__ = [
     "RunSummary",
     "VOICE_PREVIEW_SAMPLE_TEXT",
     "VoicePreviewStream",
     "WebStudioController",
-    "dispatch_studio_get",
-    "dispatch_studio_patch",
-    "dispatch_studio_post",
-    "dispatch_studio_voice_preview_get",
-    "is_studio_patch_path",
-    "is_studio_post_path",
     "read_project_runs",
 ]
 
@@ -132,51 +114,6 @@ _ALLOWED_PREVIEW_EXTS: frozenset[str] = frozenset({".wav", ".mp3", ".ogg", ".fla
 _REPARSE_POINT_ATTR = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 # ----------------------------------------------------------------------
-# Route patterns for Studio HTTP dispatch
-# ----------------------------------------------------------------------
-
-_STUDIO_ROOT_GET_RE = re.compile(r"^/api/projects/([^/]+)/(runs|voices)$")
-_CHAPTER_READER_GET_RE = re.compile(r"^/api/projects/([^/]+)/chapters/(\d+)/reader$")
-_CHAPTER_TRANSLATION_COMPARE_GET_RE = re.compile(
-    r"^/api/projects/([^/]+)/chapters/(\d+)/translation-compare$"
-)
-_CHAPTER_TIMELINE_GET_RE = re.compile(r"^/api/projects/([^/]+)/chapters/(\d+)/audio/timeline$")
-_MERGED_TIMELINE_GET_RE = re.compile(r"^/api/projects/([^/]+)/audio/merged/timeline$")
-_PREVIOUS_MERGED_TIMELINE_GET_RE = re.compile(r"^/api/projects/([^/]+)/audio/merged/previous/timeline$")
-
-_RUN_SELECT_POST_RE = re.compile(r"^/api/projects/([^/]+)/runs/select$")
-_VOICE_PREVIEW_GET_RE = re.compile(r"^/api/projects/([^/]+)/voices/preview/([A-Za-z0-9_-]{16,96})$")
-_GLOBAL_VOICE_PREVIEW_GET_RE = re.compile(r"^/api/tts/voices/preview/([A-Za-z0-9_-]{16,96})$")
-_AUDIO_FOLDER_POST_RE = re.compile(r"^/api/projects/([^/]+)/audio/open-folder$")
-
-_PROJECT_PATCH_RE = re.compile(r"^/api/projects/([^/]+)$")
-_CHAPTER_INCLUSION_PATCH_RE = re.compile(r"^/api/projects/([^/]+)/chapters/([^/]+)/inclusion$")
-
-_STUDIO_POST_PATTERNS: tuple[re.Pattern[str], ...] = (
-    _RUN_SELECT_POST_RE,
-    _AUDIO_FOLDER_POST_RE,
-)
-_FORBIDDEN_FOLDER_KEYS: frozenset[str] = frozenset({"path", "folder", "dir", "directory", "target"})
-
-
-def is_studio_post_path(path: str) -> bool:
-    return (
-        is_studio_sentence_or_voice_post_path(path)
-        or any(pattern.fullmatch(path) is not None for pattern in _STUDIO_POST_PATTERNS)
-    )
-
-
-def is_studio_patch_path(path: str) -> bool:
-    if path == "/api/projects/import":
-        return False
-    return (
-        is_studio_sentence_patch_path(path)
-        or _PROJECT_PATCH_RE.fullmatch(path) is not None
-        or _CHAPTER_INCLUSION_PATCH_RE.fullmatch(path) is not None
-    )
-
-
-# ----------------------------------------------------------------------
 # Input & revision helpers
 # ----------------------------------------------------------------------
 
@@ -189,55 +126,6 @@ def _require_pos_int(value: object, *, field: str, message: str) -> int:
     if not _is_strict_int(value) or value <= 0:
         raise WebServiceError(message, status=400, code=f"invalid_{field}")
     return value
-
-
-def _require_expected_run(body: dict[str, Any]) -> int:
-    raw: object = body.get("expected_run_number")
-    if not _is_strict_int(raw) or raw <= 0:
-        raise WebServiceError(
-            t("Thiếu mã phiên bản hiện hành (expected_run_number). Hãy tải lại dự án trước khi thao tác."),
-            status=400,
-            code="missing_expected_run",
-        )
-    return raw
-
-
-def _parse_volume_param(raw: object) -> tuple[int | None, bool]:
-    if raw is None:
-        return None, False
-    if _is_strict_int(raw):
-        if raw <= 0:
-            raise WebServiceError(t("Mã tập phải là số nguyên dương."), status=400, code="invalid_volume")
-        return raw, False
-    if isinstance(raw, str):
-        cleaned = raw.strip().lower()
-        if not cleaned or cleaned == "all":
-            return None, False
-        if cleaned.isdigit() and int(cleaned) > 0:
-            return int(cleaned), False
-    raise WebServiceError(t("Mã tập không hợp lệ."), status=400, code="invalid_volume")
-
-
-def _parse_query_nonneg_int(raw: str, *, field: str, default: int) -> int:
-    cleaned = raw.strip()
-    if not cleaned:
-        return default
-    if not cleaned.isdigit():
-        raise WebServiceError(
-            t("Tham số {field} phải là số nguyên không âm.", field=field),
-            status=400,
-            code=f"invalid_{field}",
-        )
-    return int(cleaned)
-
-
-def _parse_query_limit(raw: str) -> int:
-    cleaned = raw.strip()
-    if not cleaned:
-        return _DEFAULT_READER_LIMIT
-    if not cleaned.isdigit() or int(cleaned) <= 0:
-        raise WebServiceError(t("Tham số limit phải là số nguyên dương."), status=400, code="invalid_limit")
-    return min(_MAX_READER_LIMIT, int(cleaned))
 
 
 def _base_voices(voices: list[Voice]) -> list[Voice]:
@@ -823,15 +711,6 @@ def _split_raw_chapter_segments(
     for lo, hi in non_empty_blocks:
         segments.extend(_subsplit_long_segment(text, lo, hi, max_chars=max_chars))
     return segments
-
-
-def _parse_optional_query_pos_int(raw: str, *, field: str, code: str) -> int | None:
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    if not cleaned.isdigit() or int(cleaned) <= 0:
-        raise WebServiceError(t("Tham số {field} phải là số nguyên dương.", field=field), status=400, code=code)
-    return int(cleaned)
 
 
 def _compute_voice_revision(
@@ -4823,247 +4702,3 @@ class WebStudioController:
             "active_run_number": active_run,
             "volume_id": validated_volume,
         }
-
-
-# ----------------------------------------------------------------------
-# HTTP Route Dispatchers
-# ----------------------------------------------------------------------
-
-
-def dispatch_studio_voice_preview_get(
-    controller: WebStudioController,
-    path: str,
-) -> VoicePreviewStream | None:
-    global_match = _GLOBAL_VOICE_PREVIEW_GET_RE.fullmatch(path)
-    if global_match is not None:
-        return controller.resolve_global_voice_preview_stream(global_match.group(1))
-    match = _VOICE_PREVIEW_GET_RE.fullmatch(path)
-    if match is None:
-        return None
-    project_id = unquote(match.group(1))
-    token = match.group(2)
-    return controller.resolve_voice_preview_stream(project_id, token)
-
-
-def dispatch_studio_get(
-    controller: WebStudioController,
-    path: str,
-    query: dict[str, list[str]],
-) -> tuple[int, dict[str, Any]] | None:
-    voice_handled = dispatch_studio_voice_get(controller, path, query)
-    if voice_handled is not None:
-        return voice_handled
-
-    root_match = _STUDIO_ROOT_GET_RE.fullmatch(path)
-    if root_match is not None:
-        project_id = unquote(root_match.group(1))
-        resource = root_match.group(2)
-        if resource == "runs":
-            return HTTPStatus.OK, controller.list_project_runs(project_id)
-
-    reader_match = _CHAPTER_READER_GET_RE.fullmatch(path)
-    if reader_match is not None:
-        project_id = unquote(reader_match.group(1))
-        chapter_id = int(reader_match.group(2))
-        offset_param = query.get("offset", ["0"])[0]
-        limit_param = query.get("limit", [str(_DEFAULT_READER_LIMIT)])[0]
-        rev_param = query.get("reader_revision", [""])[0].strip() or None
-        lang_param = parse_optional_query_language(query, allow_original=True)
-        offset = _parse_query_nonneg_int(offset_param, field="offset", default=0)
-        limit = _parse_query_limit(limit_param)
-        return HTTPStatus.OK, controller.get_chapter_reader(
-            project_id,
-            chapter_id,
-            offset=offset,
-            limit=limit,
-            expected_reader_revision=rev_param,
-            language=lang_param,
-        )
-
-    compare_match = _CHAPTER_TRANSLATION_COMPARE_GET_RE.fullmatch(path)
-    if compare_match is not None:
-        project_id = unquote(compare_match.group(1))
-        chapter_id = int(compare_match.group(2))
-        offset_param = query.get("offset", ["0"])[0]
-        limit_param = query.get("limit", [str(_DEFAULT_READER_LIMIT)])[0]
-        rev_param = query.get("reader_revision", [""])[0].strip() or None
-        run_param = query.get("expected_run_number", [""])[0]
-        vol_param = query.get("volume_id")
-        lang_param = parse_optional_query_language(query, allow_original=True)
-        offset = _parse_query_nonneg_int(offset_param, field="offset", default=0)
-        limit = _parse_query_limit(limit_param)
-        expected_run = _parse_optional_query_pos_int(
-            run_param, field="expected_run_number", code="invalid_expected_run"
-        )
-        vol_id = _parse_volume_param(vol_param[0])[0] if vol_param is not None else None
-        return HTTPStatus.OK, controller.get_chapter_translation_compare(
-            project_id,
-            chapter_id,
-            offset=offset,
-            limit=limit,
-            expected_reader_revision=rev_param,
-            expected_run_number=expected_run,
-            volume_id=vol_id,
-            language=lang_param,
-        )
-
-    ch_tl_match = _CHAPTER_TIMELINE_GET_RE.fullmatch(path)
-    if ch_tl_match is not None:
-        project_id = unquote(ch_tl_match.group(1))
-        chapter_id = int(ch_tl_match.group(2))
-        expected_run, expected_rev = parse_optional_media_pins(query)
-        language = parse_optional_media_language(query)
-        return HTTPStatus.OK, controller.get_chapter_audio_timeline(
-            project_id,
-            chapter_id,
-            language=language,
-            expected_run_number=expected_run,
-            expected_audio_revision=expected_rev,
-        )
-
-    merged_tl_match = _MERGED_TIMELINE_GET_RE.fullmatch(path)
-    if merged_tl_match is not None:
-        project_id = unquote(merged_tl_match.group(1))
-        vol_param = query.get("volume_id")
-        vol_id = _parse_volume_param(vol_param[0])[0] if vol_param is not None else None
-        expected_run, expected_rev = parse_optional_media_pins(query)
-        language = parse_optional_media_language(query)
-        return HTTPStatus.OK, controller.get_merged_audio_timeline(
-            project_id,
-            volume_id=vol_id,
-            language=language,
-            expected_run_number=expected_run,
-            expected_audio_revision=expected_rev,
-        )
-
-    prev_merged_tl_match = _PREVIOUS_MERGED_TIMELINE_GET_RE.fullmatch(path)
-    if prev_merged_tl_match is not None:
-        project_id = unquote(prev_merged_tl_match.group(1))
-        vol_param = query.get("volume_id")
-        vol_id = _parse_volume_param(vol_param[0])[0] if vol_param is not None else None
-        expected_run, expected_rev = parse_optional_media_pins(query)
-        language = parse_optional_media_language(query)
-        return HTTPStatus.OK, controller.get_previous_merged_audio_timeline(
-            project_id,
-            volume_id=vol_id,
-            language=language,
-            expected_run_number=expected_run,
-            expected_audio_revision=expected_rev,
-        )
-
-    return None
-
-
-def dispatch_studio_post(
-    controller: WebStudioController,
-    path: str,
-    body: dict[str, Any],
-) -> tuple[int, dict[str, Any]] | None:
-    run_match = _RUN_SELECT_POST_RE.fullmatch(path)
-    if run_match is not None:
-        project_id = unquote(run_match.group(1))
-        run_num = _require_pos_int(
-            body.get("run_number"),
-            field="run_number",
-            message=t("Số phiên bản phải là số nguyên dương."),
-        )
-        if "volume_id" in body:
-            vol_id, use_saved = _parse_volume_param(body.get("volume_id"))
-        else:
-            vol_id, use_saved = None, True
-        return HTTPStatus.OK, controller.select_project_run(
-            project_id,
-            run_num,
-            volume_id=vol_id,
-            use_saved_volume=use_saved,
-        )
-
-    sentence_or_voice = dispatch_studio_sentence_and_voice_post(controller, path, body)
-    if sentence_or_voice is not None:
-        return sentence_or_voice
-
-    audio_folder_match = _AUDIO_FOLDER_POST_RE.fullmatch(path)
-    if audio_folder_match is not None:
-        project_id = unquote(audio_folder_match.group(1))
-        if any(key in body for key in _FORBIDDEN_FOLDER_KEYS):
-            raise WebServiceError(
-                t("Không cho phép chỉ định đường dẫn thư mục tuỳ ý từ trình duyệt."),
-                status=400,
-                code="arbitrary_path_forbidden",
-            )
-        optional_expected_run = parse_optional_expected_run(body)
-        return HTTPStatus.OK, controller.open_audio_folder(
-            project_id,
-            expected_run_number=optional_expected_run,
-        )
-
-    return None
-
-
-def dispatch_studio_patch(
-    controller: WebStudioController,
-    path: str,
-    body: dict[str, Any],
-) -> tuple[int, dict[str, Any]] | None:
-    if path == "/api/projects/import":
-        return None
-
-    sentence_handled = dispatch_studio_sentence_patch(controller, path, body)
-    if sentence_handled is not None:
-        return sentence_handled
-
-    project_match = _PROJECT_PATCH_RE.fullmatch(path)
-    if project_match is not None:
-        project_id = unquote(project_match.group(1))
-        raw_title = body.get("title")
-        if not isinstance(raw_title, str):
-            raise WebServiceError(
-                t("Tên dự án (title) phải là chuỗi văn bản hợp lệ."),
-                status=400,
-                code="invalid_title",
-            )
-        expected_title: str | None = None
-        if "expected_title" in body and body.get("expected_title") is not None:
-            raw_expected = body.get("expected_title")
-            if not isinstance(raw_expected, str):
-                raise WebServiceError(
-                    t("Tên dự án kỳ vọng (expected_title) không hợp lệ."),
-                    status=400,
-                    code="invalid_expected_title",
-                )
-            expected_title = raw_expected
-        return HTTPStatus.OK, controller.rename_project(
-            project_id,
-            title=raw_title,
-            expected_title=expected_title,
-        )
-
-    inclusion_match = _CHAPTER_INCLUSION_PATCH_RE.fullmatch(path)
-    if inclusion_match is not None:
-        project_id = unquote(inclusion_match.group(1))
-        raw_chapter_id = inclusion_match.group(2)
-        if not raw_chapter_id.isascii() or not raw_chapter_id.isdigit() or int(raw_chapter_id) <= 0:
-            raise WebServiceError(t("Mã chương không hợp lệ."), status=400, code="invalid_chapter_id")
-        chapter_id = int(raw_chapter_id)
-        raw_included = body.get("included")
-        if not isinstance(raw_included, bool):
-            raise WebServiceError(
-                t("Trạng thái chọn chương (included) phải là boolean (true hoặc false)."),
-                status=400,
-                code="invalid_included",
-            )
-        expected_run = _require_expected_run(body)
-        volume_id = _require_pos_int(
-            body.get("volume_id"),
-            field="volume",
-            message=t("Mã tập (volume_id) phải là số nguyên dương."),
-        )
-        return HTTPStatus.OK, controller.set_chapter_inclusion(
-            project_id,
-            chapter_id,
-            included=raw_included,
-            expected_run_number=expected_run,
-            volume_id=volume_id,
-        )
-
-    return None

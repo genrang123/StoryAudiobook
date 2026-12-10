@@ -80,7 +80,7 @@ def test_sakuga_reference_fixtures_provenance_hashes_and_not_bundled(tmp_path: P
     # Byte-preserving .gitattributes and provenance notice
     gitattributes = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
     assert "vendor/sakuga-vfx/radio.js -text" in gitattributes
-    assert "src/story_audiobook/web/assets/button.js -text" in gitattributes
+    assert "src/story_audiobook/web/static/button.js -text" in gitattributes
 
     notices = (REPO_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
     assert _RADIO_SHA256 in notices
@@ -218,6 +218,12 @@ def test_sakuga_action_and_choice_row_visual_acceptance(tmp_path: Path) -> None:
     metrics_path = Path(artifact_dir) / "sakuga-visual-acceptance-metrics.json"
     assert metrics_path.is_file(), f"Missing visual acceptance metrics JSON at {metrics_path}"
     payload = json.loads(metrics_path.read_text(encoding="utf-8"))
+    assert payload["discoveredProductionScripts"] == ["/assets/studio-react.js"], (
+        f"Expected production Studio index to boot single React bundle, got: {payload['discoveredProductionScripts']}"
+    )
+    assert payload.get("stageApiRequests") == [], (
+        f"Component-only stage must not fire Studio API requests, got: {payload.get('stageApiRequests')}"
+    )
     comparisons = payload["comparisons"]
     assert len(comparisons) == 6
     for comp in comparisons:

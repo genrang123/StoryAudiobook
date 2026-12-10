@@ -54,8 +54,6 @@ __all__ = [
     "USAGE_MODE_SETTING",
     "assert_chapter_commercial_eligible",
     "assert_merged_commercial_eligible",
-    "assert_previous_export_commercial_eligible",
-    "assert_voice_assignments_commercial_eligible",
     "build_chapter_voice_provenance",
     "chapter_provenance_key",
     "check_chapter_commercial_eligibility",
@@ -1633,44 +1631,6 @@ def check_previous_export_commercial_eligibility(
     )
 
 
-def assert_previous_export_commercial_eligible(
-    project: Project,
-    version: str,
-    *,
-    chapter_id: int | None = None,
-    scope: str | None = None,
-    file_handle: BinaryIO | None = None,
-    file_path: Path | None = None,
-    expected_fingerprint: str | None = None,
-    expected_sha256: str | None = None,
-    receipt: Mapping[str, Any] | None = None,
-    verify_file_digest: bool = True,
-    only_if_commercial: bool = False,
-) -> CommercialCheckResult:
-    """Assert a previous/historical export is commercially eligible; raise otherwise."""
-    if only_if_commercial and not is_commercial_project(project, version=version):
-        return CommercialCheckResult(
-            eligible=True,
-            code="personal_mode",
-            reason="Dự án đang ở chế độ cá nhân.",
-        )
-    result = check_previous_export_commercial_eligibility(
-        project,
-        version,
-        chapter_id=chapter_id,
-        scope=scope,
-        file_handle=file_handle,
-        file_path=file_path,
-        expected_fingerprint=expected_fingerprint,
-        expected_sha256=expected_sha256,
-        receipt=receipt,
-        verify_file_digest=verify_file_digest,
-    )
-    if not result.eligible:
-        raise CommercialVoiceError(result.reason, code=result.code, details=result.to_dict())
-    return result
-
-
 def _all_saved_voice_rows(project: Project, norm_ver: str) -> list[tuple[str, str, str, str, bool]]:
     """Return [(engine, role, model, voice, locked), ...] safely across legacy and current schemas."""
     if not table_exists(project.db, "voices"):
@@ -1822,36 +1782,6 @@ def check_voice_assignments_commercial_eligibility(
         reason=f"Tất cả {len(rows)} vai đã gán đều dùng giọng đủ điều kiện thương mại.",
         used_voice_ids=tuple(sorted(used_voices)),
     )
-
-
-def assert_voice_assignments_commercial_eligible(
-    project: Project,
-    version: str,
-    *,
-    roles: Mapping[str, str] | None = None,
-    tts: Any | None = None,
-    assessment: CommercialEngineAssessment | None = None,
-    engine: str | None = None,
-    only_if_commercial: bool = False,
-) -> CommercialCheckResult:
-    """Assert every assigned voice role is commercially eligible; raise otherwise."""
-    if only_if_commercial and not is_commercial_project(project, version=version):
-        return CommercialCheckResult(
-            eligible=True,
-            code="personal_mode",
-            reason="Dự án đang ở chế độ cá nhân.",
-        )
-    result = check_voice_assignments_commercial_eligibility(
-        project,
-        version,
-        roles=roles,
-        tts=tts,
-        assessment=assessment,
-        engine=engine,
-    )
-    if not result.eligible:
-        raise CommercialVoiceError(result.reason, code=result.code, details=result.to_dict())
-    return result
 
 
 def _active_chapter_ids_safe(project: Project) -> list[int]:

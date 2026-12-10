@@ -60,7 +60,6 @@ __all__ = [
     "USAGE_MODE_COMMERCIAL",
     "USAGE_MODE_PERSONAL",
     "UsageMode",
-    "VALID_USAGE_MODES",
     "VIENEU_LICENSE_BASIS",
     "VIENEU_V3_TURBO_PRESETS_SHA256",
     "VIENEU_V3_TURBO_PRESETS_SIZE",
@@ -69,9 +68,6 @@ __all__ = [
     "assess_commercial_engine",
     "assess_commercial_voice",
     "assert_commercial_voices_eligible",
-    "check_chapter_commercial_download",
-    "check_merged_commercial_download",
-    "check_previous_export_commercial_download",
     "clear_asset_digest_cache",
     "eligible_commercial_voice_ids",
     "engine_commercial_policy_summary",
@@ -106,7 +102,6 @@ VoiceCommercialStatus = Literal[
 
 USAGE_MODE_PERSONAL: UsageMode = "personal"
 USAGE_MODE_COMMERCIAL: UsageMode = "commercial"
-VALID_USAGE_MODES: frozenset[str] = frozenset({USAGE_MODE_PERSONAL, USAGE_MODE_COMMERCIAL})
 
 VIENEU_LICENSE_BASIS = "vieneu_v3_turbo_author_cleared_presets"
 KOKORO_LICENSE_BASIS = "kokoro_v1_0_unverified_voice_rights"
@@ -1772,107 +1767,4 @@ def verify_attestation_policy(
         used_voice_ids=used_voice_ids,
         overridden_voice_ids=overridden_voice_ids,
         evidence=evidence,
-    )
-
-
-def check_chapter_commercial_download(
-    project: Any,
-    version: str,
-    chapter_id: int | None,
-    *,
-    file_sha256: str | None = None,
-    file_handle: Any = None,
-    file_path: Path | None = None,
-    expected_fingerprint: str | None = None,
-    receipt: Mapping[str, Any] | None = None,
-    verify_file_digest: bool = True,
-) -> Any:
-    """Verify commercial eligibility and digest/fingerprint provenance for a chapter MP3 download."""
-    from ..projects.commercial_provenance import CommercialCheckResult, check_chapter_commercial_eligibility
-
-    del receipt
-    if type(chapter_id) is not int or chapter_id <= 0:
-        return CommercialCheckResult(
-            eligible=False,
-            code="invalid_chapter",
-            reason="Thiếu hoặc sai mã chương để xác minh quyền thương mại.",
-        )
-    return check_chapter_commercial_eligibility(
-        project,
-        chapter_id,
-        version,
-        file_handle=file_handle,
-        file_path=file_path,
-        expected_fingerprint=expected_fingerprint,
-        expected_sha256=file_sha256,
-        verify_file_digest=verify_file_digest,
-        require_current=True,
-    )
-
-
-def check_merged_commercial_download(
-    project: Any,
-    version: str,
-    scope: str | None,
-    *,
-    file_sha256: str | None = None,
-    file_handle: Any = None,
-    file_path: Path | None = None,
-    expected_chapters: Sequence[int] | None = None,
-    expected_fingerprints: Mapping[int, str | None] | None = None,
-    receipt: Mapping[str, Any] | None = None,
-    verify_file_digest: bool = True,
-) -> Any:
-    """Verify commercial eligibility and digest/manifest provenance for a merged MP3 download."""
-    from ..projects.commercial_provenance import CommercialCheckResult, check_merged_commercial_eligibility
-
-    del receipt
-    if not isinstance(scope, str) or not scope.strip():
-        return CommercialCheckResult(
-            eligible=False,
-            code="invalid_scope",
-            reason="Thiếu hoặc sai phạm vi bản xuất ghép để xác minh quyền thương mại.",
-        )
-    return check_merged_commercial_eligibility(
-        project,
-        version,
-        scope,
-        file_handle=file_handle,
-        file_path=file_path,
-        expected_sha256=file_sha256,
-        expected_chapters=expected_chapters,
-        expected_fingerprints=expected_fingerprints,
-        verify_file_digest=verify_file_digest,
-        verify_constituent_chapters=True,
-        require_current_receipt=True,
-    )
-
-
-def check_previous_export_commercial_download(
-    project: Any,
-    version: str,
-    *,
-    chapter_id: int | None = None,
-    scope: str | None = None,
-    file_sha256: str | None = None,
-    file_handle: Any = None,
-    file_path: Path | None = None,
-    expected_fingerprint: str | None = None,
-    receipt: Mapping[str, Any] | None = None,
-    verify_file_digest: bool = True,
-) -> Any:
-    """Verify commercial eligibility and digest/attestation provenance for a retained previous export."""
-    from ..projects.commercial_provenance import check_previous_export_commercial_eligibility
-
-    return check_previous_export_commercial_eligibility(
-        project,
-        version,
-        chapter_id=chapter_id,
-        scope=scope,
-        file_handle=file_handle,
-        file_path=file_path,
-        expected_fingerprint=expected_fingerprint,
-        expected_sha256=file_sha256,
-        receipt=receipt,
-        verify_file_digest=verify_file_digest,
     )

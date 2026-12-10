@@ -809,7 +809,7 @@ def test_same_session_project_discovery_and_grouped_preview_streaming(tmp_path: 
         assert narr_row["valid_in_catalog"] is True
         assert narr_row["preview_mode"] == "sample"
 
-        # 5) Project detail GET also recognizes the newly assigned voice as valid via _read_tts_catalog_hint
+        # 5) Project detail GET also recognizes the newly assigned voice as valid via the live catalog snapshot
         st_det, _, raw_det = _http(server, "GET", "/api/projects/omni-studio")
         assert st_det == 200
         det_data = json.loads(raw_det.decode("utf-8"))

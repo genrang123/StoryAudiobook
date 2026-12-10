@@ -23,7 +23,6 @@ __all__ = [
     "INVALID_AUDIO_DIGEST",
     "audio_content_digest",
     "clear_digest_cache",
-    "file_sha256",
     "hash_staged_file",
     "is_valid_sha256",
     "matches_audio_digest",
@@ -191,12 +190,6 @@ def _hash_binary_io(handle: BinaryIO) -> str:
     while chunk := handle.read(65_536):
         hasher.update(chunk)
     return hasher.hexdigest()
-
-
-def file_sha256(path: Path) -> str:
-    """Compute lowercase hex SHA-256 of a file using chunked hashlib.file_digest."""
-    with open_regular_audio(path) as stream:
-        return _hash_binary_io(stream)
 
 
 def hash_staged_file(path: Path) -> tuple[str, os.stat_result]:

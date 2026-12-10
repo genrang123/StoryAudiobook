@@ -198,9 +198,16 @@ def _seed_project_with_chapter_audio(lib_dir: Path, tmp_path: Path) -> Path:
 
 
 def test_settings_voice_markup_and_source_alignment() -> None:
-    """Static markup and JS source follow strict no-speculative-audio, single-count, and format alignment rules."""
+    """Static markup and React frontend sources follow strict no-speculative-audio, single-count, and format alignment rules."""
+    repo_root = Path(__file__).resolve().parents[1]
+    features_src_dir = repo_root / "frontend" / "src" / "features"
     html_text = (WEB_ASSETS_DIR / "index.html").read_text(encoding="utf-8")
-    app_text = (WEB_ASSETS_DIR / "app.js").read_text(encoding="utf-8")
+    bundle_text = (WEB_ASSETS_DIR / "studio-react.js").read_text(encoding="utf-8")
+    feature_source_files = sorted(
+        p for p in features_src_dir.rglob("*") if p.is_file() and p.suffix in {".js", ".jsx"}
+    )
+    assert feature_source_files, f"Expected frontend feature source files under {features_src_dir}"
+    studio_source_text = "\n".join(p.read_text(encoding="utf-8") for p in feature_source_files)
 
     # Unified voice library block with zero static <audio> tags inside it
     block_start = html_text.index('id="settings-voice-library-block"')
@@ -216,10 +223,15 @@ def test_settings_voice_markup_and_source_alignment() -> None:
     for ext in (".wav", ".mp3", ".m4a", ".flac", ".ogg"):
         assert ext in html_text, f"Missing {ext} in OmniVoice add-voice picker markup"
 
-    # Legacy expensive probe endpoint & redundant GET /api/tts/omnivoice/voices must not be called by app.js
-    assert '"/api/settings/probe/tts"' not in app_text, "Settings TTS check must not hit legacy POST /api/settings/probe/tts"
-    assert 'apiRequest("/api/tts/omnivoice/voices")' not in app_text, "Replace redundant GET /api/tts/omnivoice/voices with common /api/tts/voices"
-    assert '"/api/tts/voices/preview"' in app_text
+    # Legacy expensive probe endpoint & redundant GET /api/tts/omnivoice/voices must not be called by React studio modules or bundle
+    for label, text in (("frontend/src/features/**/*.{js,jsx}", studio_source_text), ("studio-react.js", bundle_text)):
+        assert '"/api/settings/probe/tts"' not in text, (
+            f"Settings TTS check must not hit legacy POST /api/settings/probe/tts ({label})"
+        )
+        assert 'apiRequest("/api/tts/omnivoice/voices")' not in text, (
+            f"Replace redundant GET /api/tts/omnivoice/voices with common /api/tts/voices ({label})"
+        )
+        assert '"/api/tts/voices/preview"' in text, f"Expected /api/tts/voices/preview in {label}"
 
 
 def test_settings_voice_catalog_and_preview_http_contract(tmp_path: Path) -> None:

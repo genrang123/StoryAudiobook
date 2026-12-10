@@ -109,10 +109,6 @@ def _chapter_order(project: Project) -> dict[int, int]:
         f'SELECT id FROM {src} ORDER BY volume_id,id'))}
 
 
-def chapter_order(project: Project) -> dict[int, int]:
-    return _chapter_order(project)
-
-
 def _match_rank(
     rule: AddressRule,
     order: Mapping[int, int],
@@ -404,31 +400,6 @@ def list_address_rules(
         params,
     ).fetchall()
     return [_row_to_rule(row) for row in rows]
-
-
-def resolve_rule_from_index(
-    order: Mapping[int, int],
-    rules_by_pair: Mapping[tuple[int, str, int | None], Sequence[AddressRule]],
-    speaker_id: int | None,
-    target_kind: str,
-    target_id: int | None,
-    chapter_id: int,
-    start_offset: int,
-    end_offset: int,
-) -> AddressRule | None:
-    if speaker_id is None or target_kind not in ADDRESSEE_KINDS:
-        return None
-    if target_kind == 'character' and target_id is None:
-        return None
-    if target_kind != 'character':
-        target_id = None
-    return _pick_rule(
-        order,
-        rules_by_pair.get((speaker_id, target_kind, target_id), ()),
-        chapter_id,
-        start_offset,
-        end_offset,
-    )
 
 
 def resolve_address_rule(

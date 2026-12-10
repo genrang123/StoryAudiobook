@@ -54,10 +54,8 @@ __all__ = [
     "SUPERTONIC_REVISION",
     "SUPERTONIC_SDK_PACKAGE",
     "SUPERTONIC_STOCK_BY_ID",
-    "SUPERTONIC_STOCK_BY_STYLE_NAME",
     "SUPERTONIC_STOCK_PRESETS",
     "SUPERTONIC_STOCK_PRESET_IDS",
-    "SUPERTONIC_STOCK_REL_PATHS",
     "SupertonicStockPreset",
     "discover_supertonic_voices",
     "resolve_supertonic_style_path",
@@ -254,10 +252,6 @@ SUPERTONIC_STOCK_PRESETS: tuple[SupertonicStockPreset, ...] = (
 
 SUPERTONIC_STOCK_PRESET_IDS: frozenset[str] = frozenset(p.voice_id for p in SUPERTONIC_STOCK_PRESETS)
 SUPERTONIC_STOCK_BY_ID: dict[str, SupertonicStockPreset] = {p.voice_id: p for p in SUPERTONIC_STOCK_PRESETS}
-SUPERTONIC_STOCK_BY_STYLE_NAME: dict[str, SupertonicStockPreset] = {
-    p.style_name: p for p in SUPERTONIC_STOCK_PRESETS
-}
-SUPERTONIC_STOCK_REL_PATHS: frozenset[str] = frozenset(p.rel_path for p in SUPERTONIC_STOCK_PRESETS)
 
 SUPERTONIC_ALL_PINNED_FILES: tuple[tuple[str, int, str], ...] = (
     *SUPERTONIC_CORE_FILES,

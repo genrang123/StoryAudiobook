@@ -15,6 +15,7 @@ from story_audiobook.web import WebService, create_server
 from story_audiobook.web.config import JsonMachineSettings, WEB_SETTINGS_FILENAME
 from story_audiobook.web.studio import WebStudioController
 
+from _studio_browser_harness import run_studio_browser_unit
 from _web_e2e_support import (
     E2E_SCRIPTS_DIR,
     WEB_ASSETS_DIR,
@@ -134,9 +135,11 @@ def test_reader_and_settings_a11y_js_syntax() -> None:
     node_bin, _ = find_node_binary()
     if node_bin is None:
         pytest.skip("node not installed")
+    repo_root = Path(__file__).resolve().parents[1]
+    assert (repo_root / "frontend" / "src" / "features" / "reader" / "reader.jsx").is_file()
+    assert (repo_root / "frontend" / "src" / "shared" / "sakuga" / "input.jsx").is_file()
     for path in (
-        WEB_ASSETS_DIR / "reader.js",
-        WEB_ASSETS_DIR / "components" / "sakuga-input.js",
+        WEB_ASSETS_DIR / "studio-react.js",
         E2E_SCRIPTS_DIR / "reader_and_settings_a11y_check.mjs",
     ):
         proc = subprocess.run(
@@ -150,122 +153,39 @@ def test_reader_and_settings_a11y_js_syntax() -> None:
         assert proc.returncode == 0, f"node --check failed for {path.name}:\n{proc.stderr}"
 
 
-def test_reader_windowing_cache_bounds_stale_revision_and_races_node() -> None:
-    node_bin, _ = find_node_binary()
-    if node_bin is None:
-        pytest.skip("node not installed")
-
-    harness = r"""
-const fs = require("node:fs");
-const assert = require("node:assert/strict");
-
-class FakeClassList {
-  constructor() { this.set = new Set(); }
-  add(...xs) { xs.forEach((x) => this.set.add(x)); }
-  remove(...xs) { xs.forEach((x) => this.set.delete(x)); }
-  contains(x) { return this.set.has(x); }
-}
-
-class FakeEl {
-  constructor(tag, id = "") {
-    this.tagName = String(tag).toUpperCase();
-    this.id = id;
-    this.hidden = false;
-    this.disabled = false;
-    this.title = "";
-    this.scrollTop = 0;
-    this.clientHeight = 600;
-    this.scrollHeight = 67200;
-    this.children = [];
-    this.parentNode = null;
-    this.attributes = {};
-    this.dataset = {};
-    this.style = { height: "0px" };
-    this.listeners = {};
-    this._text = "";
-    this.classList = new FakeClassList();
-    this.scrollIntoViewCalls = [];
-  }
-  get className() { return Array.from(this.classList.set).join(" "); }
-  set className(v) { this.classList.set = new Set(String(v || "").split(/\s+/).filter(Boolean)); }
-  get textContent() { return this.children.length ? this._text + this.children.map((c) => c.textContent).join("") : this._text; }
-  set textContent(v) {
-    this._text = String(v ?? "");
-    this.children.forEach((c) => { c.parentNode = null; });
-    this.children = [];
-  }
-  appendChild(c) {
-    if (c && c._isFrag) { for (const x of c.children) this.appendChild(x); return c; }
-    if (c.parentNode && c.parentNode !== this && c.parentNode.removeChild) c.parentNode.removeChild(c);
-    c.parentNode = this;
-    this.children.push(c);
-    return c;
-  }
-  insertBefore(c, ref) {
-    if (c.parentNode && c.parentNode.removeChild) c.parentNode.removeChild(c);
-    c.parentNode = this;
-    const idx = ref ? this.children.indexOf(ref) : -1;
-    if (idx >= 0) this.children.splice(idx, 0, c);
-    else this.children.push(c);
-    return c;
-  }
-  removeChild(c) {
-    const idx = this.children.indexOf(c);
-    if (idx >= 0) this.children.splice(idx, 1);
-    c.parentNode = null;
-    return c;
-  }
-  setAttribute(k, v) { this.attributes[k] = String(v); }
-  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; }
-  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k); }
-  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
-  removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); }
-  dispatch(type, evt = {}) { (this.listeners[type] || []).forEach((fn) => fn(evt)); }
-  matchesSelector(sel) {
-    const attrM = sel.match(/^\.([a-z-]+)\[data-([a-z-]+)="([^"]+)"\]$/);
-    if (attrM) {
-      const key = attrM[2].replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
-      return this.classList.contains(attrM[1]) && String(this.dataset[key]) === attrM[3];
-    }
-    if (sel.startsWith(".")) return sel.slice(1).split(".").every((c) => this.classList.contains(c));
-    return this.tagName === sel.toUpperCase();
-  }
-  querySelectorAll(sel) {
-    const out = [];
-    const walk = (n) => { for (const ch of n.children) { if (ch.matchesSelector(sel)) out.push(ch); walk(ch); } };
-    walk(this);
-    return out;
-  }
-  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-  scrollIntoView(opts) { this.scrollIntoViewCalls.push(opts); }
-  focus() {}
-}
-
-const byId = new Map();
-const mk = (tag, id) => { const e = new FakeEl(tag, id); byId.set(id, e); return e; };
-const readerScroll = mk("section", "reader-scroll");
-readerScroll.appendChild(mk("div", "reader-blocker-bar"));
-readerScroll.appendChild(mk("div", "reader-empty"));
-readerScroll.appendChild(mk("div", "reader-spacer-top"));
-readerScroll.appendChild(mk("div", "reader-cards"));
-readerScroll.appendChild(mk("div", "reader-spacer-bottom"));
-
-let reducedMotion = false;
-global.window = {
-  matchMedia: () => ({ matches: reducedMotion }),
+def test_reader_windowing_cache_bounds_stale_revision_and_races_node(tmp_path: Path) -> None:
+    pre_setup_js = r"""
+window.__reducedMotion = false;
+window.matchMedia = () => ({
+  matches: window.__reducedMotion,
+  media: "(prefers-reduced-motion: reduce)",
   addEventListener() {},
   removeEventListener() {},
-  requestAnimationFrame(fn) { fn(); return 1; },
+});
+window.__scrollToCalls = [];
+const origScrollTo = Element.prototype.scrollTo;
+Element.prototype.scrollTo = function(...args) {
+  window.__scrollToCalls.push({ el: this, args });
+  if (typeof origScrollTo === "function") {
+    return origScrollTo.apply(this, args);
+  }
 };
-global.document = {
-  body: new FakeEl("body"),
-  getElementById: (id) => byId.get(id) || null,
-  createElement: (tag) => new FakeEl(tag),
-  createElementNS: (_ns, tag) => new FakeEl(tag),
-  createDocumentFragment: () => ({ _isFrag: true, children: [], appendChild(c) { this.children.push(c); return c; } }),
+window.__scrollIntoViewCalls = new WeakMap();
+const origScrollIntoView = Element.prototype.scrollIntoView;
+Element.prototype.scrollIntoView = function(opts) {
+  let list = window.__scrollIntoViewCalls.get(this);
+  if (!list) {
+    list = [];
+    window.__scrollIntoViewCalls.set(this, list);
+  }
+  list.push(opts);
+  if (typeof origScrollIntoView === "function") {
+    return origScrollIntoView.call(this, opts);
+  }
 };
-
-eval(fs.readFileSync(process.argv[1], "utf8"));
+"""
+    test_js = r"""
+const { assert, flush, byId } = window.__studioTest;
 
 function makeCards(chId, rev, offset, limit, total) {
   const cards = [];
@@ -283,106 +203,145 @@ function makeCards(chId, rev, offset, limit, total) {
   return cards;
 }
 
-(async () => {
-  let revision = "rev-1";
-  let totalCount = 600; // 12 pages
-  let forceStaleOnce = false;
-  let offset0Calls = 0;
-  const deferredByKey = new Map();
+let revision = "rev-1";
+const totalCount = 600; // 12 pages
+let forceStaleOnce = false;
+let offset0Calls = 0;
+const deferredByKey = new Map();
 
-  const apiRequest = async (url) => {
-    const m = url.match(/chapters\/(\d+)\/reader\?offset=(\d+)&limit=(\d+)(?:&reader_revision=([^&]+))?/);
-    const chId = Number(m[1]);
-    const offset = Number(m[2]);
-    const limit = Number(m[3]);
-    const reqRev = m[4] ? decodeURIComponent(m[4]) : null;
+const apiRequest = async (url) => {
+  const m = url.match(/chapters\/(\d+)\/reader\?offset=(\d+)&limit=(\d+)(?:&reader_revision=([^&]+))?/);
+  const chId = Number(m[1]);
+  const offset = Number(m[2]);
+  const limit = Number(m[3]);
+  const reqRev = m[4] ? decodeURIComponent(m[4]) : null;
 
-    if (offset === 0) offset0Calls += 1;
-    const key = `${chId}:${offset}`;
-    if (deferredByKey.has(key)) {
-      await deferredByKey.get(key);
-    }
-    if (offset > 0 && forceStaleOnce && reqRev !== revision) {
-      const err = new Error("stale");
-      err.code = "stale_revision";
-      throw err;
-    }
-    return {
-      reader_revision: revision,
-      translation_state: "complete",
-      translated_count: totalCount,
-      total_count: totalCount,
-      cards: makeCards(chId, revision, offset, limit, totalCount),
-    };
-  };
-
-  window.StoryAudiobookReader.init({ apiRequest });
-  await window.StoryAudiobookReader.loadChapter({
-    projectId: "p1",
-    chapter: { id: 1, title: "Ch 1" },
-    audioAvailable: true,
-    timingAvailable: true,
-  });
-
-  // 1) Jump across 12 pages: strictly contiguous, bounded DOM <= 150, bounded cache <= 6
-  for (const ord of [0, 320, 580, 120, 450, 20, 510]) {
-    await window.StoryAudiobookReader.jumpToOrdinal(ord);
-    const st = window.StoryAudiobookReader.getState();
-    assert.ok(st.mountedPages.length >= 1 && st.mountedPages.length <= 3, `Bounded mountedPages: ${st.mountedPages}`);
-    for (let i = 1; i < st.mountedPages.length; i += 1) {
-      assert.equal(st.mountedPages[i], st.mountedPages[i - 1] + 1, `Contiguous mountedPages: ${st.mountedPages}`);
-    }
-    assert.ok(st.mountedPages.includes(Math.floor(ord / 50)), `Expected target page mounted for ord=${ord}`);
-    assert.ok(st.cachedPagesCount <= 6, `Cache must stay <= 6 pages, got ${st.cachedPagesCount}`);
-    assert.ok(byId.get("reader-cards").querySelectorAll(".reader-card").length <= 150);
+  if (offset === 0) offset0Calls += 1;
+  const key = `${chId}:${offset}`;
+  if (deferredByKey.has(key)) {
+    await deferredByKey.get(key);
   }
+  if (offset > 0 && forceStaleOnce && reqRev !== revision) {
+    const err = new Error("stale");
+    err.code = "stale_revision";
+    throw err;
+  }
+  return {
+    reader_revision: revision,
+    translation_state: "complete",
+    translated_count: totalCount,
+    total_count: totalCount,
+    cards: makeCards(chId, revision, offset, limit, totalCount),
+  };
+};
 
-  // 2) Stale revision during parallel multi-page jump reloads ONCE cleanly with new revision
-  await window.StoryAudiobookReader.jumpToOrdinal(0);
-  revision = "rev-2";
-  forceStaleOnce = true;
-  const reloadsBefore = offset0Calls;
-  await window.StoryAudiobookReader.jumpToOrdinal(410);
-  const reloadsDelta = offset0Calls - reloadsBefore;
-  assert.equal(reloadsDelta, 1, `Parallel stale_revision must trigger exactly 1 reload, got ${reloadsDelta}`);
-  assert.equal(window.StoryAudiobookReader.getState().readerRevision, "rev-2");
-  const textsAfterRev = byId.get("reader-cards").querySelectorAll(".reader-card-text").map((n) => n.textContent);
-  assert.ok(textsAfterRev.every((tx) => tx.startsWith("rev-2 ")), "Zero stale rev-1 cards allowed after revision reload");
-  forceStaleOnce = false;
+const fixture = window.__studioFixture.mountFeatureFixture({ features: ["reader"] });
+const reader = fixture.services.reader;
 
-  // 3) Race protection: rapid setActiveCue(A) then setActiveCue(B) while A's fetch is delayed
-  let resolveSlowA;
-  const slowA = new Promise((r) => { resolveSlowA = r; });
-  deferredByKey.set("1:350", slowA); // page 7 (ord 350..399)
-  const pA = window.StoryAudiobookReader.setActiveCue({ span_id: 10360, ordinal: 360 }, { autoScroll: true });
-  const pB = window.StoryAudiobookReader.setActiveCue({ span_id: 10010, ordinal: 10 }, { autoScroll: true });
-  await pB;
-  resolveSlowA();
-  await pA;
-  deferredByKey.clear();
-  assert.ok(window.StoryAudiobookReader.getState().mountedPages.includes(0), "Newer cue B must win over delayed cue A");
-  const activeCard = byId.get("reader-cards").querySelector(".reader-card.is-active-cue");
-  assert.equal(Number(activeCard.dataset.ordinal), 10, "Active cue must remain ordinal 10");
+reader.init({ apiRequest });
+await reader.loadChapter({
+  projectId: "p1",
+  chapter: { id: 1, title: "Ch 1" },
+  audioAvailable: true,
+  timingAvailable: true,
+});
+await flush();
 
-  // 4) Reduced motion fallback scrollIntoView uses behavior='auto'
-  reducedMotion = true;
-  const targetCard = byId.get("reader-cards").querySelector('.reader-card[data-ordinal="25"]');
-  await window.StoryAudiobookReader.setActiveCue({ span_id: 10025, ordinal: 25 }, { autoScroll: true });
-  assert.equal(targetCard.scrollIntoViewCalls.at(-1).behavior, "auto", "Reduced motion must never request smooth scroll");
+// 1) Jump across 12 pages: strictly contiguous, bounded DOM <= 150, bounded cache <= 6
+for (const ord of [0, 320, 580, 120, 450, 20, 510]) {
+  await reader.jumpToOrdinal(ord);
+  await flush();
+  const st = reader.getState();
+  assert.ok(st.mountedPages.length >= 1 && st.mountedPages.length <= 3, `Bounded mountedPages: ${st.mountedPages}`);
+  for (let i = 1; i < st.mountedPages.length; i += 1) {
+    assert.equal(st.mountedPages[i], st.mountedPages[i - 1] + 1, `Contiguous mountedPages: ${st.mountedPages}`);
+  }
+  assert.ok(st.mountedPages.includes(Math.floor(ord / 50)), `Expected target page mounted for ord=${ord}`);
+  assert.ok(st.cachedPagesCount <= 6, `Cache must stay <= 6 pages, got ${st.cachedPagesCount}`);
+  assert.ok(byId("reader-cards").querySelectorAll(".reader-card").length <= 150);
+}
 
-  console.log("READER_NODE_CONTRACTS_OK");
-})();
+// 2) Stale revision during parallel multi-page jump reloads ONCE cleanly with new revision
+await reader.jumpToOrdinal(0);
+await flush();
+revision = "rev-2";
+forceStaleOnce = true;
+const reloadsBefore = offset0Calls;
+await reader.jumpToOrdinal(410);
+await flush();
+const reloadsDelta = offset0Calls - reloadsBefore;
+assert.equal(reloadsDelta, 1, `Parallel stale_revision must trigger exactly 1 reload, got ${reloadsDelta}`);
+assert.equal(reader.getState().readerRevision, "rev-2");
+const textsAfterRev = Array.from(byId("reader-cards").querySelectorAll(".reader-card-text")).map((n) => n.textContent);
+assert.ok(textsAfterRev.length > 0 && textsAfterRev.every((tx) => tx.startsWith("rev-2 ")), "Zero stale rev-1 cards allowed after revision reload");
+forceStaleOnce = false;
+
+// 3) Race protection: rapid setActiveCue(A) then setActiveCue(B) while A's fetch is delayed
+let resolveSlowA;
+const slowA = new Promise((r) => { resolveSlowA = r; });
+deferredByKey.set("1:350", slowA); // page 7 (ord 350..399)
+const pA = reader.setActiveCue({ span_id: 10360, ordinal: 360 }, { autoScroll: true });
+const pB = reader.setActiveCue({ span_id: 10010, ordinal: 10 }, { autoScroll: true });
+await pB;
+resolveSlowA();
+await pA;
+await flush();
+deferredByKey.clear();
+assert.ok(reader.getState().mountedPages.includes(0), "Newer cue B must win over delayed cue A");
+const activeCard = byId("reader-cards").querySelector(".reader-card.is-active-cue");
+assert.ok(activeCard, "Active cue card must be rendered");
+assert.equal(Number(activeCard.dataset.ordinal), 10, "Active cue must remain ordinal 10");
+
+// 4) Reduced motion never requests smooth scroll (both primary scrollTop path and scrollIntoView fallback)
+window.__reducedMotion = true;
+window.__scrollToCalls.length = 0;
+const readerScroll = byId("reader-scroll");
+const targetCard = byId("reader-cards").querySelector('.reader-card[data-ordinal="25"]');
+assert.ok(targetCard, "Target card ordinal 25 must be mounted");
+await reader.setActiveCue({ span_id: 10025, ordinal: 25 }, { autoScroll: true });
+await flush();
+assert.equal(
+  window.__scrollToCalls.some((c) => c.el === readerScroll && c.args[0] && c.args[0].behavior === "smooth"),
+  false,
+  "Reduced motion must never request smooth scrollTo",
+);
+assert.ok(readerScroll.scrollTop > 0, "Reduced motion must still center target card synchronously via scrollTop");
+
+// Fallback path when container rect is collapsed (0 height) uses scrollIntoView({ behavior: 'auto' })
+const origRect = readerScroll.getBoundingClientRect.bind(readerScroll);
+readerScroll.getBoundingClientRect = () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 });
+try {
+  const targetCard26 = byId("reader-cards").querySelector('.reader-card[data-ordinal="26"]');
+  assert.ok(targetCard26, "Target card ordinal 26 must be mounted");
+  await reader.setActiveCue({ span_id: 10026, ordinal: 26 }, { autoScroll: true });
+  await flush();
+  const calls = window.__scrollIntoViewCalls.get(targetCard26) || [];
+  assert.ok(calls.length > 0, "Expected scrollIntoView fallback when container rect is collapsed");
+  assert.equal(calls.at(-1).behavior, "auto", "Reduced motion fallback must never request smooth scroll");
+} finally {
+  readerScroll.getBoundingClientRect = origRect;
+}
 """
-    proc = subprocess.run(
-        [node_bin, "-e", harness, str(WEB_ASSETS_DIR / "reader.js")],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=20,
-        check=False,
-    )
-    assert proc.returncode == 0 and "READER_NODE_CONTRACTS_OK" in proc.stdout, (
-        f"Reader Node contracts failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    run_studio_browser_unit(
+        session_label="reader-windowing-unit",
+        tmp_path=tmp_path,
+        cases=[
+            {
+                "name": "reader-windowing-contracts",
+                "bodyMode": "custom",
+                "bodyHtml": (
+                    '<section id="reader-scroll" style="height:600px;overflow:auto;">'
+                    '<div id="reader-blocker-bar"></div>'
+                    '<div id="reader-empty"></div>'
+                    '<div id="reader-spacer-top"></div>'
+                    '<div id="reader-cards"></div>'
+                    '<div id="reader-spacer-bottom"></div>'
+                    "</section>"
+                ),
+                "preReactSetupJs": pre_setup_js,
+                "testJs": test_js,
+            }
+        ],
     )
 
 

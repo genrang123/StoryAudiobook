@@ -788,25 +788,24 @@ with Project(Path({str(root)!r})) as proj:
 
 
 # ----------------------------------------------------------------------
-# 6. Frontend app.js builder wiring check
+# 6. Frontend React studio modules run-pinning wiring check
 # ----------------------------------------------------------------------
 
 
 def test_app_js_pins_expected_run_number_for_append_and_project_settings() -> None:
-    app_js = (
-        Path(__file__).resolve().parent.parent
-        / "src"
-        / "story_audiobook"
-        / "web"
-        / "assets"
-        / "app.js"
-    ).read_text(encoding="utf-8")
-    assert "pendingAppendRunNumber" in app_js
-    assert "?expected_run_number=${encodeURIComponent(String(appendRunNumber))}" in app_js
-    assert "makeProjectAiDraftKey" in app_js
-    assert "settingsFormTarget" in app_js
-    assert "state.settingsData.project.active_run_number" in app_js
-    assert "payload.expected_run_number = settingsRunNumber;" in app_js
+    features_dir = Path(__file__).resolve().parent.parent / "frontend" / "src" / "features"
+    workspace_loader_js = (features_dir / "studio" / "workspaceLoader.js").read_text(encoding="utf-8")
+    settings_js = (features_dir / "settings" / "settings.js").read_text(encoding="utf-8")
+    state_js = (features_dir / "studio" / "state.js").read_text(encoding="utf-8")
+
+    assert "pendingAppendRunNumber" in state_js
+    assert "pendingAppendRunNumber" in workspace_loader_js
+    assert "?expected_run_number=${encodeURIComponent(String(appendRunNumber))}" in workspace_loader_js
+    assert "makeProjectAiDraftKey" in settings_js
+    assert "settingsFormTarget" in state_js
+    assert "settingsFormTarget" in settings_js
+    assert "state.settingsData.project.active_run_number" in settings_js
+    assert "payload.expected_run_number = settingsRunNumber;" in settings_js
 
 
 def test_two_tab_real_browser_settings_rejected_save_refresh_save_preserves_both_runs(

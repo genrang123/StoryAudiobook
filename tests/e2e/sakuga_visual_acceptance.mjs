@@ -17,7 +17,7 @@ const REPO_ROOT = resolve(__dirname, "..", "..");
 
 export const REFERENCE_ASSETS = {
   button: {
-    path: join(REPO_ROOT, "src", "story_audiobook", "web", "assets", "button.js"),
+    path: join(REPO_ROOT, "src", "story_audiobook", "web", "static", "button.js"),
     sha256: "a44b5b453915ab99dc8f325f51cc11c1d1847fef1f207b6c11f14dbbab3d0fc8",
     bytes: 46708,
     sourceUrl: "https://sakuga-vfx.vercel.app/button/button.js",
@@ -68,12 +68,25 @@ const AUTHENTIC_SWATCHES = {
   darkInk: [29, 26, 74],
   white: [255, 255, 255],
 };
-const PAGE_CONTROLLER_EXCLUSIONS = new Set([
+const LEGACY_STANDALONE_SCRIPTS = new Set([
+  "/assets/components/sakuga-core.js",
+  "/assets/components/sakuga-action.js",
+  "/assets/components/sakuga-choice-row.js",
+  "/assets/components/sakuga-button.js",
+  "/assets/components/sakuga-select.js",
+  "/assets/components/sakuga-toggle.js",
+  "/assets/components/sakuga-checkbox.js",
+  "/assets/components/sakuga-slider.js",
+  "/assets/components/sakuga-progress.js",
+  "/assets/components/sakuga-input.js",
+  "/assets/components/sakuga-toast.js",
+  "/assets/components/sakuga-tabs.js",
   "/assets/sakuga-feedback.js",
   "/assets/phase-translation.js",
   "/assets/reader.js",
   "/assets/phase-voices.js",
   "/assets/player.js",
+  "/assets/omni-batch.js",
   "/assets/app.js",
 ]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -99,12 +112,13 @@ function startLocalServer(handler) {
   });
 }
 
-function buildHtml({ title, links = [], scripts = [], body }) {
+function buildHtml({ title, links = [], scripts = [], body, bodyAttrs = "" }) {
+  const openBody = bodyAttrs ? `<body ${bodyAttrs}>` : "<body>";
   return [
     "<!doctype html><html lang=\"vi\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
     `<title>${title}</title>`,
     ...links.map((h) => `<link rel="stylesheet" href="${h}">`),
-    "</head><body>",
+    `</head>${openBody}`,
     body,
     ...scripts.map((s) => `<script src="${s}" defer></script>`),
     "</body></html>",
@@ -177,8 +191,15 @@ async function startCandidateServer(baseUrl) {
   if (!indexRes.ok) throw new Error(`Failed to fetch production Studio index: HTTP ${indexRes.status}`);
   const html = await indexRes.text();
   const stylesheets = [...html.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["'](\/assets\/[^"']+)["'][^>]*>/gi)].map((m) => m[1]);
-  const scripts = [...html.matchAll(/<script\b[^>]*src=["'](\/assets\/[^"']+)["'][^>]*>/gi)].map((m) => m[1]).filter((s) => !PAGE_CONTROLLER_EXCLUSIONS.has(s));
-  if (!scripts.some((s) => s.includes("sakuga-core.js"))) throw new Error(`Production index.html missing sakuga-core.js`);
+  const scripts = [...html.matchAll(/<script\b[^>]*src=["'](\/assets\/[^"']+)["'][^>]*>/gi)].map((m) => m[1]);
+  if (!scripts.includes("/assets/studio-react.js")) {
+    throw new Error(`Production index.html missing /assets/studio-react.js (found: ${JSON.stringify(scripts)})`);
+  }
+  const unexpectedLegacy = scripts.filter((s) => LEGACY_STANDALONE_SCRIPTS.has(s));
+  if (unexpectedLegacy.length > 0) {
+    throw new Error(`Production index.html still links legacy standalone script(s): ${JSON.stringify(unexpectedLegacy)}`);
+  }
+  const stageApiRequests = [];
 
   const stageJs = `(() => {
     window.__stageEvents = { actionClicks: 0, disabledActionClicks: 0, choiceChanges: 0, disabledChoiceChanges: 0 };
@@ -242,7 +263,22 @@ async function startCandidateServer(baseUrl) {
     if (u.pathname === "/stage.js") return sendStrict("text/javascript; charset=utf-8", stageJs);
     if (Object.hasOwn(bodies, u.pathname)) {
       const cssHref = u.search ? `/stage.css${u.search}` : "/stage.css";
-      return sendStrict("text/html; charset=utf-8", buildHtml({ title: u.pathname, links: [...stylesheets, cssHref], scripts: [...scripts, "/stage.js"], body: bodies[u.pathname] }));
+      return sendStrict(
+        "text/html; charset=utf-8",
+        buildHtml({
+          title: u.pathname,
+          links: [...stylesheets, cssHref],
+          scripts: [...scripts, "/stage.js"],
+          body: bodies[u.pathname],
+          bodyAttrs: 'data-studio-app="controls"',
+        }),
+      );
+    }
+    if (u.pathname.startsWith("/api/")) {
+      stageApiRequests.push(`${req.method || "GET"} ${u.pathname}`);
+      res.writeHead(404, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ error: "Studio API must not be called from component-only stage" }));
+      return;
     }
     if (u.pathname.startsWith("/assets/")) {
       const upstream = await fetch(`${cleanBase}${u.pathname}`);
@@ -253,7 +289,7 @@ async function startCandidateServer(baseUrl) {
     }
     res.writeHead(404); res.end("not found");
   });
-  return { ...srv, discoveredScripts: scripts };
+  return { ...srv, discoveredScripts: scripts, stageApiRequests };
 }
 
 const PAGE_HELPERS = `(() => {
@@ -366,8 +402,15 @@ async function captureRun({ chromeBin, url, specKind, role, viewport, artifactDi
     await session.evalJs(`document.fonts ? document.fonts.ready : Promise.resolve()`);
 
     if (enforceStrictCsp) {
-      const styles = await session.evalJs(`(() => ({ head: document.querySelectorAll('head style').length, shadow: [...document.querySelectorAll('*')].filter((e) => e.shadowRoot).reduce((n, e) => n + e.shadowRoot.querySelectorAll('style').length, 0) }))()`);
-      assert.equal(styles.head + styles.shadow, 0, `Strict CSP violation (${sessionLabel}): inline <style> found (${JSON.stringify(styles)})`);
+      const stageCheck = await session.evalJs(`(() => ({
+        head: document.querySelectorAll('head style').length,
+        shadow: [...document.querySelectorAll('*')].filter((e) => e.shadowRoot).reduce((n, e) => n + e.shadowRoot.querySelectorAll('style').length, 0),
+        hasStudioRoot: Boolean(document.getElementById('studio-app-root')),
+        hasStudioGlobal: Boolean(window.StoryAudiobookStudio),
+      }))()`);
+      assert.equal(stageCheck.head + stageCheck.shadow, 0, `Strict CSP violation (${sessionLabel}): inline <style> found (${JSON.stringify(stageCheck)})`);
+      assert.equal(stageCheck.hasStudioRoot, false, `Component-only stage (${sessionLabel}) must not render #studio-app-root`);
+      assert.equal(stageCheck.hasStudioGlobal, false, `Component-only stage (${sessionLabel}) must not boot Studio app workflow`);
     }
 
     const p0 = await session.evalJs(probeJs);
@@ -779,6 +822,7 @@ async function runAcceptanceMode({ chromeBin, baseUrl, artifactDir }) {
       radio: { path: refRadio.path, sha256: refRadio.sha256, bytes: refRadio.bytes, sourceUrl: refRadio.sourceUrl },
     },
     discoveredProductionScripts: candServer.discoveredScripts,
+    stageApiRequests: candServer.stageApiRequests,
     comparisons: [], sheets: [], functionalAndStudio: null,
   };
 
@@ -824,6 +868,10 @@ async function runAcceptanceMode({ chromeBin, baseUrl, artifactDir }) {
       const msg = err?.message || String(err);
       report.functionalAndStudio = { passed: false, error: msg };
       allFailures.push(`[functional-studio] ${msg}`);
+    }
+
+    if (candServer.stageApiRequests.length > 0) {
+      allFailures.push(`[stage-network] Component-only stage issued Studio API requests: ${JSON.stringify(candServer.stageApiRequests)}`);
     }
 
     const metricsPath = join(artifactDir, "sakuga-visual-acceptance-metrics.json");

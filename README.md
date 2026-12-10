@@ -4,11 +4,14 @@ StoryAudiobook chuyển truyện EPUB hoặc PDF (có lớp văn bản) thành s
 
 Ứng dụng chỉ chạy dưới dạng web cục bộ tại `http://127.0.0.1:8765` (chỉ mở trên máy hiện tại, không mở ra mạng ngoài).
 
+**Điều hướng nhanh:** [Chạy FastAPI Studio](#cai-dat-va-chay) · [Build frontend](#build-frontend) · [Kiểm thử](#kiem-thu) · [Hướng dẫn nâng cao](docs/HUONG_DAN_NANG_CAO.md) · [Đánh giá phát hành](docs/RELEASE_READINESS.md) · [Sản phẩm](PRODUCT.md) · [Thiết kế](DESIGN.md)
+
+<a id="cai-dat-va-chay"></a>
 ## Cài đặt lần đầu trên Windows
 
 Để mở dự án cũ hoặc nghe lại MP3 đã tạo, bạn chỉ cần môi trường Python chạy bản web. Để tạo sách nói mới, máy cần thêm:
 
-- **Python `>= 3.11`** bản x64 (khuyến nghị Python 3.11 hoặc 3.12; phụ thuộc runtime: `pypdf>=6.21.4,<7`).
+- **Python `>= 3.11`** bản x64 (khuyến nghị Python 3.11 hoặc 3.12; phụ thuộc runtime: `fastapi>=0.115,<1`, `uvicorn>=0.32,<1`, `pypdf>=6.21.4,<7`). Gói Python đã cài đặt phục vụ sẵn tài nguyên giao diện React 19 / Tailwind CSS dựng trước hoàn toàn offline và **không cần Node.js** khi chạy.
 - **FFmpeg** có bộ mã hóa `libmp3lame` nằm trong `PATH`.
 - **Bộ giọng đọc offline.** Để đọc tiếng Việt, chọn **VieNeu**. Nếu máy thiếu mô hình, bấm nút cài ngay trong hộp chọn giọng. Lần cài đầu cần Internet. Sau đó Studio đọc bằng mô hình trên máy.
 - **Kết nối máy chủ AI** tương thích OpenAI (Base URL, tên mô hình và khóa API nếu máy chủ yêu cầu). **Yêu cầu tương thích:** mọi yêu cầu chat — **kể cả bước `Thử kết nối AI`** — đều gửi `max_tokens: 131072`, và bước quét trước (*pre-scan*) gửi nguyên văn toàn tập (mỗi lượt phân đoạn/dịch gửi nguyên chương). Máy chủ và mô hình phải chấp nhận trần `131072` cùng dung lượng nguồn thực tế; ứng dụng **không tự chia nhỏ ngầm** khi vượt ngữ cảnh và **không tự gửi lại** các yêu cầu chưa rõ kết quả.
@@ -42,7 +45,7 @@ Bấm bánh răng **Cài đặt** ở chân cột trái để mở trang cấu h
 
 Trong **Kết nối AI**, nhập máy chủ và tên mô hình, bấm **Thử kết nối AI** rồi **Lưu cài đặt**. Khóa API được lưu theo địa chỉ máy chủ trong Windows Credential Manager. Mỗi dự án lưu cấu hình AI riêng trong SQLite. Bạn cũng có thể lưu cấu hình mặc định cho dự án mới vào `<library_dir>/web-settings.json`.
 
-Trong **Giọng đọc & FFmpeg**, bạn có thể cài bộ đọc, dùng **Tự nhận diện** cho bộ đọc đã có trên máy và kiểm tra FFmpeg. Studio nạp trước tên các giọng từ danh mục cục bộ. Chọn giọng rồi bấm **Nghe thử** để phát mẫu có sẵn hoặc tạo một đoạn đọc bằng mô hình. [Mở trang giọng đọc](http://127.0.0.1:8765/#settings/tts) · [Hướng dẫn cài đặt trên Windows](HUONG_DAN_NANG_CAO.md#cai-dat-ban-dau)
+Trong **Giọng đọc & FFmpeg**, bạn có thể cài bộ đọc, dùng **Tự nhận diện** cho bộ đọc đã có trên máy và kiểm tra FFmpeg. Studio nạp trước tên các giọng từ danh mục cục bộ. Chọn giọng rồi bấm **Nghe thử** để phát mẫu có sẵn hoặc tạo một đoạn đọc bằng mô hình. [Mở trang giọng đọc](http://127.0.0.1:8765/#settings/tts) · [Hướng dẫn cài đặt trên Windows](docs/HUONG_DAN_NANG_CAO.md#cai-dat-ban-dau)
 
 ### Ngôn ngữ giao diện (Tiếng Việt / English)
 
@@ -54,7 +57,7 @@ Trong **Giọng đọc & FFmpeg**, bạn có thể cài bộ đọc, dùng **T�
 Mở **Cài đặt → Giọng đọc & FFmpeg** và chọn **OmniVoice**. Mỗi người nói cần **1–8 tệp Trung tính**, mỗi tệp dài **1–20 giây**. Tệp đầu tiên là mẫu chính. Bạn có thể thêm một tệp cho từng cảm xúc **Vui**, **Buồn**, **Giận**. Lời thoại có cảm xúc chưa thu sẽ dùng mẫu Trung tính.
 
 - **Thêm giọng** để nhập một người nói. Đặt tên, chọn các tệp mẫu rồi xác nhận. Bạn cũng có thể mở biểu mẫu từ **Gán giọng** hoặc **Đổi giọng**.
-- **Thêm nhiều giọng** để nhập nhiều người cùng lúc. Nếu mỗi người có một tệp, chọn cả `Mai.wav` và `Nam.mp3` để tạo hai giọng **Mai** và **Nam**. Nếu mỗi người có nhiều tệp, chọn thư mục cha chứa một thư mục con cho mỗi người. Xem lại tên và mẫu của từng giọng trước khi lưu. [Ví dụ cấu trúc thư mục và cách xử lý dòng lỗi](HUONG_DAN_NANG_CAO.md#them-nhieu-giong)
+- **Thêm nhiều giọng** để nhập nhiều người cùng lúc. Nếu mỗi người có một tệp, chọn cả `Mai.wav` và `Nam.mp3` để tạo hai giọng **Mai** và **Nam**. Nếu mỗi người có nhiều tệp, chọn thư mục cha chứa một thư mục con cho mỗi người. Xem lại tên và mẫu của từng giọng trước khi lưu. [Ví dụ cấu trúc thư mục và cách xử lý dòng lỗi](docs/HUONG_DAN_NANG_CAO.md#them-nhieu-giong)
 
 Chọn một giọng trong danh sách để xem các mẫu hoặc bấm **Nghe thử**. **Sửa giọng** cho phép đổi tên, đổi mẫu chính hoặc cập nhật mẫu cảm xúc. Đổi tên giữ nguyên các vai đã gán. **Xóa giọng** yêu cầu xác nhận và Studio bảo vệ những giọng đang được dự án sử dụng. **VieNeu**, **Kokoro ONNX**, **eSpeak NG** (chạy cục bộ hoàn toàn trên CPU cho tiếng Anh Mỹ `en-US` và Quan thoại `cmn`/`zh`, dùng cho nghe cá nhân và mặc định **Chưa xác minh quyền bán** ở chế độ Để bán) và **Supertonic 3** (chạy cục bộ trên CPU **chỉ cho tiếng Anh**, không hỗ trợ Quan thoại; quyền thương mại chỉ áp dụng cho giọng mẫu đăng ký trong gói chính thức, không mặc định cho mọi tệp thủ công, và nhà phát hành phải công bố rõ bản đọc do máy tạo theo hạn chế sử dụng mục (e) của [giấy phép OpenRAIL](https://huggingface.co/Supertone/supertonic-3/blob/3cadd1ee6394adea1bd021217a0e650ede09a323/LICENSE)) cũng có danh sách giọng và nút **Nghe thử**.
 
@@ -73,7 +76,7 @@ Giao diện web thống nhất toàn bộ công việc vào 4 cột nền sáng:
 
 ### Nâng cấp từ bản cài mã nguồn desktop hoặc wheel cũ (`0.1.0` → `0.1.1`)
 
-Bản Web Studio tăng phiên bản gói lên **`0.1.1`**, đổi `story-audiobook` từ `gui-scripts` sang **console script**, bỏ phụ thuộc `PySide6` / `PySide6-Fluent-Widgets`, nâng mức tối thiểu của `pypdf` lên **`>=6.21.4,<7`**, và đóng gói tài nguyên web cục bộ cùng `THIRD_PARTY_NOTICES.md`. Chạy lệnh `pip install --upgrade` thông thường trong `.venv` hiện có (hoặc cài vào một `.venv` mới):
+Bản Web Studio tăng phiên bản gói lên **`0.1.1`**, đổi `story-audiobook` từ `gui-scripts` sang **console script**, bỏ phụ thuộc `PySide6` / `PySide6-Fluent-Widgets`, chuyển máy chủ web cục bộ sang **`fastapi>=0.115,<1`** + **`uvicorn>=0.32,<1`**, nâng mức tối thiểu của `pypdf` lên **`>=6.21.4,<7`**, và đóng gói tài nguyên web React/Tailwind dựng sẵn cục bộ (chạy offline không cần Node.js) cùng `THIRD_PARTY_NOTICES.md`. Chạy lệnh `pip install --upgrade` thông thường trong `.venv` hiện có (hoặc cài vào một `.venv` mới):
 
 ```powershell
 # Từ mã nguồn (editable — chạy lại sau git pull để cập nhật console script và metadata):
@@ -108,32 +111,76 @@ Nếu bạn từng dùng `StoryAudiobook.exe` trước đây:
 - **Không cấp quyền AI ngầm:** Lần đầu gửi truyện tới một máy chủ AI, ứng dụng luôn hỏi ý bạn và hiển thị rõ máy chủ nhận cùng mô hình. Máy chủ AI nhận văn bản để phân vai và dịch, có thể tính phí.
 - **Lưu trữ cục bộ:** Cấu hình web chung lưu tại `<library_dir>/web-settings.json` (không chứa API key). Khóa API lưu trong **Windows Credential Manager** theo URL chuẩn hoá, không ghi vào JSON hay thư mục dự án. Giọng đọc được tổng hợp hoàn toàn cục bộ trên máy.
 
-## Kiểm thử E2E giao diện web
+<a id="build-frontend"></a>
+## Phát triển giao diện web (React & Tailwind)
 
-Chạy bộ kiểm thử trình duyệt thật (Chrome/Edge headless qua CDP) bằng một lệnh PowerShell:
+Mã giao diện nằm trong `frontend/src/`. Khi cài wheel, FastAPI phục vụ sẵn HTML, CSS, phông chữ và gói React tại `/assets/studio-react.js`. Người dùng chỉ cần Python để mở Studio.
+
+Để phát triển giao diện, dùng Node.js 22 trở lên. Chạy hai lệnh sau từ thư mục gốc.
 
 ```powershell
+npm ci
+npm run build
+```
+
+Repo dùng một `package-lock.json` chung. Sau khi cài phụ thuộc, `npm run build` chạy được cả ở thư mục gốc và trong `frontend/`. Lệnh này dựng trang HTML từ cùng cây React dùng trên trình duyệt và ghi tài nguyên vào `src/story_audiobook/web/static/`. Khi sửa giao diện, chỉnh CSS nguồn trong `frontend/src/styles/`. Dùng `npm run build:css` để dựng riêng CSS và `npm run check:theme` để so CSS đã đóng gói với nguồn.
+
+<a id="kiem-thu"></a>
+## Kiểm thử (Unit, Static & E2E giao diện web)
+
+Chạy kiểm thử lõi Python, kiểm tra tĩnh và kiểm thử trình duyệt thật (Chrome/Edge headless qua CDP) từ thư mục gốc dự án:
+
+```powershell
+# Kiểm thử đơn vị / hồi quy và kiểm tra tĩnh:
+.venv\Scripts\python -m pytest
+.venv\Scripts\python -m ruff check src tests
+.venv\Scripts\python -m mypy src
+.venv\Scripts\python -m pyright --pythonpath .venv\Scripts\python.exe src
+
+# Kiểm thử E2E giao diện web + hồi quy HTTP:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-web-e2e.ps1 -IncludeHttpRegression
 ```
 
-- **Yêu cầu:** Python trong `.venv` (có `pytest`), **Node.js `>= 22`** (dùng `WebSocket` gốc, không cần `npm install`) và **Google Chrome** hoặc **Microsoft Edge** (có thể chỉ định bằng `-ChromeBin` hoặc biến môi trường `CHROME_BIN`). Mặc định không yêu cầu FFmpeg, API key thật hay mô hình giọng đọc.
+- **Yêu cầu (chỉ trên máy phát triển/kiểm thử):** Python trong `.venv` (có `pytest`, `fastapi`, `uvicorn`), **Node.js `>= 22`** cùng `npm ci` tại thư mục gốc dự án (cung cấp `esbuild` cục bộ trong `node_modules/` để kiểm tra cú pháp các module React/ESM trong `frontend/src/` và chạy fixture `esbuild` phục vụ kiểm thử, đồng thời dùng `node --check` cho gói dựng sẵn / tài nguyên Sakuga / script E2E và `WebSocket` gốc cho CDP; **không bao giờ cần Node.js hay `npm` khi cài đặt hoặc khởi chạy gói Python wheel**) và **Google Chrome** hoặc **Microsoft Edge** (có thể chỉ định bằng `-ChromeBin` hoặc biến môi trường `CHROME_BIN`). Mặc định không yêu cầu FFmpeg, API key thật hay mô hình giọng đọc.
 - **Phạm vi & cô lập:** Chạy trên thư mục tạm và cổng ngẫu nhiên `127.0.0.1:0`, không chạm phiên `:8765`, `Documents\StoryAudiobook`, Windows Registry hay Windows Credential Manager. Kiểm chứng giao diện 4 cột nền sáng (0 inline `<style>`, 0 lỗi CSP/console), nhập EPUB + ẩn nguyên văn khi chưa dịch + giữ dự án sau F5, trang Cài đặt 3 thẻ `<sakuga-tabs>`, thư viện giọng đọc & quản lý giọng OmniVoice cục bộ (tạo 1–8 mẫu Trung tính + cảm xúc tùy chọn, thêm nhiều giọng, xem chi tiết, sửa/xóa có bảo vệ, nghe thử), chạy thông 5 phase giả lập AI/TTS → hiện thẻ bản dịch chỉ xem & `Giọng đọc` → gán/khoá giọng, phát MP3 thật + tua + `Tốc độ phát` + `Tự cuộn` + phát/tải MP3 gộp, xoá dự án phụ an toàn, responsive `960×600`, `390×844` & `320×844`, và bộ Sakuga VFX + 9 component dùng chung.
 
 ## Tài liệu khác
 
-- [HUONG_DAN_NANG_CAO.md](HUONG_DAN_NANG_CAO.md): cài đặt chi tiết AI/TTS/FFmpeg, nâng cấp từ bản cài/EXE cũ, quản lý nhiều tập/phiên bản, quy trình 5 bước Studio, thống kê token, log lỗi và kiểm tra mã nguồn.
+- [docs/HUONG_DAN_NANG_CAO.md](docs/HUONG_DAN_NANG_CAO.md): cài đặt chi tiết AI/TTS/FFmpeg, nâng cấp từ bản cài/EXE cũ, quản lý nhiều tập/phiên bản, quy trình 5 bước Studio, thống kê token, log lỗi và kiểm tra mã nguồn.
+- [docs/RELEASE_READINESS.md](docs/RELEASE_READINESS.md): báo cáo đánh giá sẵn sàng phát hành `0.1.1`.
 - [PRODUCT.md](PRODUCT.md): phạm vi, nền tảng và các cam kết sản phẩm.
 - [DESIGN.md](DESIGN.md): hệ thống thiết kế giao diện web Studio 4 cột nền sáng.
-- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): thông tin bản quyền, mã băm và giấy phép của các thành phần bên thứ ba đóng gói trong bản phân phối (Sakuga VFX, phông chữ Nunito và IBM Plex Mono).
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): thông tin bản quyền, mã băm và giấy phép của các thành phần bên thứ ba đóng gói trong bản phân phối (Sakuga VFX, phông chữ Nunito và IBM Plex Mono, React / ReactDOM / scheduler và Tailwind CSS).
+- **Tư liệu lịch sử (bản desktop PySide6/Fluent đã ngừng phát triển):** [docs/history/UI_REDESIGN_REPORT.md](docs/history/UI_REDESIGN_REPORT.md), [docs/history/ANTIGRAVITY_HANDOFF.md](docs/history/ANTIGRAVITY_HANDOFF.md).
 
-## Cấu trúc mã nguồn (`src/story_audiobook`)
+## Cấu trúc mã nguồn
 
 ```text
-src/story_audiobook/
-├── __init__.py, __main__.py, app.py (shim tương thích trỏ về web), json_types.py
-├── web/        # Máy chủ web cục bộ (127.0.0.1), CLI, cấu hình, Studio 5-phase, và tài nguyên tĩnh (assets/ + assets/components/)
-├── projects/   # SQLite store, thư viện dự án, tập/lần chạy, registry, xưng hô, nhập/xuất
-├── pipeline/   # Workflow 5 bước, phân tích/dịch kịch bản, chọn giọng, kiểm tra readiness
-├── chat/       # ChatClient, Windows Credential Manager, thống kê token, log chẩn đoán lỗi
-└── speech/     # Local TTS client, tts_worker.py độc lập, xử lý/ghép audio, sóng âm & nhịp nghỉ
+docs/                       # Hướng dẫn sử dụng, báo cáo phát hành và tư liệu lịch sử
+frontend/                   # npm workspace của React và Tailwind CSS
+├── package.json
+├── tailwind.config.cjs
+├── scripts/                # Dựng HTML, JavaScript và CSS
+└── src/
+    ├── main.jsx            # Điểm vào trình duyệt
+    ├── app/                # Khởi tạo ứng dụng và khung Studio
+    ├── features/           # studio/, reader/, player/, voices/, settings/
+    ├── shared/             # Các thành phần React và Sakuga dùng chung
+    ├── i18n/               # Bản dịch và định dạng theo ngôn ngữ
+    └── styles/             # Tailwind và CSS chủ đề
+src/story_audiobook/        # Gói Python
+├── web/
+│   ├── app.py              # Tạo ứng dụng FastAPI và đăng ký các router
+│   ├── routers/            # Endpoint theo chức năng
+│   ├── middleware.py       # Kiểm tra truy cập cục bộ và ngôn ngữ yêu cầu
+│   ├── http_server.py      # Vòng đời máy chủ Uvicorn
+│   └── static/             # Tài nguyên đóng gói, phục vụ qua /assets/
+├── projects/               # Dự án SQLite, tập, chương và các bản chạy
+├── pipeline/               # Phân tích, dịch và điều phối năm bước
+├── chat/                   # Kết nối AI và thống kê token
+└── speech/                 # Giọng đọc, tổng hợp và ghép âm thanh
+tests/                      # Kiểm thử Python và các hành trình trình duyệt trong e2e/
+scripts/test-web-e2e.ps1    # Chạy bộ kiểm thử web từ thư mục gốc
 ```
+
+Mã tích hợp Python có thể tạo ứng dụng qua `story_audiobook.web.create_app`. Router Studio nằm trong `story_audiobook.web.routers.studio`. Đường dẫn `story_audiobook.web.studio_routes` cũng xuất các hàm `build_studio_router` và `parse_optional_query_language` để các script dùng bản trước tiếp tục chạy.

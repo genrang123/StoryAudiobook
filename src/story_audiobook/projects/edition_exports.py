@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from .store import Project
 
 __all__ = [
-    "CANONICAL_EDITION_LANGUAGES",
     "CommercialDownloadDecision",
     "PREVIOUS_DIR_NAME",
     "PREVIOUS_SETTING_PREFIX",
@@ -52,7 +51,6 @@ __all__ = [
     "safe_previous_dir",
 ]
 
-CANONICAL_EDITION_LANGUAGES: tuple[str, ...] = ("vi", "en", "zh")
 PREVIOUS_SETTING_PREFIX = "audio_export:__previous__:"
 PREVIOUS_DIR_NAME = ".previous"
 
@@ -89,7 +87,6 @@ class PreviousExportReceipt:
     sha256: str
     archived_at: str
     reason: str
-    from_archive: bool
     raw_receipt: dict[str, Any]
 
 
@@ -335,7 +332,6 @@ def parse_previous_export_receipt(
         sha256=raw_sha,
         archived_at=archived_at,
         reason=reason,
-        from_archive=True,
         raw_receipt=dict(saved),
     )
 
@@ -828,7 +824,6 @@ def _resolve_previous_for_scope(
         sha256=verified_sha,
         archived_at="",
         reason="stale" if saved.get("stale") is True else "edited",
-        from_archive=False,
         raw_receipt=dict(saved),
     )
     return ResolvedPreviousExport(

@@ -65,8 +65,6 @@ _EDITION_TTS_ENGINE_PREFIX = "edition_tts_engine:"
 _VOLUME_SOURCE_LANG_PREFIX = "volume_source_language:"
 _VOLUME_SOURCE_ORIGIN_PREFIX = "volume_source_language_origin:"
 
-_VALID_TTS_ENGINES: frozenset[str] = frozenset({"vieneu", "omnivoice", "kokoro", "espeak", "supertonic"})
-
 
 def known_tts_engines() -> tuple[str, ...]:
     """Return known local TTS engine IDs, dynamically including any shipped `tts_manifests.ENGINE_SPECS`."""

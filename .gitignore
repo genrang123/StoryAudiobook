@@ -1,4 +1,5 @@
 .venv/
+node_modules/
 /runtime/
 __pycache__/
 *.pyc
@@ -6,8 +7,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 *.egg-info/
-build/
-dist/
+/build/
+/dist/
 *.log
 .env*
 .pstack/

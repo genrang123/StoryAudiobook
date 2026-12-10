@@ -112,7 +112,7 @@ async function runSakugaCheck({ reducedMotion }) {
     async (session) => {
       await session.navigate(baseUrl);
       await session.waitFor(
-        `Boolean(window.StoryAudiobookSakugaFX && window.StoryAudiobookFX && window.SakugaFX && typeof window.SakugaFX.Base === 'function' && customElements.get('sakuga-slider') && document.querySelectorAll('#project-list button').length >= 1)`,
+        `Boolean(window.StoryAudiobookSakugaFX && window.SakugaFX && typeof window.SakugaFX.Base === 'function' && customElements.get('sakuga-slider') && document.querySelectorAll('#project-list button').length >= 1)`,
         { timeoutMs: 10000, label: "4-column Studio bootstrap with Sakuga engine and seeded project" },
       );
 
@@ -200,17 +200,10 @@ async function runSakugaCheck({ reducedMotion }) {
       assert.equal(idleState.ariaLabel, "Âm lượng", "Slider aria-label must use proper Vietnamese spelling 'Âm lượng'");
       assert.equal(idleState.visibleLabel, "Âm lượng", "Popover volume label must be 'Âm lượng'");
 
-      // 2) Instrument effect calls + FIFO requestAnimationFrame pixel sampler on import success.
+      // 2) Instrument unified SakugaFX effect calls + FIFO requestAnimationFrame pixel sampler on import success.
       await session.evalJs(`(() => {
         window.__fxLog = [];
-        for (const name of ['burst', 'shards', 'ring', 'kira']) {
-          const orig = window.StoryAudiobookSakugaFX[name];
-          window.StoryAudiobookSakugaFX[name] = function(...args) {
-            window.__fxLog.push({ name, t: performance.now() });
-            return orig.apply(this, args);
-          };
-        }
-
+        window.__importProbeArmed = true;
         window.__vfxPixelProbe = {
           triggered: false,
           done: false,
@@ -266,14 +259,9 @@ async function runSakugaCheck({ reducedMotion }) {
 
         window.__sampleCanvasNearToast = sampleCanvasNearToast;
 
-        const origImportFx = window.StoryAudiobookFX.onImportSuccess;
-        window.StoryAudiobookFX.onImportSuccess = function(...args) {
-          const result = origImportFx.apply(this, args);
+        const startPixelSampler = () => {
+          if (window.__vfxPixelProbe.triggered) return;
           window.__vfxPixelProbe.triggered = true;
-          if (!result) {
-            window.__vfxPixelProbe.done = true;
-            return result;
-          }
           const deadline = performance.now() + 2000;
           const step = () => {
             window.__vfxPixelProbe.framesSampled += 1;
@@ -300,16 +288,29 @@ async function runSakugaCheck({ reducedMotion }) {
             window.requestAnimationFrame(step);
           };
           window.requestAnimationFrame(step);
-          return result;
         };
+
+        for (const name of ['burst', 'shards', 'ring', 'kira']) {
+          const orig = window.StoryAudiobookSakugaFX[name];
+          window.StoryAudiobookSakugaFX[name] = function(...args) {
+            window.__fxLog.push({ name, t: performance.now() });
+            const res = orig.apply(this, args);
+            if (window.__importProbeArmed && (name === 'burst' || name === 'shards')) {
+              startPixelSampler();
+            }
+            return res;
+          };
+        }
       })()`);
 
       // 3) Upload real EPUB via #import-file-input.
       await session.setFileInput("#import-file-input", [epubPath]);
-      await session.waitFor(
-        `document.querySelectorAll('#project-list button').length >= 2 && document.getElementById('toast-banner').open && document.getElementById('toast-banner').getAttribute('tone') === 'success' && window.__vfxPixelProbe.done`,
-        { timeoutMs: 10000, label: "EPUB import toast and rAF pixel probe" },
-      );
+      const importWaitExpr = reducedMotion
+        ? `document.querySelectorAll('#project-list button').length >= 2 && document.getElementById('toast-banner').open && document.getElementById('toast-banner').getAttribute('tone') === 'success'`
+        : `document.querySelectorAll('#project-list button').length >= 2 && document.getElementById('toast-banner').open && document.getElementById('toast-banner').getAttribute('tone') === 'success' && window.__vfxPixelProbe.done`;
+      await session.waitFor(importWaitExpr, { timeoutMs: 10000, label: "EPUB import toast and rAF pixel probe" });
+      await session.evalJs(`window.__importProbeArmed = false`);
+      if (reducedMotion) await sleep(80);
 
       const afterImport = await session.evalJs(`({
         title: document.getElementById('project-title').textContent,

@@ -197,7 +197,22 @@ async function run() {
       }
 
       // 5) Far jump via jumpToOrdinal(225) and setActiveCue(ordinal=252) -> strictly contiguous, target visible
-      await session.evalJs(`window.StoryAudiobookReader.jumpToOrdinal(225)`);
+      const jumped225 = await session.evalJs(`(async () => {
+        const el = await window.StoryAudiobookReader.jumpToOrdinal(225);
+        const expected = document.querySelector('#reader-cards .reader-card[data-ordinal="225"]');
+        return {
+          isElement: el instanceof HTMLElement,
+          isReaderCard: Boolean(el && el.classList && el.classList.contains("reader-card")),
+          sameNode: el === expected,
+          ordinal: el ? Number(el.dataset.ordinal) : null,
+          isConnected: Boolean(el && el.isConnected),
+        };
+      })()`);
+      assert.deepEqual(
+        jumped225,
+        { isElement: true, isReaderCard: true, sameNode: true, ordinal: 225, isConnected: true },
+        `jumpToOrdinal(225) must return the connected .reader-card DOM element for ordinal 225, got ${JSON.stringify(jumped225)}`,
+      );
       await sleep(150);
       const afterJump225 = await inspectReader(session);
       assertContiguousBounded(afterJump225, "jumpToOrdinal-225");
@@ -207,7 +222,22 @@ async function run() {
       );
 
       // Jump back to ordinal 10, then test setActiveCue with autoScroll: false on far unmounted cue (ordinal 252)
-      await session.evalJs(`window.StoryAudiobookReader.jumpToOrdinal(10)`);
+      const jumped10 = await session.evalJs(`(async () => {
+        const el = await window.StoryAudiobookReader.jumpToOrdinal(10);
+        const expected = document.querySelector('#reader-cards .reader-card[data-ordinal="10"]');
+        return {
+          isElement: el instanceof HTMLElement,
+          isReaderCard: Boolean(el && el.classList && el.classList.contains("reader-card")),
+          sameNode: el === expected,
+          ordinal: el ? Number(el.dataset.ordinal) : null,
+          isConnected: Boolean(el && el.isConnected),
+        };
+      })()`);
+      assert.deepEqual(
+        jumped10,
+        { isElement: true, isReaderCard: true, sameNode: true, ordinal: 10, isConnected: true },
+        `jumpToOrdinal(10) must return the connected .reader-card DOM element for ordinal 10, got ${JSON.stringify(jumped10)}`,
+      );
       await sleep(150);
       const beforeCueOff = await inspectReader(session);
       await session.evalJs(`(async () => {

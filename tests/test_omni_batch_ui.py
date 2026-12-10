@@ -21,10 +21,15 @@ from story_audiobook.projects.store import AnalysisSpan, Project
 from story_audiobook.speech.local_tts import TtsConfig, model_identity
 from story_audiobook.speech.omni_presets import OMNI_EMOTIONS
 from story_audiobook.web import WebService, create_server
-from story_audiobook.web import http_server as web_http_server
 from story_audiobook.web.config import JsonMachineSettings, WEB_SETTINGS_FILENAME
+from story_audiobook.web.routers.static import STATIC_ASSETS
 from story_audiobook.web.studio import WebStudioController
 
+from _frontend_esm_support import (
+    FRONTEND_SRC_DIR,
+    check_frontend_files_syntax,
+    run_frontend_esm,
+)
 from _web_e2e_support import (
     E2E_SCRIPTS_DIR,
     WEB_ASSETS_DIR,
@@ -216,17 +221,29 @@ def _assert_grouped_folder(
 
 
 def test_omni_batch_assets_syntax_i18n_and_parser_contract() -> None:
-    """Verify static asset registration, JS syntax, i18n zero-conflict parity, and parser rules."""
-    static_assets: dict[str, str] = dict(getattr(web_http_server, "_STATIC_ASSETS"))
-    assert static_assets.get("omni-batch.js") == "text/javascript; charset=utf-8"
+    """Verify React bundle/CSS registration, ES module syntax, i18n zero-conflict parity, and parser rules."""
+    static_assets: dict[str, str] = dict(STATIC_ASSETS)
+    assert static_assets.get("studio-react.js") == "text/javascript; charset=utf-8"
     assert static_assets.get("omni-batch.css") == "text/css; charset=utf-8"
-    assert (WEB_ASSETS_DIR / "omni-batch.js").is_file()
+    assert "omni-batch.js" not in static_assets, "Legacy omni-batch.js must be retired from static allowlist"
+    assert not (WEB_ASSETS_DIR / "omni-batch.js").exists(), "Legacy omni-batch.js must be deleted"
+    assert (WEB_ASSETS_DIR / "studio-react.js").is_file()
     assert (WEB_ASSETS_DIR / "omni-batch.css").is_file()
+
+    check_frontend_files_syntax(
+        [
+            FRONTEND_SRC_DIR / "features" / "voices" / "batch.jsx",
+            FRONTEND_SRC_DIR / "features" / "voices" / "batchStore.js",
+            FRONTEND_SRC_DIR / "features" / "voices" / "batchValidation.js",
+            FRONTEND_SRC_DIR / "features" / "voices" / "batchI18n.js",
+            FRONTEND_SRC_DIR / "i18n" / "catalogs" / "batch.json",
+        ]
+    )
 
     node_bin, _ = find_node_binary()
     assert node_bin is not None, "node is required for omni-batch syntax & contract tests"
 
-    for script_path in (WEB_ASSETS_DIR / "omni-batch.js", E2E_SCRIPTS_DIR / "omni_batch_check.mjs"):
+    for script_path in (WEB_ASSETS_DIR / "studio-react.js", E2E_SCRIPTS_DIR / "omni_batch_check.mjs"):
         chk = subprocess.run(
             [node_bin, "--check", str(script_path)],
             capture_output=True,
@@ -237,89 +254,100 @@ def test_omni_batch_assets_syntax_i18n_and_parser_contract() -> None:
         assert chk.returncode == 0, f"node --check failed for {script_path.name}:\n{chk.stderr}"
 
     harness = r"""
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
+import assert from "node:assert/strict";
+import { BATCH_CATALOG, createI18n } from "./frontend/src/i18n/index.jsx";
+import { BATCH_I18N_CATALOG, registerBatchI18n } from "./frontend/src/features/voices/batchI18n.js";
+import {
+  classifyEmotionFilename,
+  computeSummaryCounts,
+  parseDirectoryFiles,
+  parseFlatFiles,
+  revalidateRows,
+  sortNeutralEntries,
+  supportsDirectoryPicker,
+  validateVoiceName,
+} from "./frontend/src/features/voices/batchValidation.js";
 
-const dir = process.argv[1];
-const ctx = {
-  window: {},
+const i18n = createI18n({
+  window: null,
+  document: null,
+  storage: null,
+  prepaint: false,
+  exposeGlobal: false,
   console: { warn: () => {}, log: console.log, error: console.error },
-  Intl,
-};
-ctx.window = ctx;
-ctx.globalThis = ctx;
+});
+assert.deepEqual(
+  i18n.getConflicts(),
+  [],
+  `Built-in i18n catalogs have conflicting keys: ${JSON.stringify(i18n.getConflicts())}`,
+);
 
-for (const file of ["i18n.js", "i18n-shell.js", "i18n-workspace.js", "i18n-settings.js", "i18n-reader.js"]) {
-  vm.runInNewContext(fs.readFileSync(path.join(dir, file), "utf8"), ctx, { filename: file });
-}
-const beforeConflicts = ctx.StudioI18n.getConflicts().length;
-vm.runInNewContext(fs.readFileSync(path.join(dir, "omni-batch.js"), "utf8"), ctx, { filename: "omni-batch.js" });
-const afterConflicts = ctx.StudioI18n.getConflicts();
+const beforeConflicts = i18n.getConflicts().length;
+registerBatchI18n(i18n);
+const afterConflicts = i18n.getConflicts();
 assert.equal(
   afterConflicts.length,
   beforeConflicts,
-  `omni-batch.js introduced conflicting i18n keys: ${JSON.stringify(afterConflicts.slice(beforeConflicts))}`,
+  `batchI18n.js introduced conflicting i18n keys: ${JSON.stringify(afterConflicts.slice(beforeConflicts))}`,
 );
 
-// Verify placeholder parity for all omni-batch.js entries
-const batchEntries = {};
-vm.runInNewContext(fs.readFileSync(path.join(dir, "omni-batch.js"), "utf8"), {
-  window: { StudioI18n: { register(obj) { Object.assign(batchEntries, obj); } } },
-});
+// Verify placeholder parity for all batch catalog entries (both batch.json and batchI18n.js)
 const phRe = /\{([a-zA-Z0-9_]+)\}/g;
 const phOf = (s) => [...new Set([...String(s).matchAll(phRe)].map((m) => m[1]))].sort().join(",");
-for (const [key, val] of Object.entries(batchEntries)) {
-  const expected = phOf(key);
-  if (typeof val === "string") {
-    assert.equal(phOf(val), expected, `Placeholder mismatch for "${key}" -> "${val}"`);
-  } else {
-    assert.equal(typeof val.one, "string", `Plural missing .one for "${key}"`);
-    assert.equal(typeof val.other, "string", `Plural missing .other for "${key}"`);
-    assert.equal(phOf(val.one), expected, `Placeholder mismatch in .one for "${key}"`);
-    assert.equal(phOf(val.other), expected, `Placeholder mismatch in .other for "${key}"`);
+for (const [sourceName, entries] of [
+  ["frontend/src/i18n/catalogs/batch.json", BATCH_CATALOG],
+  ["frontend/src/features/voices/batchI18n.js", BATCH_I18N_CATALOG],
+]) {
+  assert.ok(Object.keys(entries).length >= 50, `Expected populated ${sourceName}`);
+  for (const [key, val] of Object.entries(entries)) {
+    const expected = phOf(key);
+    if (typeof val === "string") {
+      assert.equal(phOf(val), expected, `Placeholder mismatch in ${sourceName} for "${key}" -> "${val}"`);
+    } else {
+      assert.equal(typeof val.one, "string", `Plural missing .one in ${sourceName} for "${key}"`);
+      assert.equal(typeof val.other, "string", `Plural missing .other in ${sourceName} for "${key}"`);
+      assert.equal(phOf(val.one), expected, `Placeholder mismatch in .one (${sourceName}) for "${key}"`);
+      assert.equal(phOf(val.other), expected, `Placeholder mismatch in .other (${sourceName}) for "${key}"`);
+    }
   }
 }
 
-const internals = ctx.StoryOmniBatch._internals;
-
 // Emotion filename matching (EN + VI with/without diacritics + numbered neutral)
-assert.equal(internals.classifyEmotionFilename("neutral.wav").emotion, "neutral");
-assert.equal(internals.classifyEmotionFilename("neutral.wav").isUnnumbered, true);
-assert.equal(internals.classifyEmotionFilename("neutral-10.mp3").numIndex, 10);
-assert.equal(internals.classifyEmotionFilename("Trung tính.wav").emotion, "neutral");
-assert.equal(internals.classifyEmotionFilename("trung-tinh-2.flac").numIndex, 2);
-assert.equal(internals.classifyEmotionFilename("Bình thường 3.ogg").numIndex, 3);
-assert.equal(internals.classifyEmotionFilename("happy.m4a").emotion, "happy");
-assert.equal(internals.classifyEmotionFilename("Vui vẻ.wav").emotion, "happy");
-assert.equal(internals.classifyEmotionFilename("Buồn.mp3").emotion, "sad");
-assert.equal(internals.classifyEmotionFilename("Giận.ogg").emotion, "angry");
-assert.equal(internals.classifyEmotionFilename("Tức giận.flac").emotion, "angry");
-assert.equal(internals.classifyEmotionFilename("mystery.wav"), null);
-assert.equal(internals.classifyEmotionFilename("neutral.aac"), null);
+assert.equal(classifyEmotionFilename("neutral.wav").emotion, "neutral");
+assert.equal(classifyEmotionFilename("neutral.wav").isUnnumbered, true);
+assert.equal(classifyEmotionFilename("neutral-10.mp3").numIndex, 10);
+assert.equal(classifyEmotionFilename("Trung tính.wav").emotion, "neutral");
+assert.equal(classifyEmotionFilename("trung-tinh-2.flac").numIndex, 2);
+assert.equal(classifyEmotionFilename("Bình thường 3.ogg").numIndex, 3);
+assert.equal(classifyEmotionFilename("happy.m4a").emotion, "happy");
+assert.equal(classifyEmotionFilename("Vui vẻ.wav").emotion, "happy");
+assert.equal(classifyEmotionFilename("Buồn.mp3").emotion, "sad");
+assert.equal(classifyEmotionFilename("Giận.ogg").emotion, "angry");
+assert.equal(classifyEmotionFilename("Tức giận.flac").emotion, "angry");
+assert.equal(classifyEmotionFilename("mystery.wav"), null);
+assert.equal(classifyEmotionFilename("neutral.aac"), null);
 
 // Deterministic neutral sorting: unnumbered first, then numeric ascending (2 before 10)
 const unsorted = ["neutral-10.wav", "neutral-2.wav", "neutral-1.wav", "neutral.wav"].map((name) => {
-  const m = internals.classifyEmotionFilename(name);
+  const m = classifyEmotionFilename(name);
   return { baseName: name, ...m };
 });
 assert.deepEqual(
-  Array.from(internals.sortNeutralEntries(unsorted).map((x) => x.baseName)),
+  Array.from(sortNeutralEntries(unsorted).map((x) => x.baseName)),
   ["neutral.wav", "neutral-1.wav", "neutral-2.wav", "neutral-10.wav"],
 );
 
 // Voice name rules
-assert.equal(internals.validateVoiceName("Minh Anh").ok, true);
-assert.equal(internals.validateVoiceName("").kind, "empty_name");
-assert.equal(internals.validateVoiceName("CON").kind, "name_windows_reserved");
-assert.equal(internals.validateVoiceName("a/b").kind, "name_forbidden_chars");
-assert.equal(internals.validateVoiceName(".dot").kind, "name_dots");
-assert.equal(internals.validateVoiceName("x".repeat(81)).kind, "name_too_long");
+assert.equal(validateVoiceName("Minh Anh").ok, true);
+assert.equal(validateVoiceName("").kind, "empty_name");
+assert.equal(validateVoiceName("CON").kind, "name_windows_reserved");
+assert.equal(validateVoiceName("a/b").kind, "name_forbidden_chars");
+assert.equal(validateVoiceName(".dot").kind, "name_dots");
+assert.equal(validateVoiceName("x".repeat(81)).kind, "name_too_long");
 
 // Directory fallback detection
-assert.equal(internals.supportsDirectoryPicker({ webkitdirectory: false }), true);
-assert.equal(internals.supportsDirectoryPicker({}), false);
+assert.equal(supportsDirectoryPicker({ webkitdirectory: false }), true);
+assert.equal(supportsDirectoryPicker({}), false);
 
 // Grouped directory parsing with system ignores, nested audio, and ambiguous optional emotion
 const mkFile = (relPath, size = 1024) => ({
@@ -327,7 +355,7 @@ const mkFile = (relPath, size = 1024) => ({
   webkitRelativePath: relPath,
   size,
 });
-const parsed = internals.parseDirectoryFiles([
+const parsed = parseDirectoryFiles([
   mkFile("Pack/A/.DS_Store", 12),
   mkFile("Pack/A/neutral-2.wav"),
   mkFile("Pack/A/neutral.wav"),
@@ -344,25 +372,32 @@ assert.equal(parsed[1].neutral.length, 0);
 assert.equal(parsed[1].optional.happy.length, 2);
 
 // Case-sensitive filesystems can contain two speakers whose display names collide.
-const distinctFolders = internals.parseDirectoryFiles([
+const distinctFolders = parseDirectoryFiles([
   mkFile("Pack/Mai/neutral.wav"),
   mkFile("Pack/mai/neutral.wav"),
 ]);
 assert.equal(distinctFolders.length, 2);
-assert.ok(distinctFolders.every(row => row.neutral.length === 1));
+assert.ok(distinctFolders.every((row) => row.neutral.length === 1));
 
+// Revalidation catches case-insensitive collisions & unsupported flat formats cleanly
+const revalidatedFolders = revalidateRows(distinctFolders, new Set());
+assert.equal(revalidatedFolders.every((r) => r.issues.some((i) => i.kind === "duplicate_in_batch")), true);
+const flatRows = revalidateRows(
+  parseFlatFiles([
+    { name: "Valid.wav", size: 1024 },
+    { name: "Bad.txt", size: 32 },
+  ]),
+  new Set(),
+);
+const counts = computeSummaryCounts(flatRows);
+assert.equal(counts.ready, 1);
+assert.equal(counts.invalid, 1);
+
+i18n.dispose();
 console.log("OMNI_BATCH_CONTRACT_OK");
 """
-    proc = subprocess.run(
-        [node_bin, "-e", harness, str(WEB_ASSETS_DIR)],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
-    assert proc.returncode == 0 and "OMNI_BATCH_CONTRACT_OK" in proc.stdout, (
-        f"OmniVoice batch contract check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
+    proc = run_frontend_esm(harness, loader="js", timeout=20)
+    assert "OMNI_BATCH_CONTRACT_OK" in proc.stdout
 
 
 def test_omni_batch_ui_real_browser_e2e(tmp_path: Path) -> None:

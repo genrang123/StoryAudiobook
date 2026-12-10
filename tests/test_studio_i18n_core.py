@@ -14,7 +14,13 @@ from typing import Any
 
 import pytest
 
-from story_audiobook.web import http_server as web_http_server
+from story_audiobook.web.middleware import CSP
+from story_audiobook.web.routers.static import STATIC_ASSETS
+from _frontend_esm_support import (
+    FRONTEND_SRC_DIR,
+    check_frontend_files_syntax,
+    run_frontend_esm,
+)
 from _web_e2e_support import (
     E2E_SCRIPTS_DIR,
     WEB_ASSETS_DIR,
@@ -26,8 +32,8 @@ _VIETNAMESE_DIACRITICS_RE = re.compile(
     r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ"
     r"ÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ]"
 )
-_STATIC_ASSETS: dict[str, str] = dict(getattr(web_http_server, "_STATIC_ASSETS"))
-_CSP: str = str(getattr(web_http_server, "_CSP"))
+_STATIC_ASSETS: dict[str, str] = dict(STATIC_ASSETS)
+_CSP: str = CSP
 
 
 class _StaticI18nHtmlAuditParser(HTMLParser):
@@ -188,47 +194,53 @@ class _StaticI18nHtmlAuditParser(HTMLParser):
                 break
 
 
-def _run_node(script: str, *args: str) -> subprocess.CompletedProcess[str]:
-    node_bin, _ = find_node_binary()
-    if node_bin is None:
-        pytest.skip("node binary not installed")
-    return subprocess.run(
-        [node_bin, "-e", script, *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=20,
-        check=False,
+def test_i18n_js_syntax_and_static_asset_manifest() -> None:
+    check_frontend_files_syntax(
+        [
+            FRONTEND_SRC_DIR / "i18n" / "index.jsx",
+            FRONTEND_SRC_DIR / "i18n" / "runtime.js",
+            FRONTEND_SRC_DIR / "i18n" / "prepaint.js",
+            FRONTEND_SRC_DIR / "i18n" / "catalogs" / "index.js",
+            FRONTEND_SRC_DIR / "i18n" / "catalogs" / "shell.json",
+            FRONTEND_SRC_DIR / "i18n" / "catalogs" / "workspace.json",
+            FRONTEND_SRC_DIR / "i18n" / "catalogs" / "settings.json",
+            FRONTEND_SRC_DIR / "i18n" / "catalogs" / "reader.json",
+            FRONTEND_SRC_DIR / "i18n" / "catalogs" / "batch.json",
+        ]
     )
 
-
-def test_i18n_js_syntax_and_static_asset_manifest() -> None:
     node_bin, _ = find_node_binary()
     if node_bin is None:
         pytest.skip("node binary not installed")
 
-    for filename in ("i18n.js", "i18n-shell.js"):
-        asset_path = WEB_ASSETS_DIR / filename
-        assert asset_path.is_file(), f"Missing asset {asset_path}"
-        proc = subprocess.run(
-            [node_bin, "--check", str(asset_path)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        assert proc.returncode == 0, f"node --check failed for {filename}:\n{proc.stderr}"
+    bundle_path = WEB_ASSETS_DIR / "studio-react.js"
+    assert bundle_path.is_file(), f"Missing shipped React bundle {bundle_path}"
+    proc = subprocess.run(
+        [node_bin, "--check", str(bundle_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node --check failed for studio-react.js:\n{proc.stderr}"
 
-    expected_i18n_assets = (
+    assert _STATIC_ASSETS.get("studio-react.js") == "text/javascript; charset=utf-8"
+    retired_assets = (
         "i18n.js",
         "i18n-shell.js",
         "i18n-workspace.js",
         "i18n-settings.js",
         "i18n-reader.js",
+        "i18n-components.js",
+        "app.js",
+        "reader.js",
+        "phase-translation.js",
+        "player.js",
+        "phase-voices.js",
+        "omni-batch.js",
     )
-    for asset_name in expected_i18n_assets:
-        assert _STATIC_ASSETS.get(asset_name) == "text/javascript; charset=utf-8"
-    assert "i18n-components.js" not in _STATIC_ASSETS
+    for retired in retired_assets:
+        assert retired not in _STATIC_ASSETS, f"Retired legacy script {retired} must not be in _STATIC_ASSETS"
 
 
 def test_index_html_i18n_script_order_annotations_and_catalog_coverage() -> None:
@@ -236,27 +248,31 @@ def test_index_html_i18n_script_order_annotations_and_catalog_coverage() -> None
     parser = _StaticI18nHtmlAuditParser()
     parser.feed(html)
 
-    # 1) Script preload order and no i18n-components.js 404 reference
+    # 1) Normal single-local-script React bootstrap in <head>, zero inline scripts, zero legacy scripts
     script_srcs = [src for src, _defer, _in_head in parser.scripts]
     assert "" not in script_srcs, "No inline <script> allowed under strict CSP"
-    assert "/assets/i18n-components.js" not in script_srcs
-
-    expected_prefix = [
+    assert script_srcs == ["/assets/studio-react.js"], (
+        f"Expected single local React entry script /assets/studio-react.js, got: {script_srcs}"
+    )
+    entry_script = parser.scripts[0]
+    assert entry_script[2] is True, (
+        "studio-react.js should load in <head> for synchronous pre-paint anti-flash and hydration"
+    )
+    for retired_src in (
         "/assets/i18n.js",
         "/assets/i18n-shell.js",
         "/assets/i18n-workspace.js",
         "/assets/i18n-settings.js",
         "/assets/i18n-reader.js",
-        "/assets/components/sakuga-core.js",
-    ]
-    indices = [script_srcs.index(src) for src in expected_prefix]
-    assert indices == sorted(indices), f"Unexpected script order: {script_srcs}"
-    # i18n.js loads in <head> for pre-paint anti-flash; catalogs load deferred before sakuga-core.
-    i18n_entry = next(item for item in parser.scripts if item[0] == "/assets/i18n.js")
-    assert i18n_entry[2] is True, "i18n.js should load in <head> to prevent first-paint flash"
-    for cat in expected_prefix[1:5]:
-        entry = next(item for item in parser.scripts if item[0] == cat)
-        assert entry[1] is True, f"{cat} should be deferred"
+        "/assets/i18n-components.js",
+        "/assets/app.js",
+        "/assets/reader.js",
+        "/assets/phase-translation.js",
+        "/assets/player.js",
+        "/assets/phase-voices.js",
+        "/assets/omni-batch.js",
+    ):
+        assert retired_src not in script_srcs
 
     # 2) Dedicated #settings-page outside #studio + native #ui-language-select outside save machinery
     assert parser.has_setup_dialog is False, "Legacy <dialog id='setup-dialog'> must be replaced by #settings-page"
@@ -275,67 +291,77 @@ def test_index_html_i18n_script_order_annotations_and_catalog_coverage() -> None
     assert parser.unannotated_vi_text == [], f"Unannotated VI text: {parser.unannotated_vi_text}"
     assert parser.unannotated_vi_attrs == [], f"Unannotated VI attrs: {parser.unannotated_vi_attrs}"
 
-    # 4) Every annotated key in index.html exists in i18n-shell.js with zero conflicting duplicates
+    # 4) Every annotated key in index.html exists in frontend/src/i18n/catalogs/shell.json with zero conflicting duplicates
     all_keys = sorted(set(parser.text_keys) | {val for _, _, val in parser.attr_keys})
     assert len(all_keys) > 80
 
     harness = r"""
-const fs = require("node:fs");
-const vm = require("node:vm");
-const [i18nPath, shellPath, keysJson] = process.argv.slice(1);
-const keys = JSON.parse(keysJson);
+import assert from "node:assert/strict";
+import { createI18n } from "./frontend/src/i18n/index.jsx";
 
-const sandbox = {
-  window: {},
-  document: { documentElement: { setAttribute() {}, dataset: {} }, readyState: "complete" },
-  console,
-  Intl,
-};
-sandbox.globalThis = sandbox;
-sandbox.window = sandbox;
-vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(i18nPath, "utf8"), sandbox);
-vm.runInContext(fs.readFileSync(shellPath, "utf8"), sandbox);
+const keys = JSON.parse(__TEST_ARGS__[0]);
 
-const api = sandbox.StudioI18n;
-const conflicts = api.getConflicts();
-if (conflicts.length !== 0) {
-  throw new Error("Conflicting duplicate keys: " + JSON.stringify(conflicts));
-}
-const missing = keys.filter((k) => !api.has(k, "en"));
-if (missing.length !== 0) {
-  throw new Error("Missing EN translations for index.html keys: " + JSON.stringify(missing));
-}
-api.setLocale("en", { persist: false });
+const shellOnly = createI18n({
+  window: null,
+  document: null,
+  storage: null,
+  catalogs: ["shell"],
+  prepaint: false,
+  exposeGlobal: false,
+});
+assert.deepEqual(
+  shellOnly.getConflicts(),
+  [],
+  "Conflicting duplicate keys in shell catalog: " + JSON.stringify(shellOnly.getConflicts()),
+);
+const missing = keys.filter((k) => !shellOnly.has(k, "en"));
+assert.deepEqual(
+  missing,
+  [],
+  "Missing EN translations for index.html keys: " + JSON.stringify(missing),
+);
+shellOnly.setLocale("en", { persist: false });
 const untranslated = keys.filter((k) => {
-  const out = api.t(k);
+  const out = shellOnly.t(k);
   return !out || out === k;
 });
-if (untranslated.length !== 0) {
-  throw new Error("EN translation identical to VI source: " + JSON.stringify(untranslated));
-}
+assert.deepEqual(
+  untranslated,
+  [],
+  "EN translation identical to VI source: " + JSON.stringify(untranslated),
+);
+shellOnly.dispose();
+
+// Also verify all 5 built-in catalogs load together with zero key conflicts
+const allCatalogs = createI18n({
+  window: null,
+  document: null,
+  storage: null,
+  prepaint: false,
+  exposeGlobal: false,
+});
+assert.deepEqual(
+  allCatalogs.getConflicts(),
+  [],
+  "Conflicting duplicate keys across built-in catalogs: " + JSON.stringify(allCatalogs.getConflicts()),
+);
+allCatalogs.dispose();
 console.log("SHELL_CATALOG_COVERAGE_OK", keys.length);
 """
-    proc = _run_node(
-        harness,
-        str(WEB_ASSETS_DIR / "i18n.js"),
-        str(WEB_ASSETS_DIR / "i18n-shell.js"),
-        json.dumps(all_keys, ensure_ascii=False),
-    )
-    assert proc.returncode == 0, f"Catalog coverage check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    proc = run_frontend_esm(harness, json.dumps(all_keys, ensure_ascii=False), loader="js")
     assert "SHELL_CATALOG_COVERAGE_OK" in proc.stdout
 
 
 def test_i18n_engine_contract_persistence_plurals_and_stubs() -> None:
     harness = r"""
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const vm = require("node:vm");
-const [i18nPath, shellPath] = process.argv.slice(1);
-const i18nSrc = fs.readFileSync(i18nPath, "utf8");
-const shellSrc = fs.readFileSync(shellPath, "utf8");
+import assert from "node:assert/strict";
+import {
+  STANDALONE_FALLBACK,
+  createI18n,
+  createStandaloneFallback,
+} from "./frontend/src/i18n/index.jsx";
 
-function makeSandbox(opts = {}) {
+function makeInstance(opts = {}) {
   const calls = { get: [], set: [], events: [], warns: [] };
   const store = new Map(Object.entries(opts.initialStorage || {}));
   const localStorage = opts.throwStorage
@@ -344,7 +370,7 @@ function makeSandbox(opts = {}) {
         setItem() { throw new Error("SecurityError: blocked"); },
       }
     : opts.noStorage
-    ? undefined
+    ? null
     : {
         getItem(k) { calls.get.push(k); return store.has(k) ? store.get(k) : null; },
         setItem(k, v) { calls.set.push([k, v]); store.set(k, String(v)); },
@@ -363,87 +389,98 @@ function makeSandbox(opts = {}) {
     },
   };
 
-  const sandbox = {
-    Intl,
+  const fakeWin = {
     CustomEvent: class CustomEvent {
       constructor(type, init) { this.type = type; this.detail = init ? init.detail : undefined; }
     },
+    localStorage,
+    dispatchEvent(ev) { calls.events.push(ev); },
+  };
+  const fakeDoc = opts.minimalDoc
+    ? { createElement() { return {}; } }
+    : {
+        readyState: opts.readyState || "loading",
+        documentElement: docEl,
+        title: "StoryAudiobook — Studio cục bộ",
+        addEventListener() {},
+        removeEventListener() {},
+      };
+
+  const api = createI18n({
+    window: fakeWin,
+    document: fakeDoc,
+    storage: localStorage,
+    catalogs: opts.loadShell ? ["shell"] : null,
+    exposeGlobal: false,
     console: {
       log: console.log,
       warn(msg) { calls.warns.push(String(msg)); },
     },
-    localStorage,
-    dispatchEvent(ev) { calls.events.push(ev); },
-    document: opts.minimalDoc
-      ? { createElement() { return {}; } }
-      : {
-          readyState: opts.readyState || "loading",
-          documentElement: docEl,
-          title: "StoryAudiobook — Studio cục bộ",
-          addEventListener() {},
-        },
-  };
-  sandbox.window = sandbox;
-  sandbox.globalThis = sandbox;
-  vm.createContext(sandbox);
-  vm.runInContext(i18nSrc, sandbox);
-  if (opts.loadShell) vm.runInContext(shellSrc, sandbox);
-  return { sandbox, api: sandbox.StudioI18n, calls, store, docEl };
+  });
+  return { api, calls, store, docEl, fakeWin, fakeDoc };
 }
 
 // 1) First launch defaults to vi with ZERO storage writes at hydration
 {
-  const { api, calls, docEl } = makeSandbox();
+  const { api, calls, docEl } = makeInstance();
   assert.equal(api.locale, "vi");
   assert.equal(docEl.lang, "vi");
   assert.equal(docEl.classes.has("i18n-pending"), false);
   assert.equal(calls.set.length, 0, "No storage writes during hydration");
+  assert.equal(api.getServerSnapshot().locale, "vi", "SSR server snapshot must remain immutable vi");
+  api.dispose();
 }
 
 // 2) Invalid stored value falls back to vi with ZERO writes at hydration
 {
-  const { api, calls, docEl } = makeSandbox({ initialStorage: { story_audiobook_ui_locale: "fr-FR" } });
+  const { api, calls, docEl } = makeInstance({ initialStorage: { story_audiobook_ui_locale: "fr-FR" } });
   assert.equal(api.locale, "vi");
   assert.equal(docEl.lang, "vi");
   assert.equal(calls.set.length, 0);
   // Explicit invalid setLocale normalizes & persists safe vi default
   assert.equal(api.setLocale("bogus"), "vi");
   assert.deepEqual(calls.set, [["story_audiobook_ui_locale", "vi"]]);
+  api.dispose();
 }
 
 // 3) Blocked storage never throws and works in memory
 {
-  const { api, docEl } = makeSandbox({ throwStorage: true });
+  const { api, docEl } = makeInstance({ throwStorage: true });
   assert.equal(api.locale, "vi");
   api.register({ "Xin chào {name}": "Hello {name}" });
   assert.equal(api.setLocale("en"), "en");
   assert.equal(docEl.lang, "en");
   assert.equal(api.t("Xin chào {name}", { name: "Minh" }), "Hello Minh");
+  api.dispose();
 }
 
 // 4) Saved EN sets anti-flash class while document is loading
 {
-  const { api, calls, docEl } = makeSandbox({ initialStorage: { story_audiobook_ui_locale: "en" }, readyState: "loading" });
+  const { api, calls, docEl } = makeInstance({ initialStorage: { story_audiobook_ui_locale: "en" }, readyState: "loading" });
   assert.equal(api.locale, "en");
   assert.equal(docEl.lang, "en");
   assert.equal(docEl.classes.has("i18n-pending"), true);
   assert.equal(calls.set.length, 0);
-  api.apply(api ? undefined : null);
+  assert.equal(api.getServerSnapshot().locale, "vi");
+  assert.equal(api.getSnapshot().locale, "en");
+  api.apply(undefined);
   assert.equal(docEl.classes.has("i18n-pending"), false);
+  api.dispose();
 }
 
 // 5) Minimal Node doc stub fallback (no querySelectorAll, no documentElement, no localStorage)
 {
-  const { api } = makeSandbox({ minimalDoc: true, noStorage: true, loadShell: true });
+  const { api } = makeInstance({ minimalDoc: true, noStorage: true, loadShell: true });
   assert.equal(api.locale, "vi");
   assert.equal(api.t("Cài đặt"), "Cài đặt");
   api.setLocale("en");
   assert.equal(api.t("Cài đặt"), "Settings");
+  api.dispose();
 }
 
 // 6) Interpolation safety (verbatim names/paths/URLs/$&/{nested}), plural rules, Intl number & date, conflicts, events
 {
-  const { api, calls } = makeSandbox();
+  const { api, calls } = makeInstance();
   api.register({
     "Gán giọng cho {name}": "Assign voice for {name}",
     "{count} chương": { one: "{count} chapter", other: "{count} chapters" },
@@ -460,9 +497,12 @@ function makeSandbox(opts = {}) {
 
   const subEvents = [];
   const unsub = api.subscribe((next, prev) => subEvents.push([next, prev]));
+  const gen0 = api.getLocaleGeneration();
 
   assert.equal(api.t("Gán giọng cho {name}", { name: "Lan $& {other}" }), "Gán giọng cho Lan $& {other}");
   assert.equal(api.setLocale("en"), "en");
+  assert.ok(api.getLocaleGeneration() > gen0);
+  assert.equal(api.isCurrentLocaleGeneration(gen0), false);
   assert.equal(api.t("Gán giọng cho {name}", { name: "Lan $& {other}" }), "Assign voice for Lan $& {other}");
   assert.equal(api.t("Tệp {file} tại {url}", { file: "C:\\books\\a.epub", url: "http://127.0.0.1:8765" }), "File C:\\books\\a.epub at http://127.0.0.1:8765");
   assert.equal(api.t("{count} chương", { count: 1 }), "1 chapter");
@@ -492,32 +532,96 @@ function makeSandbox(opts = {}) {
   assert.equal(api.number(12345), "12.345");
   const viDate = api.date("2026-01-15T00:00:00Z", { timeZone: "UTC", month: "long", year: "numeric" });
   assert.match(viDate, /tháng 1/i);
+  api.dispose();
+}
+
+// 7) Per-instance isolation, dispose lifecycle, and standalone fallback contract
+{
+  const a = makeInstance({ loadShell: true });
+  const b = makeInstance({ loadShell: true });
+  assert.equal(typeof globalThis.StudioI18n, "undefined", "createI18n must not leak onto globalThis");
+  a.api.setLocale("en", { persist: false });
+  assert.equal(a.api.locale, "en");
+  assert.equal(b.api.locale, "vi", "Sibling i18n instances must remain isolated");
+  assert.equal(a.api.t("Cài đặt"), "Settings");
+  assert.equal(b.api.t("Cài đặt"), "Cài đặt");
+
+  a.api.dispose();
+  assert.equal(a.api.isDisposed(), true);
+  assert.equal(a.api.setLocale("vi", { persist: false }), "en", "Disposed instance ignores setLocale");
+  b.api.dispose();
+
+  const solo = createStandaloneFallback("vi");
+  assert.equal(solo.locale, "vi");
+  assert.equal(solo.t("Xin chào {name}", { name: "An" }), "Xin chào An");
+  assert.equal(STANDALONE_FALLBACK.locale, "vi");
+  assert.equal(STANDALONE_FALLBACK.number(1234), "1.234");
 }
 
 console.log("I18N_ENGINE_CONTRACT_OK");
 """
-    proc = _run_node(
-        harness,
-        str(WEB_ASSETS_DIR / "i18n.js"),
-        str(WEB_ASSETS_DIR / "i18n-shell.js"),
-    )
-    assert proc.returncode == 0, f"Engine contract test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    proc = run_frontend_esm(harness, loader="js")
     assert "I18N_ENGINE_CONTRACT_OK" in proc.stdout
 
 
 def test_static_html_browser_qa_both_locales_and_mobile(tmp_path: Path) -> None:
-    """Independent headless browser QA of static index.html in VI and EN across desktop & phone."""
+    """Independent headless browser QA of single-bundle index.html in VI and EN across desktop & phone."""
     node_bin, chrome_bin = require_browser_prereqs()
 
     recorded_requests: list[tuple[str, str]] = []
-    # Serve static assets ONLY (returning empty JS for app.js and not-yet-integrated sibling catalogs)
-    # so this foundation QA verifies static HTML + Sakuga components + i18n.js/i18n-shell.js in isolation.
-    stub_js_assets = {
-        "i18n-workspace.js",
-        "i18n-settings.js",
-        "i18n-reader.js",
-        "app.js",
-    }
+
+    def _mock_status(locale: str) -> dict[str, Any]:
+        return {
+            "max_upload_mb": 100,
+            "readiness": {
+                "all_configured": False,
+                "all_verified": False,
+                "tts_engine": "vieneu",
+                "summary": "Missing local voice model." if locale == "en" else "Thiếu bộ giọng đọc cục bộ.",
+                "setup_note": "Open Settings to configure." if locale == "en" else "Mở Cài đặt để thiết lập.",
+                "components": [],
+            },
+            "usage": {"incoming": 0, "outgoing": 0, "total": 0, "missing": 0, "rows": []},
+        }
+
+    def _mock_settings(locale: str) -> dict[str, Any]:
+        return {
+            "migrated_from_legacy": False,
+            "scope": "global",
+            "project": None,
+            "ai": {
+                "base_url": "",
+                "model": "",
+                "mode": "prompt",
+                "reasoning_effort": "medium",
+                "chapter_concurrency": 3,
+                "streaming": False,
+                "input_rate": 0,
+                "output_rate": 0,
+                "has_api_key": False,
+            },
+            "global_ai": {"base_url": "", "model": "", "has_api_key": False},
+            "tts": {
+                "engine": "vieneu",
+                "profiles": {
+                    "vieneu": {"python": "", "model": "", "device": "cpu", "hf_cache": ""},
+                    "omnivoice": {"python": "", "model": "", "device": "cpu", "hf_cache": ""},
+                    "kokoro": {"python": "", "model": "", "device": "cpu", "hf_cache": ""},
+                },
+                "installed": {},
+                "guidance": {"vieneu": "", "kokoro": "", "omnivoice": ""},
+                "install": {"engine": "vieneu", "state": "idle", "needed": False, "available": True, "message": ""},
+                "installs": {},
+            },
+            "ffmpeg": {
+                "state": "verified",
+                "state_label": "Verified" if locale == "en" else "Đã kiểm tra",
+                "detail": "FFmpeg ready" if locale == "en" else "FFmpeg sẵn sàng",
+                "install_command": "winget install Gyan.FFmpeg",
+            },
+            "readiness": _mock_status(locale)["readiness"],
+            "usage": {"incoming": 0, "outgoing": 0, "total": 0, "missing": 0, "rows": []},
+        }
 
     class _StaticQaHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -529,9 +633,17 @@ def test_static_html_browser_qa_both_locales_and_mobile(tmp_path: Path) -> None:
             self.send_header("Content-Security-Policy", _CSP)
             self.send_header("Cache-Control", "no-cache")
 
+        def _send_json(self, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self._send_headers("application/json; charset=utf-8", len(body))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             recorded_requests.append(("GET", path))
+            locale = (self.headers.get("X-Studio-Locale") or "vi").strip().lower()
             if path in {"/", "/index.html"}:
                 html = (WEB_ASSETS_DIR / "index.html").read_text(encoding="utf-8")
                 body = html.replace("{{CSRF_TOKEN}}", "static-qa-token").encode("utf-8")
@@ -541,6 +653,38 @@ def test_static_html_browser_qa_both_locales_and_mobile(tmp_path: Path) -> None:
                 self.wfile.write(body)
                 return
 
+            if path == "/api/status":
+                self._send_json(_mock_status(locale))
+                return
+            if path == "/api/projects":
+                self._send_json({"projects": []})
+                return
+            if path == "/api/settings":
+                self._send_json(_mock_settings(locale))
+                return
+            if path == "/api/tts/voices":
+                self._send_json(
+                    {
+                        "engine": "vieneu",
+                        "tts_ready": True,
+                        "catalog_loaded": True,
+                        "voices": [],
+                        "voice_revision": "qa-v1",
+                    }
+                )
+                return
+            if path == "/api/tts/install":
+                self._send_json(
+                    {
+                        "engine": "vieneu",
+                        "state": "idle",
+                        "needed": False,
+                        "available": True,
+                        "message": "",
+                    }
+                )
+                return
+
             if path.startswith("/assets/"):
                 rel = path[len("/assets/") :]
                 ctype = _STATIC_ASSETS.get(rel)
@@ -548,15 +692,12 @@ def test_static_html_browser_qa_both_locales_and_mobile(tmp_path: Path) -> None:
                     self.send_response(HTTPStatus.NOT_FOUND)
                     self.end_headers()
                     return
-                if rel in stub_js_assets:
-                    payload = b"/* static QA stub */\n"
-                else:
-                    file_path = WEB_ASSETS_DIR / rel
-                    if not file_path.is_file():
-                        self.send_response(HTTPStatus.NOT_FOUND)
-                        self.end_headers()
-                        return
-                    payload = file_path.read_bytes()
+                file_path = WEB_ASSETS_DIR / rel
+                if not file_path.is_file():
+                    self.send_response(HTTPStatus.NOT_FOUND)
+                    self.end_headers()
+                    return
+                payload = file_path.read_bytes()
                 self.send_response(HTTPStatus.OK)
                 self._send_headers(ctype, len(payload))
                 self.end_headers()
@@ -596,7 +737,10 @@ async function run() {{
     async (session) => {{
     // 1) Initial load defaults to VI with zero storage writes and zero CSP/console errors
     await session.navigate(cfg.baseUrl + "/");
-    await session.waitFor(`document.readyState === "complete" && Boolean(window.StudioI18n)`, {{ timeoutMs: 10000 }});
+    await session.waitFor(
+      `document.readyState === "complete" && Boolean(window.StudioI18n) && Boolean(customElements.get("sakuga-tabs")) && Boolean(document.getElementById("phase-strip")?.shadowRoot?.querySelector("button[role=tab]"))`,
+      {{ timeoutMs: 12000 }},
+    );
     const initial = await session.evalJs(`(() => ({{
       lang: document.documentElement.lang,
       pendingClass: document.documentElement.classList.contains("i18n-pending"),
@@ -635,16 +779,18 @@ async function run() {{
     assert.equal(initial.modeOptions[0], "prompt (tương thích rộng)");
     assert.equal(initial.ffmpegCmd, "winget install Gyan.FFmpeg");
 
-    // 2) Reveal dedicated Settings page, install listener, switch native #ui-language-select to EN
-    const switchedEn = await session.evalJs(`(() => {{
-      const events = [];
-      window.addEventListener("studio:localechange", (e) => events.push(e.detail));
+    // 2) Open dedicated Settings page via real UI click, install listener, switch native #ui-language-select to EN
+    await session.evalJs(`(() => {{
+      window.__qaLocaleEvents = [];
+      window.addEventListener("studio:localechange", (e) => window.__qaLocaleEvents.push(e.detail));
+      document.getElementById("open-setup-btn").click();
+      return true;
+    }})()`);
+    await session.waitFor(`document.getElementById("settings-page")?.hidden === false`, {{ timeoutMs: 8000 }});
+
+    const switchedEn = await session.evalJs(`(async () => {{
       const studio = document.getElementById("studio");
-      const mobileTopbar = document.getElementById("mobile-topbar");
       const page = document.getElementById("settings-page");
-      if (studio) studio.hidden = true;
-      if (mobileTopbar) mobileTopbar.hidden = true;
-      page.hidden = false;
       const pageRect = page.getBoundingClientRect();
       const closeBtn = document.getElementById("setup-close-btn");
       const closeRect = closeBtn ? closeBtn.getBoundingClientRect() : null;
@@ -652,6 +798,7 @@ async function run() {{
       const rectBefore = sel.getBoundingClientRect();
       sel.value = "en";
       sel.dispatchEvent(new Event("change", {{ bubbles: true }}));
+      await new Promise((r) => setTimeout(r, 80));
       const rectAfter = sel.getBoundingClientRect();
       const viRe = /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ]/;
       const remainingVi = [];
@@ -665,7 +812,7 @@ async function run() {{
         }}
       }}
       return {{
-        events,
+        events: window.__qaLocaleEvents,
         legacyDialogAbsent: !document.getElementById("setup-dialog"),
         pageNotDialog: Boolean(page && page.tagName !== "DIALOG"),
         pageOutsideStudio: Boolean(page && studio && !studio.contains(page)),
@@ -706,7 +853,7 @@ async function run() {{
     assert.equal(switchedEn.closeVisible, true);
     assert.equal(switchedEn.visible, true);
     assert.equal(switchedEn.lang, "en");
-    assert.equal(switchedEn.title, "StoryAudiobook — Local Studio");
+    assert.equal(switchedEn.title, "Settings — StoryAudiobook");
     assert.equal(switchedEn.stored, "en");
     assert.equal(switchedEn.setupTitle, "Settings & Token usage");
     assert.equal(switchedEn.localeLabel, "Interface language");
@@ -749,28 +896,32 @@ async function run() {{
       assert.ok(mob.rect.left >= 0 && mob.rect.right <= mob.vw + 1, `Phone ${{vp.width}}px select clipped: ${{JSON.stringify(mob.rect)}}`);
     }}
 
-    // 4) Dynamic overwrite protection: app-mutated text/attr must NOT be clobbered on locale switch
-    const dynamicGuard = await session.evalJs(`(() => {{
-      const heading = document.getElementById("voices-heading");
-      const playBtn = document.getElementById("play-pause-btn");
-      heading.textContent = "Voices · Vol 1";
-      playBtn.setAttribute("aria-label", "Pause");
+    // 4) Dynamic overwrite protection: app-mutated [data-i18n] text / [data-i18n-attrs] attr must NOT be clobbered on locale switch
+    const dynamicGuard = await session.evalJs(`(async () => {{
+      const heading = document.getElementById("create-dialog-title");
+      const dropzone = document.getElementById("create-dropzone");
+      heading.textContent = "Custom Dialog · Vol 1";
+      dropzone.setAttribute("aria-label", "Custom Dropzone Label");
       window.StudioI18n.setLocale("vi");
+      await new Promise((r) => setTimeout(r, 80));
       return {{
         headingAfterVi: heading.textContent,
-        playAriaAfterVi: playBtn.getAttribute("aria-label"),
+        dropzoneAriaAfterVi: dropzone.getAttribute("aria-label"),
         setupTitleAfterVi: document.getElementById("setup-title")?.textContent,
       }};
     }})()`);
-    assert.equal(dynamicGuard.headingAfterVi, "Voices · Vol 1");
-    assert.equal(dynamicGuard.playAriaAfterVi, "Pause");
+    assert.equal(dynamicGuard.headingAfterVi, "Custom Dialog · Vol 1");
+    assert.equal(dynamicGuard.dropzoneAriaAfterVi, "Custom Dropzone Label");
     assert.equal(dynamicGuard.setupTitleAfterVi, "Cài đặt & Thống kê token");
 
     // 5) Reload with saved EN renders EN cleanly from first upgrade & clears i18n-pending
     await session.evalJs(`window.StudioI18n.setLocale("en")`);
     await session.setViewport({{ width: 1280, height: 800, deviceScaleFactor: 1, mobile: false }});
     await session.navigate(cfg.baseUrl + "/");
-    await session.waitFor(`document.readyState === "complete" && Boolean(window.StudioI18n)`, {{ timeoutMs: 10000 }});
+    await session.waitFor(
+      `document.readyState === "complete" && Boolean(window.StudioI18n) && Boolean(document.getElementById("phase-strip")?.shadowRoot?.querySelector("button[role=tab]"))`,
+      {{ timeoutMs: 12000 }},
+    );
     const reloadedEn = await session.evalJs(`(() => ({{
       lang: document.documentElement.lang,
       pendingClass: document.documentElement.classList.contains("i18n-pending"),
@@ -789,7 +940,7 @@ async function run() {{
     // 6) Invalid localStorage value reloads cleanly as VI without writing to localStorage
     await session.evalJs(`window.localStorage.setItem("story_audiobook_ui_locale", "invalid-lang")`);
     await session.navigate(cfg.baseUrl + "/");
-    await session.waitFor(`document.readyState === "complete" && Boolean(window.StudioI18n)`, {{ timeoutMs: 10000 }});
+    await session.waitFor(`document.readyState === "complete" && Boolean(window.StudioI18n)`, {{ timeoutMs: 12000 }});
     const invalidReload = await session.evalJs(`(() => ({{
       lang: document.documentElement.lang,
       locale: window.StudioI18n.locale,
@@ -830,6 +981,11 @@ run().catch((err) => {{
         # Ensure zero POSTs were ever issued during locale switching
         posts = [req for req in recorded_requests if req[0] == "POST"]
         assert posts == [], f"Unexpected POST requests during locale QA: {posts}"
+        # Ensure only the single local React bundle JS was fetched (zero legacy controller HTTP requests)
+        js_gets = sorted({path for method, path in recorded_requests if method == "GET" and path.endswith(".js")})
+        assert js_gets == ["/assets/studio-react.js"], (
+            f"Expected only /assets/studio-react.js to be fetched, got: {js_gets}"
+        )
     finally:
         server.shutdown()
         server.server_close()

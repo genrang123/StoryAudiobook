@@ -4011,26 +4011,6 @@ class WebService:
             )
         return expected
 
-    def _expected_chapter_audio_fingerprint(
-        self,
-        project: Project,
-        chapter: Chapter,
-        target_lang: str,
-    ) -> dict[int, str | None] | None:
-        """Compute recipe expectation map for a single chapter (None when TTS config is unavailable)."""
-        snapshot = self._read_tts_catalog_snapshot(target_lang, project=project)
-        return self._compute_expected_audio_fingerprints(project, [chapter], target_lang, snapshot)
-
-    def _read_tts_catalog_hint(
-        self,
-        target_lang: str,
-        *,
-        project: Project | None = None,
-    ) -> tuple[str, bool, set[str]]:
-        """Read-only TTS model identity and cached base voice IDs without spawning TTS subprocesses."""
-        snapshot = self._read_tts_catalog_snapshot(target_lang, project=project)
-        return snapshot.identity, snapshot.catalog_loaded, set(snapshot.base_voice_ids)
-
     @staticmethod
     def _make_audio_revision(
         active_run_number: int,
@@ -4522,7 +4502,6 @@ class WebService:
                         job_active=job_active,
                         active_phase=active_phase,
                         active_run_number=active_run_number,
-                        chat_cfg=chat_cfg,
                         tts_identity=tts_identity,
                         catalog_loaded=catalog_loaded,
                         catalog_base_voice_ids=base_voice_ids,
@@ -5806,7 +5785,6 @@ class WebService:
                 job_active=False,
                 active_phase=None,
                 active_run_number=active_run_number,
-                chat_cfg=cur_cfg,
                 tts_identity=tts_identity,
                 catalog_loaded=catalog_loaded,
                 catalog_base_voice_ids=base_voice_ids,
@@ -8117,26 +8095,6 @@ class WebService:
             finally:
                 if handle is not None:
                     handle.close()
-
-    def resolve_previous_merged_audio(
-        self,
-        project_id: str,
-        *,
-        volume_id: int | None = None,
-        language: str | None = None,
-        download: bool = False,
-        expected_run_number: int | None = None,
-        expected_audio_revision: str | None = None,
-    ) -> tuple[Path, str]:
-        with self.open_previous_merged_audio_stream(
-            project_id,
-            volume_id=volume_id,
-            language=language,
-            download=download,
-            expected_run_number=expected_run_number,
-            expected_audio_revision=expected_audio_revision,
-        ) as stream:
-            return stream.path, stream.download_name
 
     def _resolve_project_audio_folder(
         self,

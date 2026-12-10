@@ -79,8 +79,8 @@ async function run() {
     async (session) => {
       await session.navigate(demoUrl);
       await session.waitFor(
-        `Boolean(window.SakugaFX && window.SakugaFX === window.StoryAudiobookSakugaFX && customElements.get('sakuga-tabs') && document.getElementById('demo-form'))`,
-        { timeoutMs: 10000, label: "gallery bootstrap" },
+        `Boolean(window.SakugaFX && window.SakugaFX === window.StoryAudiobookSakugaFX && customElements.get('sakuga-tabs') && document.getElementById('studio-controls-demo-root') && document.getElementById('demo-form'))`,
+        { timeoutMs: 10000, label: "React gallery bootstrap" },
       );
       await sleep(120);
 
@@ -96,6 +96,7 @@ async function run() {
           .reduce((sum, el) => sum + el.shadowRoot.querySelectorAll('style').length, 0);
         return {
           unified: window.SakugaFX === window.StoryAudiobookSakugaFX,
+          demoRootMounted: Boolean(document.getElementById('studio-controls-demo-root')?.children.length > 0),
           allDefined,
           headStyles: document.querySelectorAll('head style').length,
           shadowStyles,
@@ -106,6 +107,7 @@ async function run() {
         };
       })()`);
       assert.equal(init.unified, true, "window.SakugaFX must strictly equal window.StoryAudiobookSakugaFX");
+      assert.equal(init.demoRootMounted, true, "React demo must mount inside #studio-controls-demo-root");
       assert.equal(init.allDefined, true, "All 9 sakuga-* custom elements must be defined");
       assert.equal(init.headStyles, 0, "Zero inline <style> allowed in <head>");
       assert.equal(init.shadowStyles, 0, "Zero inline <style> allowed in any shadow root");
@@ -197,7 +199,12 @@ async function run() {
         sld.value = '75';
 
         document.querySelector('#f-submit-btn button').click();
-        const submittedText = document.getElementById('form-output').textContent;
+        let submittedText = '';
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          submittedText = (document.getElementById('form-output').textContent || '').trim();
+          if (submittedText.startsWith('{')) break;
+          await new Promise((r) => setTimeout(r, 10));
+        }
         const submitted = JSON.parse(submittedText);
 
         // Reset form and verify defaults restored (yield microtask for CEReactions formResetCallback)

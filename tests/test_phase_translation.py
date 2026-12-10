@@ -7,7 +7,6 @@ import hashlib
 from http.client import HTTPConnection
 import json
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -23,6 +22,7 @@ from story_audiobook.projects.registry import register_character
 from story_audiobook.projects.store import AnalysisSpan, Project
 from story_audiobook.web import WebServer, WebService, create_server
 
+from _studio_browser_harness import run_studio_browser_unit
 from _web_e2e_support import (
     require_browser_prereqs,
     running_web_server,
@@ -228,17 +228,22 @@ def test_phase_translation_asset_and_html_script_order(tmp_path: Path) -> None:
     server = create_server(library_dir=lib_dir, port=0, service=svc)
     _start_server(server)
     try:
-        st_js, headers_js, body_js = _http(server, "GET", "/assets/phase-translation.js")
+        st_js, headers_js, body_js = _http(server, "GET", "/assets/studio-react.js")
         assert st_js == 200
         assert "javascript" in headers_js["content-type"]
+        assert b"translation-compare" in body_js
         assert b"StoryPhaseTranslation" in body_js
+
+        for retired in ("/assets/phase-translation.js", "/assets/reader.js"):
+            st_ret, _, _ = _http(server, "GET", retired)
+            assert st_ret == 404, f"Expected 404 for retired standalone script {retired}"
 
         st_html, _, body_html = _http(server, "GET", "/")
         assert st_html == 200
         html = body_html.decode("utf-8")
-        pt_idx = html.index('<script src="/assets/phase-translation.js" defer></script>')
-        reader_idx = html.index('<script src="/assets/reader.js" defer></script>')
-        assert pt_idx < reader_idx
+        assert '<script src="/assets/studio-react.js"></script>' in html
+        assert "/assets/phase-translation.js" not in html
+        assert "/assets/reader.js" not in html
     finally:
         server.shutdown()
         server.server_close()
@@ -554,98 +559,13 @@ def test_translation_compare_legacy_v7_and_v11_zero_mutation(
     assert not Path(str(db_path) + "-shm").exists()
 
 
-def test_phase_translation_js_behavior_via_node() -> None:
-    node_bin = shutil.which("node")
-    if node_bin is None:
-        pytest.skip("node not installed")
-
-    js_path = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "story_audiobook"
-        / "web"
-        / "assets"
-        / "phase-translation.js"
-    )
-    harness = r"""
-const fs = require("fs");
-const assert = require("assert");
-
-class FakeElement {
-  constructor(tag, id = "") {
-    this.tagName = tag.toUpperCase();
-    this.id = id;
-    this.hidden = false;
-    this.disabled = false;
-    this.children = [];
-    this.attributes = {};
-    this.dataset = {};
-    this.listeners = {};
-    this._textContent = "";
-    this.className = "";
-    this.scrollTop = 0;
-    this.parentNode = null;
-  }
-  get textContent() {
-    if (this.children.length === 0) return this._textContent;
-    return this._textContent + this.children.map((c) => c.textContent).join("");
-  }
-  set textContent(val) {
-    this._textContent = String(val ?? "");
-    this.children = [];
-  }
-  appendChild(child) {
-    if (child && child.tagName === "#FRAGMENT") {
-      for (const c of child.children) {
-        c.parentNode = this;
-        this.children.push(c);
-      }
-      child.children = [];
-      return child;
-    }
-    child.parentNode = this;
-    this.children.push(child);
-    return child;
-  }
-  setAttribute(k, v) { this.attributes[k] = String(v); }
-  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; }
-  removeAttribute(k) { delete this.attributes[k]; }
-  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
-  click() { for (const fn of (this.listeners.click || [])) fn({ target: this }); }
-  closest(sel) {
-    let cur = this;
-    while (cur) {
-      if (sel === "#reader-scroll" && cur.id === "reader-scroll") return cur;
-      cur = cur.parentNode;
-    }
-    return null;
-  }
-  findAll(pred, acc = []) {
-    for (const c of this.children) {
-      if (pred(c)) acc.push(c);
-      c.findAll(pred, acc);
-    }
-    return acc;
-  }
-}
-
-const scroller = new FakeElement("section", "reader-scroll");
-const host = new FakeElement("section", "phase-translation-view");
-host.hidden = true;
-scroller.appendChild(host);
-
-global.window = {};
-global.document = {
-  createElement: (tag) => new FakeElement(tag),
-  createDocumentFragment: () => new FakeElement("#FRAGMENT"),
-  getElementById: (id) => (id === "phase-translation-view" ? host : null),
-};
-
-const code = fs.readFileSync(process.argv[1], "utf8");
-new Function(code)();
-
-const api = global.window.StoryPhaseTranslation;
-assert.ok(api && typeof api.sync === "function", "StoryPhaseTranslation.sync must be exposed");
+def test_phase_translation_js_behavior_via_node(tmp_path: Path) -> None:
+    test_js = r"""
+const { assert, flush, byId } = window.__studioTest;
+const fixture = window.__studioFixture.mountFeatureFixture({ features: ["translation"] });
+const host = byId("phase-translation-view");
+const api = fixture.services.translation;
+assert.ok(api && typeof api.sync === "function", "createTranslationFeature().sync must be exposed");
 
 function makeDetail(id, runNum = 1, rev = "scope-1") {
   return {
@@ -672,251 +592,256 @@ function makeChapter(id, extra = {}) {
   }, extra);
 }
 
-(async () => {
-  // 1) Inactive sync makes 0 requests and hides host
-  let calls = [];
-  await api.sync({
-    host,
-    active: false,
-    detail: makeDetail("p1"),
-    chapter: makeChapter(1),
-    apiRequest: async (url) => { calls.push(url); return {}; },
-  });
-  assert.strictEqual(calls.length, 0);
-  assert.strictEqual(host.hidden, true);
+// 1) Inactive sync makes 0 requests and hides host
+const calls = [];
+await api.sync({
+  host,
+  active: false,
+  detail: makeDetail("p1"),
+  chapter: makeChapter(1),
+  apiRequest: async (url) => { calls.push(url); return {}; },
+});
+assert.strictEqual(calls.length, 0);
+assert.strictEqual(host.hidden, true);
 
-  // 2) Active sync renders partial + stale + pending without substituting source into translation
-  const partialResp = {
-    project_id: "p1",
+// 2) Active sync renders partial + stale + pending without substituting source into translation
+const partialResp = {
+  project_id: "p1",
+  active_run_number: 1,
+  chapter_id: 2,
+  chapter_title: "Chương 2",
+  volume_id: 1,
+  included: true,
+  source_language: "ja",
+  source_language_label: "Tiếng Nhật",
+  target_language: "vi",
+  target_language_label: "Tiếng Việt",
+  reader_revision: "rev-ch2",
+  source_mode: "spans",
+  analyzed: true,
+  analysis_complete: true,
+  translation_state: "partial",
+  translated_count: 1,
+  stale_count: 1,
+  pending_count: 2,
+  total_count: 3,
+  offset: 0,
+  limit: 40,
+  has_more: false,
+  rows: [
+    { ordinal: 0, span_id: 10, row_key: "span:10", speaker_label: "Alice", source_text: "おはようございます。", translated_text: "Chào buổi sáng.", translation_status: "translated", stale: false },
+    { ordinal: 1, span_id: 11, row_key: "span:11", speaker_label: "Người kể chuyện", source_text: "雨が降った。", translated_text: null, translation_status: "stale", stale: true },
+    { ordinal: 2, span_id: 12, row_key: "span:12", speaker_label: "Bob", source_text: "行きましょう。", translated_text: null, translation_status: "pending", stale: false },
+  ],
+};
+await api.sync({
+  host,
+  active: true,
+  detail: makeDetail("p1"),
+  chapter: makeChapter(2, { translation_state: "partial", translated_count: 1, total_span_count: 3 }),
+  apiRequest: async (url) => { calls.push(url); return partialResp; },
+});
+await flush();
+assert.strictEqual(host.hidden, false);
+const rows = Array.from(host.querySelectorAll(".pt-row"));
+assert.strictEqual(rows.length, 3);
+const srcEls = Array.from(host.querySelectorAll(".pt-source"));
+assert.strictEqual(srcEls[0].getAttribute("lang"), "ja");
+const trCells = Array.from(host.querySelectorAll(".pt-cell-translation"));
+assert.ok(trCells[0].textContent.includes("Chào buổi sáng."));
+assert.ok(!trCells[1].textContent.includes("雨が降った。"), "Stale row must never show source text in translation column");
+assert.ok(trCells[1].textContent.includes("Chờ dịch lại"));
+assert.ok(!trCells[2].textContent.includes("行きましょう。"), "Pending row must never substitute source as translation");
+assert.ok(trCells[2].textContent.includes("Chờ dịch"));
+
+// 3) Rapid chapter switch: slow Ch 1 aborted/ignored when Ch 3 completes first
+let resolveSlow;
+let slowAborted = false;
+const slowPromise = api.sync({
+  host,
+  active: true,
+  detail: makeDetail("p1"),
+  chapter: makeChapter(1),
+  apiRequest: (url, { signal }) => new Promise((resolve, reject) => {
+    if (signal) signal.addEventListener("abort", () => { slowAborted = true; const e = new Error("aborted"); e.name = "AbortError"; reject(e); });
+    resolveSlow = () => resolve({
+      ...partialResp,
+      chapter_id: 1,
+      total_count: 1,
+      rows: [{ ordinal: 0, span_id: 1, row_key: "span:1", speaker_label: "Old", source_text: "STALE_CH1", translated_text: "STALE_TR1", translation_status: "translated", stale: false }],
+    });
+  }),
+});
+await api.sync({
+  host,
+  active: true,
+  detail: makeDetail("p1"),
+  chapter: makeChapter(3),
+  apiRequest: async () => ({
+    ...partialResp,
+    chapter_id: 3,
+    source_language: "",
+    source_language_label: "",
+    total_count: 1,
+    translated_count: 0,
+    stale_count: 0,
+    pending_count: 1,
+    source_mode: "raw_source",
+    analyzed: false,
+    translation_state: "none",
+    rows: [{ ordinal: 0, span_id: null, row_key: "source:0", speaker_label: "", source_text: "FRESH_CH3_RAW", translated_text: null, translation_status: "pending", stale: false }],
+  }),
+});
+if (resolveSlow) resolveSlow();
+await slowPromise;
+await flush();
+assert.strictEqual(slowAborted, true, "Previous chapter fetch should be aborted on rapid switch");
+assert.ok(host.textContent.includes("FRESH_CH3_RAW"));
+assert.ok(!host.textContent.includes("STALE_CH1"), "Stale Ch 1 text must never overwrite Ch 3");
+const unknownLangSrc = host.querySelector(".pt-source");
+assert.strictEqual(unknownLangSrc.getAttribute("lang"), "", "Unknown source language must set lang=''");
+
+// 4) Long chapter pagination (105 rows -> <= 40 rows mounted) + 409 stale_revision auto-reload (keeping expected_run_number!)
+const pageRequests = [];
+let revVersion = 1;
+const pagedApi = async (url) => {
+  pageRequests.push(url);
+  const u = new URL("http://127.0.0.1" + url);
+  assert.strictEqual(u.searchParams.get("expected_run_number"), "1", "expected_run_number must always be pinned");
+  const offset = Number(u.searchParams.get("offset") || 0);
+  const limit = Number(u.searchParams.get("limit") || 40);
+  const reqRev = u.searchParams.get("reader_revision") || "";
+  if (offset === 40 && reqRev === "rev-v1") {
+    revVersion = 2;
+    const err = new Error("stale");
+    err.status = 409;
+    err.code = "stale_revision";
+    throw err;
+  }
+  const count = Math.min(limit, 105 - offset);
+  const pageRows = Array.from({ length: count }, (_, i) => ({
+    ordinal: offset + i,
+    span_id: 1000 + offset + i,
+    row_key: `span:${1000 + offset + i}`,
+    speaker_label: "Người kể chuyện",
+    source_text: `Long src ${offset + i + 1}`,
+    translated_text: `Long vi v${revVersion} ${offset + i + 1}`,
+    translation_status: "translated",
+    stale: false,
+  }));
+  return {
+    project_id: "p2",
     active_run_number: 1,
-    chapter_id: 2,
-    chapter_title: "Chương 2",
+    chapter_id: 9,
+    chapter_title: "Long Ch 9",
     volume_id: 1,
     included: true,
-    source_language: "ja",
-    source_language_label: "Tiếng Nhật",
+    source_language: "en",
+    source_language_label: "Tiếng Anh",
     target_language: "vi",
     target_language_label: "Tiếng Việt",
-    reader_revision: "rev-ch2",
+    reader_revision: `rev-v${revVersion}`,
     source_mode: "spans",
     analyzed: true,
     analysis_complete: true,
-    translation_state: "partial",
-    translated_count: 1,
-    stale_count: 1,
-    pending_count: 2,
-    total_count: 3,
-    offset: 0,
-    limit: 40,
-    has_more: false,
-    rows: [
-      { ordinal: 0, span_id: 10, row_key: "span:10", speaker_label: "Alice", source_text: "おはようございます。", translated_text: "Chào buổi sáng.", translation_status: "translated", stale: false },
-      { ordinal: 1, span_id: 11, row_key: "span:11", speaker_label: "Người kể chuyện", source_text: "雨が降った。", translated_text: null, translation_status: "stale", stale: true },
-      { ordinal: 2, span_id: 12, row_key: "span:12", speaker_label: "Bob", source_text: "行きましょう。", translated_text: null, translation_status: "pending", stale: false },
-    ],
+    translation_state: "complete",
+    translated_count: 105,
+    stale_count: 0,
+    pending_count: 0,
+    total_count: 105,
+    offset,
+    limit,
+    has_more: offset + count < 105,
+    rows: pageRows,
   };
-  await api.sync({
-    host,
-    active: true,
-    detail: makeDetail("p1"),
-    chapter: makeChapter(2, { translation_state: "partial", translated_count: 1, total_span_count: 3 }),
-    apiRequest: async (url) => { calls.push(url); return partialResp; },
-  });
-  assert.strictEqual(host.hidden, false);
-  const rows = host.findAll((el) => el.className.includes("pt-row "));
-  assert.strictEqual(rows.length, 3);
-  const srcEls = host.findAll((el) => el.className.includes("pt-source"));
-  assert.strictEqual(srcEls[0].getAttribute("lang"), "ja");
-  const trCells = host.findAll((el) => el.className.includes("pt-cell-translation"));
-  assert.ok(trCells[0].textContent.includes("Chào buổi sáng."));
-  assert.ok(!trCells[1].textContent.includes("雨が降った。"), "Stale row must never show source text in translation column");
-  assert.ok(trCells[1].textContent.includes("Chờ dịch lại"));
-  assert.ok(!trCells[2].textContent.includes("行きましょう。"), "Pending row must never substitute source as translation");
-  assert.ok(trCells[2].textContent.includes("Chờ dịch"));
+};
+await api.sync({
+  host,
+  active: true,
+  detail: makeDetail("p2"),
+  chapter: makeChapter(9, { translated_count: 105, total_span_count: 105 }),
+  apiRequest: pagedApi,
+});
+await flush();
+assert.strictEqual(host.querySelectorAll(".pt-row").length, 40);
+// Click Next -> triggers 409 stale_revision on rev-v1 -> auto reloads cleanly from offset=0 with rev-v2
+const nextBtn1 = host.querySelector('[data-pt-action="next"]');
+assert.ok(nextBtn1 && !nextBtn1.disabled);
+nextBtn1.click();
+await flush(10);
+assert.ok(host.textContent.includes("Nội dung chương vừa cập nhật."));
+assert.ok(host.textContent.includes("Long vi v2 1"));
+// Click Next again -> advances to page 2 with rev-v2 and still bounds mounted DOM to 40 rows
+const nextBtn2 = host.querySelector('[data-pt-action="next"]');
+nextBtn2.click();
+await flush(10);
+assert.strictEqual(host.querySelectorAll(".pt-row").length, 40);
+assert.ok(host.textContent.includes("Long vi v2 41"));
+assert.ok(!host.textContent.includes("Long vi v2 1 "));
 
-  // 3) Rapid chapter switch: slow Ch 1 aborted/ignored when Ch 3 completes first
-  let resolveSlow;
-  let slowAborted = false;
-  const slowPromise = api.sync({
-    host,
-    active: true,
-    detail: makeDetail("p1"),
-    chapter: makeChapter(1),
-    apiRequest: (url, { signal }) => new Promise((resolve, reject) => {
-      if (signal) signal.addEventListener("abort", () => { slowAborted = true; const e = new Error("aborted"); e.name = "AbortError"; reject(e); });
-      resolveSlow = () => resolve({
-        ...partialResp,
-        chapter_id: 1,
-        total_count: 1,
-        rows: [{ ordinal: 0, span_id: 1, row_key: "span:1", speaker_label: "Old", source_text: "STALE_CH1", translated_text: "STALE_TR1", translation_status: "translated", stale: false }],
-      });
-    }),
-  });
-  await api.sync({
-    host,
-    active: true,
-    detail: makeDetail("p1"),
-    chapter: makeChapter(3),
-    apiRequest: async () => ({
-      ...partialResp,
-      chapter_id: 3,
-      source_language: "",
-      source_language_label: "",
-      total_count: 1,
-      translated_count: 0,
-      stale_count: 0,
-      pending_count: 1,
-      source_mode: "raw_source",
-      analyzed: false,
-      translation_state: "none",
-      rows: [{ ordinal: 0, span_id: null, row_key: "source:0", speaker_label: "", source_text: "FRESH_CH3_RAW", translated_text: null, translation_status: "pending", stale: false }],
-    }),
-  });
-  if (resolveSlow) resolveSlow();
-  await slowPromise;
-  assert.strictEqual(slowAborted, true, "Previous chapter fetch should be aborted on rapid switch");
-  assert.ok(host.textContent.includes("FRESH_CH3_RAW"));
-  assert.ok(!host.textContent.includes("STALE_CH1"), "Stale Ch 1 text must never overwrite Ch 3");
-  const unknownLangSrc = host.findAll((el) => el.className.includes("pt-source"))[0];
-  assert.strictEqual(unknownLangSrc.getAttribute("lang"), "", "Unknown source language must set lang=''");
+// 5) 409 stale_run NEVER bypasses expected_run_number and renders refresh guidance without bypass retry button
+await api.sync({
+  host,
+  active: true,
+  detail: makeDetail("p-stale", 1),
+  chapter: makeChapter(4),
+  apiRequest: async (url) => {
+    assert.ok(url.includes("expected_run_number=1"));
+    const err = new Error("stale run");
+    err.status = 409;
+    err.code = "stale_run";
+    throw err;
+  },
+});
+await flush();
+assert.strictEqual(host.querySelectorAll(".pt-row").length, 0);
+assert.ok(host.textContent.includes("Làm mới"));
+assert.strictEqual(host.querySelectorAll("button").length, 0, "stale_run must not offer a bypass retry button");
 
-  // 4) Long chapter pagination (105 rows -> <= 40 rows mounted) + 409 stale_revision auto-reload (keeping expected_run_number!)
-  let pageRequests = [];
-  let revVersion = 1;
-  const pagedApi = async (url) => {
-    pageRequests.push(url);
-    const u = new URL("http://127.0.0.1" + url);
-    assert.strictEqual(u.searchParams.get("expected_run_number"), "1", "expected_run_number must always be pinned");
-    const offset = Number(u.searchParams.get("offset") || 0);
-    const limit = Number(u.searchParams.get("limit") || 40);
-    const reqRev = u.searchParams.get("reader_revision") || "";
-    if (offset === 40 && reqRev === "rev-v1") {
-      revVersion = 2;
-      const err = new Error("stale");
-      err.status = 409;
-      err.code = "stale_revision";
+// 6) Transient error renders retry button pinned to same expected_run_number
+let failOnce = true;
+await api.sync({
+  host,
+  active: true,
+  detail: makeDetail("p3", 2),
+  chapter: makeChapter(5),
+  apiRequest: async (url) => {
+    assert.ok(url.includes("expected_run_number=2"), "Retry must keep expected_run_number pinned");
+    if (failOnce) {
+      failOnce = false;
+      const err = new Error("Mạng tạm gián đoạn");
+      err.status = 500;
+      err.code = "internal_error";
       throw err;
     }
-    const count = Math.min(limit, 105 - offset);
-    const pageRows = Array.from({ length: count }, (_, i) => ({
-      ordinal: offset + i,
-      span_id: 1000 + offset + i,
-      row_key: `span:${1000 + offset + i}`,
-      speaker_label: "Người kể chuyện",
-      source_text: `Long src ${offset + i + 1}`,
-      translated_text: `Long vi v${revVersion} ${offset + i + 1}`,
-      translation_status: "translated",
-      stale: false,
-    }));
-    return {
-      project_id: "p2",
-      active_run_number: 1,
-      chapter_id: 9,
-      chapter_title: "Long Ch 9",
-      volume_id: 1,
-      included: true,
-      source_language: "en",
-      source_language_label: "Tiếng Anh",
-      target_language: "vi",
-      target_language_label: "Tiếng Việt",
-      reader_revision: `rev-v${revVersion}`,
-      source_mode: "spans",
-      analyzed: true,
-      analysis_complete: true,
-      translation_state: "complete",
-      translated_count: 105,
-      stale_count: 0,
-      pending_count: 0,
-      total_count: 105,
-      offset,
-      limit,
-      has_more: offset + count < 105,
-      rows: pageRows,
-    };
-  };
-  await api.sync({
-    host,
-    active: true,
-    detail: makeDetail("p2"),
-    chapter: makeChapter(9, { translated_count: 105, total_span_count: 105 }),
-    apiRequest: pagedApi,
-  });
-  assert.strictEqual(host.findAll((el) => el.className.includes("pt-row ")).length, 40);
-  // Click Next -> triggers 409 stale_revision on rev-v1 -> auto reloads cleanly from offset=0 with rev-v2
-  const nextBtn1 = host.findAll((el) => el.dataset && el.dataset.ptAction === "next")[0];
-  assert.ok(nextBtn1 && !nextBtn1.disabled);
-  nextBtn1.click();
-  await new Promise((r) => setTimeout(r, 20));
-  assert.ok(host.textContent.includes("Nội dung chương vừa cập nhật."));
-  assert.ok(host.textContent.includes("Long vi v2 1"));
-  // Click Next again -> advances to page 2 with rev-v2 and still bounds mounted DOM to 40 rows
-  const nextBtn2 = host.findAll((el) => el.dataset && el.dataset.ptAction === "next")[0];
-  nextBtn2.click();
-  await new Promise((r) => setTimeout(r, 20));
-  assert.strictEqual(host.findAll((el) => el.className.includes("pt-row ")).length, 40);
-  assert.ok(host.textContent.includes("Long vi v2 41"));
-  assert.ok(!host.textContent.includes("Long vi v2 1 "));
-
-  // 5) 409 stale_run NEVER bypasses expected_run_number and renders refresh guidance without bypass retry button
-  await api.sync({
-    host,
-    active: true,
-    detail: makeDetail("p-stale", 1),
-    chapter: makeChapter(4),
-    apiRequest: async (url) => {
-      assert.ok(url.includes("expected_run_number=1"));
-      const err = new Error("stale run");
-      err.status = 409;
-      err.code = "stale_run";
-      throw err;
-    },
-  });
-  assert.strictEqual(host.findAll((el) => el.className.includes("pt-row ")).length, 0);
-  assert.ok(host.textContent.includes("Làm mới"));
-  assert.strictEqual(host.findAll((el) => el.tagName === "BUTTON").length, 0, "stale_run must not offer a bypass retry button");
-
-  // 6) Transient error renders retry button pinned to same expected_run_number
-  let failOnce = true;
-  await api.sync({
-    host,
-    active: true,
-    detail: makeDetail("p3", 2),
-    chapter: makeChapter(5),
-    apiRequest: async (url) => {
-      assert.ok(url.includes("expected_run_number=2"), "Retry must keep expected_run_number pinned");
-      if (failOnce) {
-        failOnce = false;
-        const err = new Error("Mạng tạm gián đoạn");
-        err.status = 500;
-        err.code = "internal_error";
-        throw err;
-      }
-      return { ...partialResp, project_id: "p3", active_run_number: 2, chapter_id: 5 };
-    },
-  });
-  assert.strictEqual(host.findAll((el) => el.className.includes("pt-row ")).length, 0);
-  assert.ok(host.textContent.includes("Mạng tạm gián đoạn"));
-  const retryBtn = host.findAll((el) => el.className === "pt-btn")[0];
-  assert.ok(retryBtn);
-  retryBtn.click();
-  await new Promise((r) => setTimeout(r, 20));
-  assert.strictEqual(host.findAll((el) => el.className.includes("pt-row ")).length, 3);
-
-  console.log("PHASE_TRANSLATION_NODE_OK");
-})().catch((err) => {
-  console.error(err);
-  process.exit(1);
+    return { ...partialResp, project_id: "p3", active_run_number: 2, chapter_id: 5 };
+  },
 });
+await flush();
+assert.strictEqual(host.querySelectorAll(".pt-row").length, 0);
+assert.ok(host.textContent.includes("Mạng tạm gián đoạn"));
+const retryBtn = host.querySelector("button.pt-btn");
+assert.ok(retryBtn);
+retryBtn.click();
+await flush(10);
+assert.strictEqual(host.querySelectorAll(".pt-row").length, 3);
 """
-    res = subprocess.run(
-        [node_bin, "-e", harness, str(js_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=20,
+    run_studio_browser_unit(
+        session_label="phase-translation-unit",
+        tmp_path=tmp_path,
+        cases=[
+            {
+                "name": "phase-translation-behavior",
+                "bodyMode": "custom",
+                "bodyHtml": (
+                    '<section id="reader-scroll">'
+                    '<section id="phase-translation-view" hidden></section>'
+                    "</section>"
+                ),
+                "testJs": test_js,
+            }
+        ],
     )
-    assert res.returncode == 0, f"Node harness failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
-    assert "PHASE_TRANSLATION_NODE_OK" in res.stdout
 
 
 def test_phase_translation_real_browser_desktop_and_390px_layout(tmp_path: Path) -> None:
@@ -1016,7 +941,7 @@ await withBrowserSession(
   async (session) => {{
     await session.navigate(cfg.baseUrl);
     await session.waitFor(
-      `document.readyState === "complete" && Boolean(window.StoryPhaseTranslation) && document.querySelectorAll("#chapter-list .chapter-item").length >= 6`,
+      `document.readyState === "complete" && document.querySelectorAll("#chapter-list .chapter-item").length >= 6 && Boolean(document.getElementById("phase-strip")?.shadowRoot?.querySelector('[role="tab"][data-value="translate"]'))`,
       {{ timeoutMs: 10000, label: "studio loaded with bilingual project" }},
     );
 

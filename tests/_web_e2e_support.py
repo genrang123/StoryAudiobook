@@ -18,7 +18,7 @@ import pytest
 from story_audiobook.web import WebServer
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-WEB_ASSETS_DIR = REPO_ROOT / "src" / "story_audiobook" / "web" / "assets"
+WEB_ASSETS_DIR = REPO_ROOT / "src" / "story_audiobook" / "web" / "static"
 E2E_SCRIPTS_DIR = REPO_ROOT / "tests" / "e2e"
 MIN_NODE_MAJOR = 22
 

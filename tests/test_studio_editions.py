@@ -43,7 +43,6 @@ from story_audiobook.speech.local_tts import TtsConfig, Voice, model_identity, s
 from story_audiobook.web import WebServer, WebService, create_server
 from story_audiobook.web import service as web_service_mod
 from story_audiobook.web.i18n import t, tts_engine_guidance
-from story_audiobook.web.settings import TTS_ENGINE_GUIDANCE
 
 
 class _FakeMachine:
@@ -1536,8 +1535,9 @@ def test_espeak_engine_edition_support_and_resolution(tmp_path: Path) -> None:
     assert svc.resolve_edition_tts("vi")[0] == "vieneu"
 
     # Settings guidance and validation messages cover both added offline engines.
-    assert "eSpeak NG" in TTS_ENGINE_GUIDANCE["espeak"]
-    assert "Supertonic 3" in TTS_ENGINE_GUIDANCE["supertonic"]
+    settings_guide = svc.get_settings()["tts"]["guidance"]
+    assert "eSpeak NG" in settings_guide["espeak"]
+    assert "Supertonic 3" in settings_guide["supertonic"]
     vi_guide = tts_engine_guidance(locale="vi")
     en_guide = tts_engine_guidance(locale="en")
     assert "eSpeak NG" in vi_guide["espeak"]

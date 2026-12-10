@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 import shutil
 import sqlite3
 import uuid
@@ -15,11 +14,9 @@ if TYPE_CHECKING:
     from .store import Project
 
 __all__ = ['Run', 'list_runs', 'select_run', 'set_main', 'new_run', 'delete_run',
-           'is_internal_run_dir', 'safe_database_path', 'run_paths',
+           'safe_database_path', 'run_paths',
            'read_project_metadata', 'set_project_metadata',
            '_open_catalog', '_active_paths', '_paths']
-
-_STAGING_DIR_RE = re.compile(r'^\.creating-[0-9a-f]{32}$')
 
 
 @dataclass(frozen=True)
@@ -63,18 +60,6 @@ def _paths(root: Path, number: int) -> tuple[Path, Path]:
 def run_paths(root: Path, number: int) -> tuple[Path, Path]:
     """Return validated (database_path, output_dir) for a run number."""
     return _paths(root, number)
-
-
-def is_internal_run_dir(root: Path, folder: Path) -> bool:
-    """Return True if folder is a project run or interrupted-creation directory managed by .project-runs."""
-    runs_dir = root / '.project-runs'
-    if folder.parent != runs_dir or not (runs_dir / 'catalog.sqlite3').is_file():
-        return False
-    name = folder.name
-    if name.startswith('run-'):
-        suffix = name[4:]
-        return len(suffix) >= 6 and suffix.isascii() and suffix.isdigit() and int(suffix) >= 2
-    return _STAGING_DIR_RE.fullmatch(name) is not None
 
 
 def _open_catalog(root: Path) -> sqlite3.Connection:

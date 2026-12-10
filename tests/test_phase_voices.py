@@ -16,8 +16,6 @@ import threading
 import wave
 from typing import Any
 
-import pytest
-
 from story_audiobook.pipeline.workflow import TARGET
 from story_audiobook.projects import project_runs
 from story_audiobook.projects.importers import DraftChapter
@@ -39,9 +37,9 @@ from story_audiobook.web.studio import (
     VOICE_PREVIEW_SAMPLE_TEXT,
     WebStudioController,
 )
+from _studio_browser_harness import run_studio_browser_unit
 from _web_e2e_support import (
     E2E_SCRIPTS_DIR,
-    find_node_binary,
     require_browser_prereqs,
     run_node_cdp_script,
     running_web_server,
@@ -1201,206 +1199,9 @@ await withBrowserSession(
 
 
 def test_phase3_edit_focus_returns_to_phase3_role_and_updates_via_sync_phase_workspaces(tmp_path: Path) -> None:
-    import subprocess
-
-    node_bin, _ = find_node_binary()
-    if node_bin is None:
-        pytest.skip("Node.js not found")
-
-    assets_dir = Path(__file__).resolve().parent.parent / "src" / "story_audiobook" / "web" / "assets"
-    phase_voices_js = (assets_dir / "phase-voices.js").read_text(encoding="utf-8")
-    app_js = (assets_dir / "app.js").read_text(encoding="utf-8")
-
-    # Use the real app.js directly (with its real syncPhaseWorkspaces) and count calls.
-    assert "function syncPhaseWorkspaces(" in app_js
-    instrumented_app_js = app_js.replace(
-        "  function syncPhaseWorkspaces(detailArg, chapterArg) {",
-        "  function syncPhaseWorkspaces(detailArg, chapterArg) {\n    window.__syncPhaseWorkspacesCalls = (window.__syncPhaseWorkspacesCalls || 0) + 1;",
-        1,
-    )
-
-    harness = tmp_path / "phase3_focus_harness.mjs"
-    harness.write_text(
-        r"""
-import assert from "node:assert/strict";
-import fs from "node:fs";
-import vm from "node:vm";
-
-class FakeClassList {
-  constructor() { this.set = new Set(); }
-  add(...names) { for (const n of names) this.set.add(n); }
-  remove(...names) { for (const n of names) this.set.delete(n); }
-  toggle(name, force) {
-    if (force === undefined) {
-      if (this.set.has(name)) { this.set.delete(name); return false; }
-      this.set.add(name); return true;
-    }
-    if (force) this.set.add(name); else this.set.delete(name);
-    return Boolean(force);
-  }
-  contains(name) { return this.set.has(name); }
-}
-
-let activeElement = null;
-const byId = new Map();
-
-class FakeEl {
-  constructor(tag) {
-    this.tagName = String(tag).toUpperCase();
-    this.id = "";
-    this.className = "";
-    this.classList = new FakeClassList();
-    this.dataset = {};
-    this.attributes = new Map();
-    this.children = [];
-    this.parentNode = null;
-    this.hidden = false;
-    this.disabled = false;
-    this.open = false;
-    this.checked = false;
-    this.value = "";
-    this._text = "";
-    this.listeners = new Map();
-    this.style = {};
-    this.paused = true;
-    this.isConnected = true;
-  }
-  get textContent() {
-    if (this.children.length === 0) return this._text;
-    return this._text + this.children.map((c) => c.textContent).join("");
-  }
-  set textContent(v) {
-    for (const c of this.children) { c.parentNode = null; c.isConnected = false; }
-    this.children = [];
-    this._text = String(v ?? "");
-  }
-  setAttribute(k, v) {
-    const s = String(v);
-    this.attributes.set(k, s);
-    if (k === "id") { this.id = s; byId.set(s, this); }
-    if (k === "class") this.className = s;
-  }
-  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
-  hasAttribute(k) { return this.attributes.has(k); }
-  removeAttribute(k) { this.attributes.delete(k); }
-  toggleAttribute(k, f) { if (f) this.setAttribute(k, ""); else this.removeAttribute(k); }
-  appendChild(child) {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    child.isConnected = true;
-    this.children.push(child);
-    return child;
-  }
-  insertBefore(child, ref) {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this;
-    child.isConnected = true;
-    const idx = ref ? this.children.indexOf(ref) : -1;
-    if (idx >= 0) this.children.splice(idx, 0, child);
-    else this.children.push(child);
-    return child;
-  }
-  removeChild(child) {
-    const idx = this.children.indexOf(child);
-    if (idx >= 0) {
-      this.children.splice(idx, 1);
-      child.parentNode = null;
-      child.isConnected = false;
-    }
-    return child;
-  }
-  contains(node) {
-    if (node === this) return true;
-    for (const c of this.children) {
-      if (c.contains(node)) return true;
-    }
-    return false;
-  }
-  addEventListener(type, fn) {
-    if (!this.listeners.has(type)) this.listeners.set(type, []);
-    this.listeners.get(type).push(fn);
-  }
-  dispatch(type, evt = {}) {
-    for (const fn of (this.listeners.get(type) || [])) fn(evt);
-  }
-  click() { this.dispatch("click", { preventDefault() {} }); }
-  focus() { activeElement = this; }
-  showModal() { this.open = true; }
-  close() { this.open = false; this.dispatch("close", {}); }
-  pause() { this.paused = true; }
-  load() {}
-  querySelectorAll(sel) {
-    const out = [];
-    const walk = (n) => {
-      for (const c of n.children) {
-        if (matches(c, sel)) out.push(c);
-        walk(c);
-      }
-    };
-    walk(this);
-    return out;
-  }
-  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-  closest(sel) {
-    const parts = String(sel || "").trim().split(/\s+/).filter(Boolean);
-    if (parts.length === 0) return null;
-    let cur = this;
-    while (cur) {
-      if (matches(cur, parts[parts.length - 1])) {
-        if (parts.length === 1) return cur;
-        let idx = parts.length - 2;
-        let anc = cur.parentNode;
-        while (anc && idx >= 0) {
-          if (matches(anc, parts[idx])) idx -= 1;
-          anc = anc.parentNode;
-        }
-        if (idx < 0) return cur;
-      }
-      cur = cur.parentNode;
-    }
-    return null;
-  }
-}
-
-function matches(el, sel) {
-  if (sel.startsWith("#")) return el.id === sel.slice(1);
-  if (sel.startsWith(".")) {
-    const cls = sel.slice(1);
-    return el.className.split(/\s+/).includes(cls) || el.classList.contains(cls);
-  }
-  return el.tagName === sel.toUpperCase();
-}
-
-const body = new FakeEl("body");
-for (const id of [
-  "toast-banner", "project-list", "voice-list", "voices-empty", "voices-heading",
-  "phase-strip-row", "phase-strip", "phase-panels", "phase-voices-view", "phase-translation-view",
-  "reader-scroll", "voice-dialog", "voice-dialog-form", "voice-dialog-title",
-  "voice-dialog-role-info", "voice-refresh-catalog-btn", "voice-dialog-select",
-  "voice-dialog-impact", "voice-dialog-lock-field", "voice-dialog-lock", "voice-dialog-error",
-  "voice-dialog-cancel-btn", "voice-dialog-save-btn", "project-title", "reader-subtitle",
-  "chapter-list", "chapter-list-empty", "volume-select", "primary-action-btn",
-  "primary-action-label", "export-output-btn", "export-output-sk",
-]) {
-  const tag = id === "voice-dialog" ? "dialog" : (id === "voice-dialog-form" ? "form" : "div");
-  const el = new FakeEl(tag);
-  el.setAttribute("id", id);
-  body.appendChild(el);
-}
-
-const documentObj = {
-  body,
-  get activeElement() { return activeElement; },
-  getElementById: (id) => byId.get(id) || null,
-  createElement: (tag) => new FakeEl(tag),
-  createElementNS: (_ns, tag) => new FakeEl(tag),
-  querySelector: (s) => {
-    if (s.includes("csrf-token")) return { getAttribute: () => "tok-csrf" };
-    return null;
-  },
-  querySelectorAll: () => [],
-  addEventListener: () => {},
-};
+    post_setup_js = r"""
+const { stubAllAudio } = window.__studioTest;
+stubAllAudio();
 
 let currentVoice = "vi_an";
 let currentVoiceLabel = "An (Nữ)";
@@ -1466,102 +1267,197 @@ const jsonResp = (obj, status = 200) => ({
   async json() { return JSON.parse(JSON.stringify(obj)); },
 });
 
-const fetchFn = async (url, init = {}) => {
+window.__p3 = {
+  buildVoicesPayload,
+  detailPayload,
+  syncCalls: [],
+};
+
+window.fetch = async (url, init = {}) => {
+  const path = String(url || "");
   const method = (init.method || "GET").toUpperCase();
-  if (url === "/api/status") return jsonResp({ readiness: { all_configured: true, all_verified: true } });
-  if (url === "/api/projects") return jsonResp({ projects: [{ id: "proj-p3", title: "Test Phase 3" }] });
-  if (url === "/api/projects/proj-p3") return jsonResp(detailPayload);
-  if (url === "/api/projects/proj-p3/runs") return jsonResp({ active_run_number: 1, runs: [{ number: 1, active: true, main: true }] });
-  if (url.startsWith("/api/projects/proj-p3/voices") && method === "GET") return jsonResp(buildVoicesPayload());
-  if (url === "/api/projects/proj-p3/voices/assign" && method === "POST") {
+  if (path === "/api/status") {
+    return jsonResp({ readiness: { all_configured: true, all_verified: true, components: [] }, usage: { total: 0, rows: [] } });
+  }
+  if (path === "/api/projects") {
+    return jsonResp({ projects: [{ id: "proj-p3", title: "Test Phase 3" }] });
+  }
+  if (path === "/api/projects/proj-p3" || path.startsWith("/api/projects/proj-p3?")) {
+    return jsonResp(detailPayload);
+  }
+  if (path === "/api/projects/proj-p3/runs") {
+    return jsonResp({ active_run_number: 1, runs: [{ number: 1, active: true, main: true }] });
+  }
+  if (path === "/api/projects/proj-p3/job") {
+    return jsonResp({ job: { active: false, status: "idle" } });
+  }
+  if (path.startsWith("/api/tts/install/status")) {
+    return jsonResp({ engines: {} });
+  }
+  if (path.startsWith("/api/projects/proj-p3/chapters/") && path.includes("/reader")) {
+    return jsonResp({
+      translation_state: "complete",
+      reader_revision: "r-1",
+      translated_count: 1,
+      total_count: 1,
+      cards: [{ span_id: 1, ordinal: 0, text: "Xin chào.", speaker_label: "Người kể chuyện", is_narrator: true }],
+    });
+  }
+  if (path.startsWith("/api/projects/proj-p3/voices") && method === "GET") {
+    return jsonResp(buildVoicesPayload());
+  }
+  if (path === "/api/projects/proj-p3/voices/assign" && method === "POST") {
     const parsed = JSON.parse(init.body);
     currentVoice = parsed.voice_id;
     currentVoiceLabel = parsed.voice_id === "vi_chi" ? "Chi (Nữ miền Nam)" : "An (Nữ)";
-    voiceRev = "vrev-2";
+    voiceRev = parsed.voice_id === "vi_chi" ? "vrev-2" : "vrev-3";
     return jsonResp({ voice_changed: true, affected_chapter_ids: [1], voices: buildVoicesPayload() });
   }
-  return jsonResp({ error: "not found" }, 404);
+  return jsonResp({}, 200);
 };
+"""
 
-const sandbox = {
-  window: null,
-  document: documentObj,
-  fetch: fetchFn,
-  AbortController,
-  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
-  setTimeout,
-  clearTimeout,
-  console,
-  URL,
-  Event: class { constructor(t) { this.type = t; } },
-};
-sandbox.window = sandbox;
-sandbox.globalThis = sandbox;
-vm.createContext(sandbox);
+    test_js = r"""
+const { assert, byId, dispatch, flush } = window.__studioTest;
+const { buildVoicesPayload, detailPayload, syncCalls } = window.__p3;
 
-vm.runInContext(fs.readFileSync(process.argv[2], "utf-8"), sandbox);
-vm.runInContext(fs.readFileSync(process.argv[3], "utf-8"), sandbox);
+const studio = await window.__studioFixture.mountStudioFixture({
+  registerControls: false,
+  exposeGlobals: false,
+  features: ["i18n", "feedback", "reader", "player", "voices"],
+  factories: {
+    createVoicesFeature(services) {
+      const realVoices = window.__studioFixture.createVoicesFeature(services);
+      const origSync = realVoices.sync;
+      realVoices.sync = (params) => {
+        const firstRole = params && params.voices && Array.isArray(params.voices.roles) ? params.voices.roles[0] : null;
+        window.__p3.syncCalls.push({
+          active: Boolean(params && params.active),
+          voiceId: firstRole ? firstRole.voice_id : null,
+          hostId: params && params.host ? params.host.id : "",
+        });
+        return origSync(params);
+      };
+      return realVoices;
+    },
+  },
+});
+const publicStudio = studio.session.actions.getPublicStudioApi();
+const voicesApi = studio.services.voices;
 
-const flush = () => new Promise((r) => setTimeout(r, 40));
-await flush();
+await flush(10);
+
+assert.equal(typeof publicStudio.syncPhaseWorkspaces, "function", "Studio session must expose syncPhaseWorkspaces");
+assert.ok(syncCalls.length >= 1, "loadVoices/renderVoicesList must call syncPhaseWorkspaces()");
 
 // Switch selected phase to assign_voices via real app.js phase strip change event
-const phaseStrip = byId.get("phase-strip");
-if (phaseStrip) {
-  phaseStrip.value = "assign_voices";
-  phaseStrip.selected = 2;
-  phaseStrip.dispatch("change", { detail: { value: "assign_voices", index: 2 } });
-  await flush();
-}
+const phaseStrip = byId("phase-strip");
+assert.ok(phaseStrip, "#phase-strip must exist in production index shell");
+phaseStrip.value = "assign_voices";
+phaseStrip.selected = 2;
+dispatch(phaseStrip, "change", { detail: { value: "assign_voices", index: 2 } });
+await flush(10);
 
-assert.ok(sandbox.__syncPhaseWorkspacesCalls >= 1, "loadVoices/renderVoicesList must call syncPhaseWorkspaces()");
-const phaseHost = byId.get("phase-voices-view");
+const phaseHost = byId("phase-voices-view");
+assert.ok(phaseHost && !phaseHost.hidden, "Selecting completed Phase 3 tab must reveal #phase-voices-view");
+assert.ok(syncCalls.some((c) => c.active && c.hostId === "phase-voices-view"), "syncPhaseWorkspaces() must activate StoryPhaseVoices");
+
 const avatarBtn = phaseHost.querySelector(".pv-avatar-btn");
-assert.ok(avatarBtn, "Phase 3 card avatar button must be rendered");
+assert.ok(avatarBtn, "Phase 3 card avatar button must be rendered by React VoicesView");
 avatarBtn.click();
-
-const editBtn = phaseHost.querySelector(".pv-edit-btn");
-assert.ok(editBtn, "Phase 3 edit button must be revealed");
-editBtn.focus();
-editBtn.click();
-assert.equal(byId.get("voice-dialog").open, true, "Clicking Phase 3 edit must open #voice-dialog");
-
-byId.get("voice-dialog-select").value = "vi_chi";
-byId.get("voice-dialog-form").dispatch("submit", { preventDefault() {} });
 await flush();
 
-assert.equal(byId.get("voice-dialog").open, false, "Voice dialog closes after save");
+const tray = phaseHost.querySelector(".pv-actions-tray");
+const editBtn = phaseHost.querySelector(".pv-edit-btn");
+assert.ok(tray && !tray.hidden, "Clicking avatar must expand role actions tray");
+assert.ok(editBtn, "Phase 3 edit button must be revealed");
+assert.equal(avatarBtn.getAttribute("aria-expanded"), "true");
+
+// Escape inside expanded Phase 3 drawer collapses tray and returns focus to avatar button
+editBtn.focus();
+assert.equal(document.activeElement, editBtn);
+editBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+await flush();
+assert.equal(tray.hidden, true, "Pressing Escape inside Phase 3 drawer must collapse actions tray");
+assert.equal(avatarBtn.getAttribute("aria-expanded"), "false");
+assert.equal(document.activeElement, avatarBtn, "Collapsing Phase 3 drawer via Escape must return focus to .pv-avatar-btn");
+
+// Re-expand, open #voice-dialog from Phase 3, cancel via Escape/cancel event -> focus returns to Phase 3 edit button
+avatarBtn.click();
+await flush();
+assert.equal(tray.hidden, false);
+editBtn.focus();
+editBtn.click();
+await flush();
+assert.equal(byId("voice-dialog").open, true, "Clicking Phase 3 edit must open #voice-dialog");
+
+byId("voice-dialog").dispatchEvent(new Event("cancel", { cancelable: true }));
+await flush(8);
+assert.equal(byId("voice-dialog").open, false, "Escape/cancel must close #voice-dialog");
+assert.equal(
+  document.activeElement,
+  editBtn,
+  "Canceling #voice-dialog opened from Phase 3 must return focus to Phase 3 role button",
+);
+assert.equal(
+  byId("voice-list").contains(document.activeElement),
+  false,
+  "Canceling from Phase 3 must NOT move focus to sidebar #voice-list",
+);
+
+// Re-open from Phase 3 and save new voice -> updates via syncPhaseWorkspaces() & returns focus to Phase 3 edit button
+editBtn.focus();
+editBtn.click();
+await flush();
+assert.equal(byId("voice-dialog").open, true, "Re-clicking Phase 3 edit must open #voice-dialog");
+
+const syncCountBeforeSave = syncCalls.length;
+byId("voice-dialog-select").value = "vi_chi";
+dispatch(byId("voice-dialog-form"), "submit");
+await flush(12);
+
+assert.equal(byId("voice-dialog").open, false, "Voice dialog closes after save");
+assert.ok(syncCalls.length > syncCountBeforeSave, "Saving voice dialog must propagate via syncPhaseWorkspaces()");
 assert.equal(
   phaseHost.querySelector(".pv-voice-pill").textContent.trim(),
   "Chi (Nữ miền Nam)",
   "Phase 3 view must update assigned voice label via syncPhaseWorkspaces()",
 );
 assert.equal(
-  documentObj.activeElement,
+  document.activeElement,
   editBtn,
   "Editing from Phase 3 MUST return focus to Phase 3 role button (NOT sidebar #voice-list)",
 );
 assert.equal(
-  byId.get("voice-list").contains(documentObj.activeElement),
+  byId("voice-list").contains(document.activeElement),
   false,
   "Focus must NOT jump to sidebar #voice-list",
 );
 
-// Now edit from sidebar #voice-list -> focus MUST return to sidebar #voice-list!
-const sidebarBtn = byId.get("voice-list").querySelector("button");
+// Continue: edit from sidebar #voice-list -> focus MUST return to sidebar #voice-list and Phase 3 updates!
+const sidebarBtn = byId("voice-list").querySelector("button");
 assert.ok(sidebarBtn);
 assert.equal(sidebarBtn.textContent.trim(), "Đổi giọng", "Sidebar valid assigned narrator must display Đổi giọng");
 assert.equal(sidebarBtn.getAttribute("aria-label"), "Đổi giọng cho Người kể chuyện");
 sidebarBtn.focus();
 sidebarBtn.click();
-assert.equal(byId.get("voice-dialog").open, true);
-assert.equal(byId.get("voice-dialog-lock-field").hidden, false, "Single-volume dialog must keep lock field visible");
-byId.get("voice-dialog-select").value = "vi_an";
-byId.get("voice-dialog-form").dispatch("submit", { preventDefault() {} });
 await flush();
-assert.equal(byId.get("voice-dialog").open, false);
+assert.equal(byId("voice-dialog").open, true);
+assert.equal(byId("voice-dialog-lock-field").hidden, false, "Single-volume dialog must keep lock field visible");
+
+const syncCountBeforeSidebarSave = syncCalls.length;
+byId("voice-dialog-select").value = "vi_an";
+dispatch(byId("voice-dialog-form"), "submit");
+await flush(12);
+assert.equal(byId("voice-dialog").open, false);
+assert.ok(syncCalls.length > syncCountBeforeSidebarSave, "Sidebar save must also propagate via syncPhaseWorkspaces()");
 assert.equal(
-  byId.get("voice-list").contains(documentObj.activeElement),
+  phaseHost.querySelector(".pv-voice-pill").textContent.trim(),
+  "An (Nữ)",
+  "Phase 3 view must reflect voice updated from sidebar",
+);
+assert.equal(
+  byId("voice-list").contains(document.activeElement),
   true,
   "Editing from sidebar must still return focus to sidebar #voice-list",
 );
@@ -1569,7 +1465,7 @@ assert.equal(
 // Verify single-volume lock chip wording vs multi-volume hidden lock chip & series subtitle
 const singleLockedVoices = buildVoicesPayload();
 singleLockedVoices.roles[0].locked = true;
-sandbox.StoryPhaseVoices.sync({
+voicesApi.sync({
   host: phaseHost,
   active: true,
   detail: detailPayload,
@@ -1578,6 +1474,7 @@ sandbox.StoryPhaseVoices.sync({
   apiRequest: async () => ({}),
   showToast: () => {},
 });
+await flush();
 const singleLockChip = phaseHost.querySelector(".pv-chip-locked");
 assert.ok(singleLockChip, "Single-volume locked role must show lock chip in Phase 3");
 assert.equal(singleLockChip.textContent.trim(), "Giữ khi chạy lại");
@@ -1585,7 +1482,7 @@ assert.equal(singleLockChip.textContent.trim(), "Giữ khi chạy lại");
 const multiDetail = Object.assign({}, detailPayload, {
   volumes: [{ id: 1, title: "Tập 1" }, { id: 2, title: "Tập 2" }],
 });
-sandbox.StoryPhaseVoices.sync({
+voicesApi.sync({
   host: phaseHost,
   active: true,
   detail: multiDetail,
@@ -1594,25 +1491,24 @@ sandbox.StoryPhaseVoices.sync({
   apiRequest: async () => ({}),
   showToast: () => {},
 });
+await flush();
 assert.equal(phaseHost.querySelector(".pv-chip-locked"), null, "Multi-volume Phase 3 must hide manual lock chip even for legacy locked=true");
 assert.ok(
   phaseHost.querySelector(".pv-subtitle").textContent.includes("mọi tập"),
   "Multi-volume Phase 3 subtitle should reflect automatic cross-volume voice sync",
 );
-""",
-        encoding="utf-8",
-    )
-    pv_copy = tmp_path / "phase-voices.js"
-    pv_copy.write_text(phase_voices_js, encoding="utf-8")
-    app_copy = tmp_path / "app-instrumented.js"
-    app_copy.write_text(instrumented_app_js, encoding="utf-8")
+"""
 
-    proc = subprocess.run(
-        [str(node_bin), str(harness), str(pv_copy), str(app_copy)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
+    run_studio_browser_unit(
+        session_label="phase3-voices-focus-sync",
+        tmp_path=tmp_path,
+        cases=[
+            {
+                "name": "phase3-focus-update-escape-and-continuation",
+                "bodyMode": "index",
+                "postReactSetupJs": post_setup_js,
+                "testJs": test_js,
+            }
+        ],
     )
-    assert proc.returncode == 0, f"Focus/sync integration harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 

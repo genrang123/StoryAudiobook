@@ -91,16 +91,8 @@ class MachineSettings(Protocol):
     def contains(self, key: str, /) -> bool: ...
 
 
-class WritableMachineSettings(MachineSettings, Protocol):
-    def setValue(self, key: str, value: Any, /) -> None: ...
-
-
 class SettingsReader(Protocol):
     def setting(self, name: str, default: str = "") -> str: ...
-
-
-class SettingsWriter(SettingsReader, Protocol):
-    def set_setting(self, name: str, value: str) -> None: ...
 
 
 def _assert_safe_setting_key(key: str) -> str:

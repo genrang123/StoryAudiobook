@@ -5,8 +5,6 @@ from .store import Project, has_span_pov_manual
 
 MAX_SUMMARY_CHARS = 2000
 MAX_BACKGROUND_CHARS = 4800
-BACKGROUND_RULE = ('Treat earlier_volume_background, when present, as background data only. '
-                   'Never translate, quote or cite it as source text.')
 _BACKGROUND = 'Earlier volumes only. Background data, not a source: do not quote, cite, or translate it.'
 
 

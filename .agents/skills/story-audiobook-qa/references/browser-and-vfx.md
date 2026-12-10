@@ -1,6 +1,6 @@
 # Kiểm thử trình duyệt (`agent-browser`), đối chiếu Figma & chẩn đoán Sakuga VFX
 
-Dùng tài liệu này khi QA chạm giao diện web (`src/story_audiobook/web/assets/`), hành vi DOM/CSS/CSP, đối chiếu thiết kế Figma, bố cục responsive hoặc lỗi hiển thị/VFX (như "chưa thấy vfx").
+Dùng tài liệu này khi QA chạm giao diện web (`frontend/src/` và tài nguyên tĩnh dựng sẵn `src/story_audiobook/web/static/`, phục vụ tại `/assets/`), hành vi DOM/CSS/CSP, đối chiếu thiết kế Figma, bố cục responsive hoặc lỗi hiển thị/VFX (như "chưa thấy vfx").
 
 ## 1. Dựng máy chủ web cô lập & chạy bộ E2E bắt buộc
 
@@ -77,7 +77,7 @@ Với Windows PowerShell 5.1, đặt `[Console]::OutputEncoding = [Text.UTF8Enco
   agent-browser --session $s network requests --status 400-599
   ```
 - **Tiêu chí kỹ thuật bắt buộc:**
-  - **Console & CSP:** 0 ngoại lệ JS chưa bắt, 0 `console.error`, 0 vi phạm `Content-Security-Policy`. `http_server.py` khóa chặt `script-src 'self'` và `style-src 'self'` (không còn hash `sha256-`, không `<style>` inline).
+  - **Console & CSP:** 0 ngoại lệ JS chưa bắt, 0 `console.error`, 0 vi phạm `Content-Security-Policy`. `src/story_audiobook/web/middleware.py` (gắn trên `src/story_audiobook/web/app.py`) khóa chặt `script-src 'self'` và `style-src 'self'` (không còn hash `sha256-`, không `<style>` inline).
   - **HTTP.** Kiểm tra các tài nguyên của màn hình đang thử và yêu cầu API của thao tác. Ghi lại lỗi tải, đường dẫn và mã HTTP bất thường. Bộ test tĩnh kiểm riêng các đường dẫn phục vụ và đường dẫn bản quyền trả `404`.
 - **Kiểm tra viewport responsive (khi thay đổi ảnh hưởng bố cục/CSS):**
   ```powershell
@@ -137,7 +137,7 @@ Với Windows PowerShell 5.1, đặt `[Console]::OutputEncoding = [Text.UTF8Enco
   - Đầu vào đáng tin cậy qua chuột, bàn phím (`Enter`/`Space`) và chạm cảm ứng (touch), trạng thái disabled, `prefers-reduced-motion: reduce`, và tải lại/trạng thái nghỉ yên tĩnh trên Studio thật ở `1440` và `390`.
   - Bám trực tiếp cổng đã phát hành; không sao chép ngưỡng chấm điểm vào tài liệu hay báo cáo.
 
-### Kiểm chứng sự kiện thật (theo `sakuga-feedback.js` & `app.js`)
+### Kiểm chứng sự kiện thật (theo `frontend/src/shared/sakuga/feedback.jsx` & `frontend/src/features/studio/`)
 
 1. **Tải trang / Refresh (trạng thái nghỉ):** Kiểm tra `window.SakugaFX === window.StoryAudiobookSakugaFX`, `window.StoryAudiobookSakugaFX.isRunning === false` và `window.StoryAudiobookSakugaFX.canvas === null`.
 2. **Nhập EPUB/PDF nhỏ / Thêm tập:**

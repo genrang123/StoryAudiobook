@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
-from typing import Any
 
 _BREAK = re.compile(r'(?:[.!?…。！？]+[”’»」』）)\]\"\']*|[^\s])(?=\s*\n[ \t\r]*\n)|'
                     r'(?:[。！？]+|[.!?…]+(?=[”’»」』）)\]\"\']*(?:\s|$)))[”’»」』）)\]\"\']*')
@@ -20,23 +18,6 @@ def reading_breaks(text: str) -> set[int]:
 
 def has_paragraph_break(separator: str) -> bool:
     return _PARAGRAPH.search(separator) is not None
-
-
-def pause_overrides(rows: list[dict[str, Any]], text: str, boundaries: Iterable[int]) -> dict[int, str]:
-    offsets = sorted(set(boundaries))
-    result: dict[int, str] = {}
-    ambiguous: set[int] = set()
-    for row in rows:
-        quote, level = row['after_quote'], row['level']
-        if not quote or len(quote) > 80 or level not in _ADJUST:
-            continue
-        matches = [end for end in offsets if text.endswith(quote, 0, end)]
-        if len(matches) == 1:
-            end = matches[0]
-            if end in result and result[end] != level:
-                ambiguous.add(end)
-            result[end] = level
-    return {end: level for end, level in result.items() if end not in ambiguous}
 
 
 def pause_target(before: str, after: str, paragraph: bool, role: str, next_role: str,

@@ -1187,7 +1187,7 @@ def previous_translation_sample(
     return tail.lstrip()
 
 
-def _address_context(project: Project, chapter: Chapter, version: str) -> list[_JsonObject]:
+def _address_context(project: Project, version: str) -> list[_JsonObject]:
     from ..projects.address_rules import list_address_rules
 
     return [{'speaker_id': identities.public_id(project, rule.speaker_id),
@@ -1222,7 +1222,7 @@ def _chapter_context(
         context['previous_translation_sample'] if context is not None
         else previous_translation_sample(project, version, volume_id=chapter.volume_id, chapter_id=chapter.id)
     )
-    preferences = _address_context(project, chapter, version)
+    preferences = _address_context(project, version)
     return background, facts, chapter_pov, glossary, style_guide, previous_sample, preferences
 
 

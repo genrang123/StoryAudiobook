@@ -9,7 +9,11 @@ description = "Local localhost-only Web Studio for converting EPUB/PDF books int
 readme = "README.md"
 license-files = ["THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.11"
-dependencies = ["pypdf>=6.21.4,<7"]
+dependencies = [
+    "pypdf>=6.21.4,<7",
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.32,<1",
+]
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff", "mypy", "pyright", "soundfile"]
@@ -21,7 +25,7 @@ story-audiobook = "story_audiobook.app:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"story_audiobook.web" = ["assets/*", "assets/components/*", "assets/fonts/*"]
+"story_audiobook.web" = ["static/*", "static/components/*", "static/fonts/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

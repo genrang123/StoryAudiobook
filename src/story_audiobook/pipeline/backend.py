@@ -43,7 +43,7 @@ from ..projects.commercial_provenance import (
     is_commercial_project,
     save_chapter_voice_provenance,
 )
-from ..projects.exports import format_profile, write_text
+from ..projects.exports import write_text
 from ..json_types import is_dict
 from ..speech.commercial_voices import (
     CommercialVoiceError,
@@ -210,9 +210,6 @@ class ChapterAudioRecipe:
     fingerprint: str
     recipes: list[tuple[str, str, str, int]]
     pauses: list[int]
-    matched_emotions: int = 0
-    neutral_fallbacks: int = 0
-    base_fallbacks: int = 0
     used_voice_ids: tuple[str, ...] = ()
     role_voices: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
@@ -346,9 +343,6 @@ def build_chapter_audio_recipe(
         fingerprint=fingerprint,
         recipes=recipes,
         pauses=pauses,
-        matched_emotions=matched_emotions,
-        neutral_fallbacks=neutral_fallbacks,
-        base_fallbacks=base_fallbacks,
         used_voice_ids=tuple(sorted(used_voice_ids_set)),
         role_voices=tuple((r, tuple(sorted(vids))) for r, vids in sorted(role_voice_map.items())),
     )
@@ -1289,10 +1283,6 @@ class Runner:
             if role in used and role in role_names:
                 groups.setdefault((model, voice), []).append(role_names[role])
         return [', '.join(names) for names in groups.values() if len(names) > 1]
-
-    def export_profile(self, path: Path) -> None:
-        write_text(path, format_profile(self.project.facts(), [(name, aliases) for _, name, aliases
-                                                               in self.project.characters()]))
 
     def export_translation(self, version: str, path: Path, allow_partial: bool = False) -> None:
         version = language_code(version)
