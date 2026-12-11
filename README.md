@@ -6,6 +6,12 @@ StoryAudiobook chuyển truyện EPUB hoặc PDF (có lớp văn bản) từ nhi
 
 **Điều hướng nhanh:** [Chạy FastAPI Studio](#cai-dat-va-chay) · [Build frontend](#build-frontend) · [Kiểm thử](#kiem-thu) · [Hướng dẫn nâng cao](docs/HUONG_DAN_NANG_CAO.md) · [Đánh giá phát hành](docs/RELEASE_READINESS.md) · [Sản phẩm](PRODUCT.md) · [Thiết kế](DESIGN.md)
 
+### Đọc và nghe trong Studio
+
+![Studio mở truyện Trạm đèn ven biển với danh sách ba chương, nội dung chương đầu, sóng âm và nút tải MP3 gộp.](docs/images/studio-doc-va-nghe.webp)
+
+Trong truyện minh họa *Trạm đèn ven biển*, chọn một chương ở cột trái để đọc hoặc nghe. Thanh sóng âm phía dưới cho phép tua đến đoạn muốn nghe lại. Khi cả tập đã hoàn thành, nút **Tải MP3 gộp** nằm ở cột phải.
+
 <a id="cai-dat-va-chay"></a>
 ## Cài đặt lần đầu trên Windows
 
@@ -61,6 +67,8 @@ Mở **Cài đặt → Giọng đọc & FFmpeg** và chọn **OmniVoice**. Mỗi
 
 **Ngôn ngữ hỗ trợ** là khai báo của bạn về những ngôn ngữ muốn dùng để nhân bản giọng; ứng dụng không tự kiểm chứng chất lượng phát âm. Các thẻ này quyết định giọng có xuất hiện cho **bản ngôn ngữ đích** đang chọn hay không, độc lập với ngôn ngữ của mẫu tham chiếu. Một người nói giữ cùng ID và các mẫu cảm xúc khi dùng cho nhiều bản đích. Trong **Sửa giọng**, bạn có thể chỉ đổi các thẻ ngôn ngữ mà không tải lại mẫu; bỏ một thẻ sẽ làm giọng không còn phù hợp với bản đích đó, kể cả ngôn ngữ đã lưu trước đây.
 
+![Hộp Thêm giọng OmniVoice với giọng Mai Anh được gắn thẻ tiếng Việt, tiếng Anh và tiếng Pháp, cùng một mẫu thu trung tính.](docs/images/giong-omnivoice.webp)
+
 Giọng cũ chỉ có trường `language` và chưa có `supported_languages` tiếp tục dùng cho ngôn ngữ đã lưu, kể cả mã vùng tương thích như `en-US` cho bản `en`. Mở **Sửa giọng** để khai báo thêm ngôn ngữ, không cần chỉnh `voice.json` thủ công. Nếu từng tự đổi trường `language` của giọng cũ, giá trị đó vẫn chỉ cho phép một ngôn ngữ khi chưa có mảng thẻ; một mảng `supported_languages` đã lưu sẽ quyết định các bản đích được phép dùng giọng. Nếu một bản đích chưa có giọng được gắn thẻ phù hợp, hãy thêm giọng hoặc sửa các thẻ của giọng hiện có trước khi gán và tạo audio; Studio không tự chọn một giọng khác ngôn ngữ.
 
 Chọn một giọng trong danh sách để xem các mẫu hoặc bấm **Nghe thử**. **Sửa giọng** cho phép đổi tên, đổi mẫu chính hoặc cập nhật mẫu cảm xúc. Đổi tên giữ nguyên các vai đã gán. **Xóa giọng** yêu cầu xác nhận và Studio bảo vệ những giọng đang được dự án sử dụng. **VieNeu** (`vi`), **Kokoro ONNX** (`en`, `zh`), **eSpeak NG 1.52.0** (chạy cục bộ hoàn toàn trên CPU cho 13 bản ngôn ngữ `en`, `zh`, `ja`, `ko`, `fr`, `de`, `es`, `it`, `pt`, `ru`, `hi`, `th`, `id`; với tiếng Nhật, văn bản trong khung đọc và tệp xuất vẫn giữ kanji nguyên bản, chỉ chuyển tự động kanji → kana cục bộ khi eSpeak NG tổng hợp âm thanh) và **Supertonic 3** (chạy cục bộ trên CPU **chỉ cho tiếng Anh**, không hỗ trợ các ngôn ngữ khác; tuân theo [giấy phép OpenRAIL](https://huggingface.co/Supertone/supertonic-3/blob/3cadd1ee6394adea1bd021217a0e650ede09a323/LICENSE) của nhà phát hành mô hình, bao gồm yêu cầu công bố âm thanh do máy tạo theo mục (e)) cũng có danh sách giọng và nút **Nghe thử**. Studio luôn lọc giọng đúng ngôn ngữ bản đích và **không tự thay thế bằng giọng của ngôn ngữ khác** khi thiếu giọng tương thích.
@@ -76,6 +84,12 @@ Giao diện web thống nhất toàn bộ công việc vào 4 cột nền sáng:
    - **Cấu hình bộ đọc cục bộ theo bản & không thay thế chéo ngôn ngữ:** Mỗi bản ngôn ngữ có thể để **Tự động** (theo Cài đặt) hoặc chọn **Bộ đọc bản này** ngay trong khu vực **Giọng đọc** (cột phải và bước 3) mà không ảnh hưởng MP3 của các bản ngôn ngữ khác. Với 11 bản mới (`ja`, `ko`, `fr`, `de`, `es`, `it`, `pt`, `ru`, `hi`, `th`, `id`) cũng như `en` và `zh`, bạn có thể cài/chọn **eSpeak NG 1.52.0** (CPU ngoại tuyến, sẵn từ điển và dữ liệu phát âm cho cả 13 ngôn ngữ) hoặc dùng **OmniVoice** khi đã có mô hình cục bộ và giọng mẫu gắn đúng ngôn ngữ đích trong `omnivoice-voices/`. Studio **không bao giờ tự thay thế bằng giọng khác ngôn ngữ** khi thiếu giọng tương thích. Bạn cũng có thể chọn **Dùng một giọng cho cả cuốn**, nghe thử đoạn thoại rồi xác nhận trước khi ghi đè các vai đã gán. Việc sử dụng đầu ra âm thanh của các mô hình/giọng bên thứ ba tuân theo điều khoản giấy phép riêng của từng mô hình (ví dụ: **Supertonic 3** chỉ hỗ trợ tiếng Anh và yêu cầu công bố rõ bản đọc do máy tạo theo [OpenRAIL mục (e)](https://huggingface.co/Supertone/supertonic-3/blob/3cadd1ee6394adea1bd021217a0e650ede09a323/LICENSE)).
 3. **Kết nối AI, xác nhận quyền gửi và chạy trọn 5 bước tới tải MP3:** Cấu hình máy chủ chat tương thích OpenAI của riêng bạn trong **Cài đặt → Kết nối AI** (không tự gọi mô hình bên ngoài). Bật **Tự động** rồi bấm **Bắt đầu** hoặc **Tiếp tục** ở cột phải để chạy liên tục qua 5 bước (`1. Phân tích`, `2. Dịch`, `3. Gán giọng`, `4. Tạo audio`, `5. Ghép audio`), hoặc bấm vào thanh 5 bước trên đầu khung đọc để chạy riêng từng bước. Lần gửi AI đầu tiên luôn hiện hộp thoại xác nhận ghi rõ **bản ngôn ngữ đích**, chế độ (**Dịch** hay **Đọc nguyên tác**), địa chỉ máy chủ và mô hình; bước 1 được tái sử dụng giữa các bản ngôn ngữ cùng tập, còn bước 4 và bước 5 chạy hoàn toàn cục bộ trên máy rồi tạo các liên kết nghe/tải MP3 gắn rõ từng bản ngôn ngữ.
 4. **Đọc, sửa từng câu & Nghe sóng âm:** Khung giữa hiển thị thẻ câu thoại đã sẵn sàng (phân trang cửa sổ mượt cho chương dài; bước 2 hỗ trợ đối chiếu song song **Bản gốc** vs **Bản dịch** / **Bản đọc**). Bạn có thể bấm **Sửa câu** ngay trên từng câu, bấm **Nghe câu đã sửa** / **Nghe thử câu** để nghe đúng câu vừa chỉnh, và xử lý các câu đánh dấu **Cần xem lại** (**Giữ bản sửa** hoặc **Nhận bản dịch mới**) khi nguyên tác thay đổi. Trình phát sóng âm ở đáy hỗ trợ tua trên sóng âm, **`↺15 / ▶⏸ / ↻15`**, **`Tốc độ phát`**, **`Tự cuộn`**, phát từng câu, chỉnh âm lượng và tải MP3 gắn rõ từng bản ngôn ngữ. Khi sửa câu hoặc đổi giọng sau khi đã xuất, Studio giữ lại bản cũ dưới nhãn **Bản xuất trước** để đối chiếu và đánh dấu **Cần tạo lại** cho tới khi bạn tạo và ghép lại MP3 mới. Cột phải hiển thị **`Giọng đọc`** với nút **`Gán giọng` / `Đổi giọng`** và các nút nghe/tải MP3 gộp theo từng bản ngôn ngữ. Với dự án cũ chỉ có bản gộp cả bộ, các nút ghi rõ **Toàn bộ truyện** và giữ nguyên tập đang chọn.
+
+### Đối chiếu và sửa bản dịch
+
+Ở bước **Dịch**, Studio đặt từng đoạn nguyên tác cạnh bản dịch của ấn bản đang chọn. Trong ví dụ dưới đây, bản gốc tiếng Việt nằm bên trái và bản tiếng Anh nằm bên phải. Chọn **Sửa câu** để chỉnh lời văn hoặc **Nghe thử câu** để kiểm tra cách đọc.
+
+![Bước Dịch hiển thị ba đoạn của chương Lá thư trong chai với nguyên tác tiếng Việt và bản dịch tiếng Anh song song.](docs/images/doi-chieu-ban-dich.webp)
 
 ## Nâng cấp từ bản cài cũ và mở lại sách
 
