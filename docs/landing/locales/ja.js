@@ -1,0 +1,58 @@
+window.landingMessages.ja = {
+  title: "StoryAudiobook — EPUB と PDF の本をオーディオブックに",
+  description:
+    "Windows で EPUB とテキストレイヤー付き PDF から、登場人物ごとに声を読み分けたオーディオブックを作成。言語版を選び、一文ずつ確認して、お使いの PC で MP3 に書き出せます。",
+  skip: "本文へスキップ",
+  home: "StoryAudiobook ホーム",
+  nav: "メインナビゲーション",
+  language: "ページの言語",
+  explore: "Studio を詳しく見る",
+  install: "インストール",
+  heroStart: "本のページから",
+  heroEnd: "朗読の声へ。",
+  intro:
+    "EPUB と PDF の本を、登場人物ごとに声を読み分けたオーディオブックに。本文を翻訳し、役ごとに声を決めて、お使いの Windows PC で MP3 に書き出せます。",
+  start: "オーディオブックを作る",
+  see: "Studio を見る",
+  sample: "試聴サンプル · 英語",
+  chapter: "瓶の中の手紙",
+  play: "英語の朗読サンプルを再生",
+  pause: "英語の朗読サンプルを一時停止",
+  audioError: "サンプルを再生できませんでした。もう一度お試しください。",
+  input: "入力",
+  editions: "出力言語版",
+  languages: "14 言語",
+  synthesis: "音声合成",
+  local: "Windows 上でローカル処理",
+  output: "出力",
+  mp3: "章ごと、または 1 冊単位の MP3",
+  inside: "Studio の中身",
+  overview:
+    "原稿を音声にする過程で一文ずつ確認し、仕上がってから本全体を書き出します。",
+  features: "Studio の機能",
+  reading: "録音を確認",
+  readingBody:
+    "章ごとに試聴し、波形でシークして、結合済みの MP3 をダウンロードします。",
+  translation: "訳文と見比べる",
+  translationBody: "原文と訳文を並べて読み、文言を直し、一文ずつ試聴できます。",
+  voices: "キャラクターに声を割り当てる",
+  voicesBody:
+    "OmniVoice のサンプルを追加し、声ごとに朗読できる言語を選びます。",
+  enlarge: "Studio のスクリーンショットを原寸で開く",
+  readingAlt: "章一覧、波形プレーヤー、MP3 ダウンロードボタンを備えた Studio",
+  translationAlt: "「瓶の中の手紙」のベトナム語原文と英語訳を並べた画面",
+  voicesAlt: "ベトナム語・英語・フランス語を選んだ OmniVoice の声の設定画面",
+  setupStart: "はじめての",
+  setupEnd: "オーディオブックをつくる。",
+  guide: "Windows インストールガイド",
+  prepare: "Studio を準備する",
+  prepareBody:
+    "ガイドに沿って Python、FFmpeg、ローカル音声エンジンをインストールします。",
+  importBook: "本を読み込み、言語版を選ぶ",
+  importBody:
+    "EPUB、またはテキストレイヤー付きの PDF を選びます。お使いの AI サーバーに接続すれば、話者を判別し、必要なときに翻訳できます。",
+  exportBook: "声を確認して MP3 に書き出す",
+  exportBody:
+    "配役を試聴し、朗読原稿を整え、章ごとに音声を生成して 1 冊にまとめます。",
+  advanced: "上級ガイド",
+};

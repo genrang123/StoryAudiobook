@@ -1,0 +1,36 @@
+@import url("./sakuga/controls.css");
+
+/* Inside the Sakuga select's shadow root. Match :checked so the flag follows
+   keyboard changes, restored preferences and failed-load rollbacks alike. */
+select:has(option[value="vi"]:checked), option[value="vi"] { --flag: url("flags/vn.svg"); }
+select:has(option[value="en"]:checked), option[value="en"] { --flag: url("flags/us.svg"); }
+select:has(option[value="zh"]:checked), option[value="zh"] { --flag: url("flags/cn.svg"); }
+select:has(option[value="ja"]:checked), option[value="ja"] { --flag: url("flags/jp.svg"); }
+select:has(option[value="ko"]:checked), option[value="ko"] { --flag: url("flags/kr.svg"); }
+select:has(option[value="fr"]:checked), option[value="fr"] { --flag: url("flags/fr.svg"); }
+select:has(option[value="de"]:checked), option[value="de"] { --flag: url("flags/de.svg"); }
+select:has(option[value="es"]:checked), option[value="es"] { --flag: url("flags/es.svg"); }
+select:has(option[value="it"]:checked), option[value="it"] { --flag: url("flags/it.svg"); }
+select:has(option[value="pt"]:checked), option[value="pt"] { --flag: url("flags/br.svg"); }
+select:has(option[value="ru"]:checked), option[value="ru"] { --flag: url("flags/ru.svg"); }
+select:has(option[value="hi"]:checked), option[value="hi"] { --flag: url("flags/in.svg"); }
+select:has(option[value="th"]:checked), option[value="th"] { --flag: url("flags/th.svg"); }
+select:has(option[value="id"]:checked), option[value="id"] { --flag: url("flags/id.svg"); }
+
+:host(#page-language) select {
+  padding-inline-start: 38px;
+  background-image: var(--flag);
+  background-repeat: no-repeat;
+  background-position: left 11px center;
+  background-size: 20px 15px;
+}
+@supports (appearance: base-select) {
+  :host(#page-language) option::before {
+    content: "";
+    flex: 0 0 20px;
+    height: 15px;
+    background: var(--flag) center / contain no-repeat;
+    outline: 1px solid rgb(30 25 59 / 15%);
+    outline-offset: -1px;
+  }
+}

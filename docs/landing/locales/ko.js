@@ -1,0 +1,58 @@
+window.landingMessages.ko = {
+  title: "StoryAudiobook — EPUB과 PDF 책을 오디오북으로",
+  description:
+    "Windows에서 EPUB과 텍스트 레이어가 있는 PDF로 다역 오디오북을 만듭니다. 언어판을 고르고 문장마다 검토한 뒤 내 PC에서 MP3 파일로 내보내세요.",
+  skip: "본문 바로가기",
+  home: "StoryAudiobook 홈",
+  nav: "주요 메뉴",
+  language: "페이지 언어",
+  explore: "Studio 둘러보기",
+  install: "설치",
+  heroStart: "책 페이지에서",
+  heroEnd: "들려주는 목소리로.",
+  intro:
+    "EPUB과 PDF 책을 다역 오디오북으로. 본문을 번역하고 역할마다 목소리를 정해 내 Windows PC에서 MP3로 내보냅니다.",
+  start: "오디오북 만들기",
+  see: "Studio 보기",
+  sample: "오디오 샘플 · 영어",
+  chapter: "병 속의 편지",
+  play: "영어 낭독 샘플 재생",
+  pause: "영어 낭독 샘플 일시정지",
+  audioError: "샘플을 재생하지 못했습니다. 다시 시도해 주세요.",
+  input: "입력",
+  editions: "출력 언어판",
+  languages: "14개 언어",
+  synthesis: "음성 합성",
+  local: "Windows 로컬 처리",
+  output: "출력",
+  mp3: "챕터별 또는 한 권 단위 MP3",
+  inside: "Studio 들여다보기",
+  overview:
+    "원고를 오디오로 바꾸는 과정에서 문장마다 검토하고, 마친 뒤 책 전체를 내보냅니다.",
+  features: "Studio 기능",
+  reading: "녹음 확인",
+  readingBody:
+    "챕터별로 듣고, 파형에서 재생 위치를 옮기고, 병합된 MP3를 내려받습니다.",
+  translation: "번역 비교",
+  translationBody:
+    "원문과 번역을 나란히 읽고, 문장을 다듬고, 문장마다 미리 들어 봅니다.",
+  voices: "캐릭터 목소리 캐스팅",
+  voicesBody: "OmniVoice 샘플을 추가하고 목소리마다 낭독할 언어를 고릅니다.",
+  enlarge: "Studio 스크린샷을 원본 크기로 열기",
+  readingAlt: "챕터 목록, 파형 플레이어, MP3 다운로드 버튼이 있는 Studio 화면",
+  translationAlt:
+    "「병 속의 편지」 베트남어 원문과 영어 번역을 나란히 놓은 화면",
+  voicesAlt: "베트남어, 영어, 프랑스어를 선택한 OmniVoice 목소리 설정 화면",
+  setupStart: "첫 오디오북을",
+  setupEnd: "만들어 보세요.",
+  guide: "Windows 설치 안내",
+  prepare: "Studio 준비하기",
+  prepareBody: "안내에 따라 Python, FFmpeg, 로컬 음성 엔진을 설치합니다.",
+  importBook: "책을 불러오고 언어판 고르기",
+  importBody:
+    "EPUB 또는 텍스트 레이어가 있는 PDF를 고릅니다. AI 서버를 연결하면 화자를 구분하고 필요할 때 번역합니다.",
+  exportBook: "목소리를 검토하고 MP3 내보내기",
+  exportBody:
+    "캐스팅을 미리 듣고, 낭독 원고를 다듬고, 챕터별로 음성을 생성해 한 권으로 합칩니다.",
+  advanced: "고급 안내",
+};

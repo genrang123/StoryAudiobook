@@ -104,6 +104,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Country flags in the landing page language picker
+
+The 14 bundled SVGs come from the 4:3 set in `flag-icons` v7.8.0. Copyright © 2013 Panayiotis Lipiridis. Distributed under the MIT License. [Upstream artwork](https://github.com/lipis/flag-icons/tree/v7.8.0/flags/4x3) · [Bundled license](docs/landing/flags/LICENSE)
+
 ## Nunito (Self-Hosted WOFF2 Variable Font, Normal & Italic)
 
 - **Upstream project:** The Nunito Project Authors (https://github.com/googlefonts/nunito), distributed via official Google Fonts repository (`https://github.com/google/fonts`, pinned commit `8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5`, path `ofl/nunito/`)
