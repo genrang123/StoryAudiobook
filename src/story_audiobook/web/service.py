@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import errno
@@ -99,6 +100,7 @@ from ..projects.store import (
     Chapter,
     Project,
     Volume,
+    active_chapters_source,
     is_recipe_fingerprint,
     language_code,
     table_columns,
@@ -194,6 +196,23 @@ _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _REPARSE_POINT_ATTR = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 _MODEL_STAT_IGNORED_DIRS = frozenset({"__pycache__", ".git"})
 _CatalogAvailability = Literal["available", "empty", "unknown"]
+_OMNI_DETAIL_CATALOG_HANDOFF: ContextVar[
+    dict[
+        tuple[int, str, str, tuple[tuple[str, int, int, int], ...]],
+        list[Voice] | None,
+    ]
+    | None
+] = ContextVar("_OMNI_DETAIL_CATALOG_HANDOFF", default=None)
+
+
+@contextmanager
+def _omni_detail_handoff() -> Generator[None, None, None]:
+    """One-direction handoff of fresh OmniVoice catalog scans within a single get_project_detail call."""
+    token = _OMNI_DETAIL_CATALOG_HANDOFF.set({})
+    try:
+        yield
+    finally:
+        _OMNI_DETAIL_CATALOG_HANDOFF.reset(token)
 
 
 def _omni_voice_dir_stat_signature(
@@ -3174,6 +3193,21 @@ class WebService:
         finally:
             _release_tts_install_lock(file_lock)
 
+    @staticmethod
+    def _library_audio_count(project: Project, language: str, included_ids: set[int], volumes: Sequence[Volume]) -> int:
+        current_ids = {
+            cid for (cid,) in project.db.execute(
+                "SELECT chapter FROM audio WHERE version=? AND current=1 AND fingerprint<>''", (language,)
+            ) if cid in included_ids
+        }
+        missing = {
+            cid for cid in current_ids if project.audio_current_path(cid, language, allow_export=False) is None
+        }
+        if missing:
+            scopes = [str(volume.id) for volume in volumes] + ["all"]
+            missing.difference_update(project.valid_export_chapters(language, scopes))
+        return len(current_ids) - len(missing)
+
     def _discover_project_roots(self) -> list[Path]:
         if not self.library_dir.is_dir():
             return []
@@ -3214,36 +3248,36 @@ class WebService:
                 with self._project_read_lease(root):
                     if not (root / "project.db").is_file():
                         continue
-                    title = project_library.display_title(root)
-                    summary = localize_project_summary(project_library.progress_summary(root))
-                    volumes_count = 0
-                    included_count = 0
-                    current_audio_count = 0
+                    volumes_count = included_count = current_audio_count = 0
                     target_lang = TARGET
                     schema_warning = ""
                     persisted_job: dict[str, Any] | None = None
                     try:
                         with self._readonly_project(project_id, root) as project:
-                            target_lang = selected_edition_language(project)
-                            volumes_count = len(project.volumes())
-                            chapters = included_chapters(project.chapters(), None)
-                            included_count = len(chapters)
-                            current_audio_count = sum(
-                                1
-                                for ch in chapters
-                                if project.audio_current_path(ch.id, target_lang) is not None
+                            active_run_number = self._project_bound_run_number(project)
+                            title = project_library.project_display_title(project)
+                            summary = localize_project_summary(
+                                project_library.database_progress_summary(project.db, active_run_number)
                             )
+                            target_lang = selected_edition_language(project)
+                            volumes = project.volumes()
+                            volumes_count = len(volumes)
+                            source = active_chapters_source(project.db)
+                            included_ids = {
+                                cid for cid, text in project.db.execute(f"SELECT id, text FROM {source} WHERE included")
+                                if text.strip()
+                            }
+                            included_count = len(included_ids)
+                            current_audio_count = self._library_audio_count(project, target_lang, included_ids, volumes)
                             with self._lock:
                                 has_live_job = project_id in self._jobs
                             if not has_live_job:
-                                active_run_number = self._project_bound_run_number(project)
                                 persisted_job = self._resolve_persisted_job_dict(
-                                    project_id,
-                                    root,
-                                    project,
-                                    active_run_number=active_run_number,
+                                    project_id, root, project, active_run_number=active_run_number,
                                 )
                     except (OSError, sqlite3.Error, ValueError):
+                        title = project_library.display_title(root)
+                        summary = localize_project_summary(project_library.progress_summary(root))
                         schema_warning = t("Dự án có cấu trúc cũ hoặc chưa hoàn chỉnh.")
             except WebServiceError as exc:
                 if exc.code in {"project_busy", "project_not_found"}:
@@ -3357,6 +3391,9 @@ class WebService:
                 )
             except (ValueError, OSError):
                 return "empty"
+            handoff = _OMNI_DETAIL_CATALOG_HANDOFF.get()
+            if handoff is not None:
+                handoff[(id(self), *omni_key)] = entries
             has_voices = bool(
                 entries
                 and any(
@@ -4068,14 +4105,25 @@ class WebService:
             return _TtsCatalogSnapshot("", "", False, frozenset(), {}, {})
 
         if tts_cfg.engine == "omnivoice":
-            try:
-                entries = discover_voice_catalog(
-                    "omnivoice",
-                    voice_dir=tts_cfg.voice_dir,
-                    language=target_lang,
-                )
-            except (ValueError, OSError):
-                entries = None
+            entries: list[Voice] | None = None
+            handed_off = False
+            handoff = _OMNI_DETAIL_CATALOG_HANDOFF.get()
+            if handoff is not None:
+                omni_sig = _omni_voice_dir_stat_signature(tts_cfg.voice_dir)
+                if omni_sig is not None:
+                    handoff_key = (id(self), str(tts_cfg.voice_dir), target_lang, omni_sig)
+                    if handoff_key in handoff:
+                        entries = handoff[handoff_key]
+                        handed_off = True
+            if not handed_off:
+                try:
+                    entries = discover_voice_catalog(
+                        "omnivoice",
+                        voice_dir=tts_cfg.voice_dir,
+                        language=target_lang,
+                    )
+                except (ValueError, OSError):
+                    entries = None
             if entries is None:
                 return _TtsCatalogSnapshot(identity, tts_cfg.engine, False, frozenset(), {}, {})
             eligible = [v for v in entries if v.supports_language(target_lang)]
@@ -4364,8 +4412,8 @@ class WebService:
     ) -> dict[str, Any]:
         root = self._resolve_project_root(project_id)
         try:
-            with self._project_read_lease(root):
-                with self._readonly_project(project_id, root) as project:
+            with self._project_read_lease(root), _omni_detail_handoff():
+                with self._readonly_project(project_id, root) as project, project.read_snapshot():
                     active_run_number = self._project_bound_run_number(project)
                     title = project_library.project_display_title(project)
                     target_lang = selected_edition_language(project)

@@ -112,7 +112,38 @@ def _is_legacy_characters(db: sqlite3.Connection) -> bool:
     return not any(col[1] == 'public_id' for col in db.execute('PRAGMA table_info(characters)'))
 
 
+def _snapshot_character_maps(project: Project) -> tuple[bool, dict[int, str], dict[str, int]] | None:
+    snap = getattr(project, '_snapshot_cache', None)
+    if snap is None:
+        return None
+    if snap.character_maps is None:
+        is_legacy = _is_legacy_characters(project.db)
+        if is_legacy:
+            rows = project.db.execute('SELECT id FROM characters').fetchall()
+            id_to_public = {int(cid): f'legacy_char_{int(cid)}' for (cid,) in rows}
+            public_to_id = {pub: cid for cid, pub in id_to_public.items()}
+        else:
+            novel = _novel(project)
+            rows = project.db.execute(
+                'SELECT id, public_id FROM characters WHERE novel_id=?',
+                (novel,),
+            ).fetchall()
+            id_to_public = {int(cid): pub for cid, pub in rows if pub is not None}
+            public_to_id = {pub: int(cid) for cid, pub in rows if pub is not None}
+        snap.character_maps = (is_legacy, id_to_public, public_to_id)
+    return snap.character_maps
+
+
 def internal_id(project: Project, public_id: str) -> int | None:
+    maps = _snapshot_character_maps(project)
+    if maps is not None:
+        is_legacy, id_to_public, public_to_id = maps
+        if is_legacy:
+            if public_id.startswith('legacy_char_') and public_id[12:].isdigit():
+                candidate = int(public_id[12:])
+                return candidate if candidate in id_to_public else None
+            return None
+        return public_to_id.get(public_id)
     if _is_legacy_characters(project.db):
         if public_id.startswith('legacy_char_') and public_id[12:].isdigit():
             candidate = int(public_id[12:])
@@ -125,6 +156,10 @@ def internal_id(project: Project, public_id: str) -> int | None:
 
 
 def public_id(project: Project, internal_id: int) -> str | None:
+    maps = _snapshot_character_maps(project)
+    if maps is not None:
+        _, id_to_public, _ = maps
+        return id_to_public.get(internal_id)
     if _is_legacy_characters(project.db):
         row = project.db.execute('SELECT id FROM characters WHERE id=?', (internal_id,)).fetchone()
         return f'legacy_char_{row[0]}' if row else None

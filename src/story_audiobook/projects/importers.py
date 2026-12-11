@@ -10,9 +10,6 @@ from urllib.parse import unquote, urlsplit
 import xml.etree.ElementTree as ET
 import zipfile
 
-from pypdf import PdfReader
-from pypdf.errors import PyPdfError
-
 __all__ = ["DraftChapter", "load_epub", "load_story", "split_txt"]
 
 _MAX_META_BYTES = 16 * 1024 * 1024
@@ -201,6 +198,9 @@ def load_epub(path: Path) -> tuple[list[DraftChapter], str | None]:
     return _load_epub(epub_path)
 
 def _load_pdf(path: Path) -> list[DraftChapter]:
+    from pypdf import PdfReader
+    from pypdf.errors import PyPdfError
+
     if path.stat().st_size > _MAX_PDF_BYTES:
         raise ValueError(f"PDF exceeds the size limit: {path}")
 

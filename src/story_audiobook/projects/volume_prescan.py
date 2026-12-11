@@ -615,7 +615,8 @@ def volume_characters(project: Project, volume_id: int) -> list[str]:
     for item in roster:
         for label in [item['canonical_name'], *item['aliases']]:
             owners.setdefault(identities.name_key(label), set()).add(item['id'])
-    candidates.extend(item['id'] for item in roster if any(
+    prescan_ids = set(candidates)
+    candidates.extend(item['id'] for item in roster if item['id'] not in prescan_ids and any(
         owners[identities.name_key(label)] == {item['id']} and
         any(_label_position(label, chapter['text']) >= 0 for chapter in chapters)
         for label in [item['canonical_name'], *item['aliases']] if label))

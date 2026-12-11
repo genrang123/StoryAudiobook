@@ -14,7 +14,7 @@ import uuid
 import weakref
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
@@ -41,6 +41,14 @@ __all__ = ['Volume', 'Chapter', 'Span', 'AnalysisSpan', 'StoryFact', 'Project',
 
 _UNSET_FINGERPRINT: Any = object()
 _RECIPE_FINGERPRINT_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+@dataclass
+class _ReadSnapshot:
+    """Request-lifetime read cache bounded strictly to `Project.read_snapshot()`."""
+
+    settings: dict[str, str | None] = field(default_factory=dict[str, str | None])
+    character_maps: tuple[bool, dict[int, str], dict[str, int]] | None = None
 
 
 def is_recipe_fingerprint(value: object) -> bool:
@@ -734,6 +742,8 @@ def _check_chapters(chapters: list[DraftChapter]) -> None:
 
 
 class Project:
+    _snapshot_cache: _ReadSnapshot | None = None
+
     def __init__(self, root: Path, create: bool = False):
         self.root = root.resolve()
         self.script_lock = threading.RLock()
@@ -793,6 +803,24 @@ class Project:
     def bind_run(self, number: int, db: sqlite3.Connection) -> None:
         self.database_path, self._output_root = project_runs._paths(self.root, number)
         self.db = db
+        self._snapshot_cache = None
+
+    @contextmanager
+    def read_snapshot(self) -> Generator[None, None, None]:
+        """Pin a SQLite read snapshot and reuse high-cost read lookups for this request."""
+        if self._snapshot_cache is not None:
+            yield
+            return
+        owns_tx = not self.db.in_transaction
+        if owns_tx:
+            self.db.execute('BEGIN')
+        self._snapshot_cache = _ReadSnapshot()
+        try:
+            yield
+        finally:
+            self._snapshot_cache = None
+            if owns_tx and self.db.in_transaction:
+                self.db.rollback()
 
     @contextmanager
     def exclusive_run_change(self) -> Generator[None]:
@@ -895,8 +923,15 @@ class Project:
                     self._lock = None
 
     def setting(self, name: str, default: str = '') -> str:
+        snap = self._snapshot_cache
+        if snap is not None and name in snap.settings:
+            cached = snap.settings[name]
+            return default if cached is None else cached
         row = self.db.execute('SELECT value FROM settings WHERE name=?', (name,)).fetchone()
-        return row[0] if row else default
+        value = row[0] if row else None
+        if snap is not None:
+            snap.settings[name] = value
+        return default if value is None else value
 
     def set_setting(self, name: str, value: str) -> None:
         if name == 'novel_id' and self.setting(name) != value:

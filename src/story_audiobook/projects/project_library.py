@@ -88,22 +88,30 @@ def display_title(root: Path) -> str:
     return root.name
 
 
+def database_progress_summary(db: sqlite3.Connection, number: int) -> str:
+    """Summarize the active run using its already-open database."""
+    try:
+        volumes, = db.execute('SELECT count(*) FROM volumes').fetchone()
+        language_row = db.execute("SELECT value FROM settings WHERE name='target_language'").fetchone()
+        target_language = language_code(language_row[0] if language_row and language_row[0] else 'vi')
+        total, included = db.execute(
+            "SELECT count(*),coalesce(sum(included AND trim(text, char(9,10,13,32))<>''),0) FROM active_chapters"
+        ).fetchone()
+        audio, = db.execute(
+            "SELECT count(*) FROM active_chapters c JOIN audio a ON a.chapter=c.id "
+            "WHERE c.included AND trim(c.text, char(9,10,13,32))<>'' AND a.version=? AND a.current=1",
+            (target_language,),
+        ).fetchone()
+        return f'{volumes} tập · {total} chương · Audio đã ghi nhận {audio}/{included} · Phiên bản {number}'
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return 'Mở dự án để xem tiến độ'
+
+
 def progress_summary(root: Path) -> str:
     """Read library metadata without opening/migrating a project or loading its text."""
     try:
         number, database = _active_db_path(root)
         with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as db:
-            volumes, = db.execute('SELECT count(*) FROM volumes').fetchone()
-            language_row = db.execute("SELECT value FROM settings WHERE name='target_language'").fetchone()
-            target_language = language_code(language_row[0] if language_row and language_row[0] else 'vi')
-            total, included = db.execute(
-                "SELECT count(*),coalesce(sum(included AND trim(text, char(9,10,13,32))<>''),0) FROM active_chapters"
-            ).fetchone()
-            audio, = db.execute(
-                "SELECT count(*) FROM active_chapters c JOIN audio a ON a.chapter=c.id "
-                "WHERE c.included AND trim(c.text, char(9,10,13,32))<>'' AND a.version=? AND a.current=1",
-                (target_language,),
-            ).fetchone()
-        return f'{volumes} tập · {total} chương · Audio đã ghi nhận {audio}/{included} · Phiên bản {number}'
+            return database_progress_summary(db, number)
     except (OSError, sqlite3.Error, TypeError, ValueError):
         return 'Mở dự án để xem tiến độ'
