@@ -2,8 +2,12 @@ import {
   PHASE_ORDER,
   SOURCE_BCP47_RE,
   SOURCE_PRESET_CODES,
-  SUPERTONIC_OPENRAIL_LICENSE_URL,
 } from "./constants.js";
+import {
+  defaultTtsEnginesForLanguage,
+  formatEditionLanguageLabel,
+  formatSourceLanguageLabel,
+} from "../../i18n/languages.js";
 import {
   deriveEditionBarViewModel,
   deriveEditionSourceControlsViewModel,
@@ -50,31 +54,19 @@ export function createEditionsModule(ctx) {
   }
 
   function getEditionLanguageLabel(code, fallback = "") {
-    const base = String(code || "").trim().toLowerCase().split("-")[0];
-    if (base === "vi") return core.t("Tiếng Việt");
-    if (base === "en") return core.t("Tiếng Anh (Mỹ)");
-    if (base === "zh") return core.t("Quan thoại (Giản thể)");
-    if (base === "ja") return core.t("Tiếng Nhật");
-    if (base === "ko") return core.t("Tiếng Hàn");
-    return fallback || code || "";
+    return formatEditionLanguageLabel(code, {
+      fallback,
+      t: core.t,
+      locale: core.uiLocale(),
+    });
   }
 
   function getSourceLanguageLabel(code, fallback = "") {
-    const raw = String(code || "").trim();
-    const lower = raw.toLowerCase();
-    const base = lower.split("-")[0];
-    let friendly = "";
-    if (base === "vi") friendly = core.t("Tiếng Việt");
-    else if (base === "en") friendly = core.t("Tiếng Anh");
-    else if (base === "zh") friendly = core.t("Tiếng Trung");
-    else if (base === "ja") friendly = core.t("Tiếng Nhật");
-    else if (base === "ko") friendly = core.t("Tiếng Hàn");
-    if (friendly && raw.includes("-")) {
-      return `${friendly} (${raw})`;
-    }
-    if (friendly) return friendly;
-    if (fallback && String(fallback).trim()) return String(fallback).trim();
-    return raw || core.t("Chưa rõ");
+    return formatSourceLanguageLabel(code, {
+      fallback,
+      t: core.t,
+      locale: core.uiLocale(),
+    });
   }
 
   function isValidSourceBcp47(raw) {
@@ -135,87 +127,6 @@ export function createEditionsModule(ctx) {
     return Boolean(!mode && edition.source_confirmed && src && tgt && src === tgt);
   }
 
-  function evaluateEditionRights(edition) {
-    const purpose = edition && String(edition.purpose || "").trim().toLowerCase() === "commercial"
-      ? "commercial"
-      : "personal";
-    if (purpose !== "commercial") {
-      return {
-        purpose: "personal",
-        status: "personal",
-        pillText: core.t("Cá nhân"),
-        tone: "personal",
-        noteText: "",
-      };
-    }
-    const rightsObj = edition && edition.rights && typeof edition.rights === "object" ? edition.rights : null;
-    const rawState = String(
-      (rightsObj && (rightsObj.status || rightsObj.state)) ||
-      (edition && edition.rights_state) ||
-      "",
-    ).trim().toLowerCase();
-    const blockedStates = new Set([
-      "unverified",
-      "blocked",
-      "ineligible",
-      "commercial_blocked",
-      "unknown_engine",
-      "blocked_non_commercial",
-      "unverified_voice_rights",
-      "unverified_assets",
-      "commercial_voice_ineligible",
-      "commercial_rights_unverified",
-    ]);
-    const explicitlyDenied = Boolean(
-      blockedStates.has(rawState) ||
-      (rightsObj && (
-        rightsObj.export_allowed === false ||
-        rightsObj.audio_allowed === false ||
-        rightsObj.engine_eligible === false ||
-        rightsObj.commercial_ready === false ||
-        rightsObj.eligible === false
-      )) ||
-      (edition && (
-        edition.commercial_ready === false ||
-        edition.commercial_eligible === false
-      )),
-    );
-    const explicitlyVerified = !explicitlyDenied && Boolean(
-      (rightsObj && rightsObj.commercial_ready === true) ||
-      (rightsObj && rightsObj.commercial_ready === undefined && rightsObj.eligible === true) ||
-      (edition && edition.commercial_ready === true) ||
-      (edition && edition.commercial_ready === undefined && edition.commercial_eligible === true) ||
-      (!rightsObj && (rawState === "verified" || rawState === "commercial_ready" || rawState === "eligible")),
-    );
-    const rawReason = String(
-      (rightsObj && (rightsObj.message || rightsObj.reason)) ||
-      (edition && (edition.rights_message || edition.commercial_reason)) ||
-      "",
-    ).trim();
-    const effectiveEngine = String(
-      (edition && (edition.tts_engine || edition.tts_engine_override)) || "",
-    ).trim().toLowerCase();
-    const supertonicDisclosure = effectiveEngine === "supertonic";
-    if (explicitlyVerified) {
-      return {
-        purpose: "commercial",
-        status: "verified",
-        pillText: core.t("Đủ quyền bán"),
-        tone: "verified",
-        noteText: rawReason,
-        supertonicDisclosure,
-      };
-    }
-    return {
-      purpose: "commercial",
-      status: "unverified",
-      pillText: core.t("Chưa xác minh quyền bán"),
-      tone: "unverified",
-      noteText: rawReason || core.t("Bản Để bán yêu cầu tất cả giọng trong MP3 đã được xác minh quyền thương mại. Bạn vẫn có thể dịch và biên tập trước."),
-      supertonicDisclosure,
-    };
-  }
-
   function resolveEditionEngineChoices(edition) {
     if (!edition || typeof edition !== "object") return [];
     const seen = new Set();
@@ -228,7 +139,6 @@ export function createEditionsModule(ctx) {
         id,
         label: actions.getTtsEngineLabel(id) || id,
         configured: meta && typeof meta.configured === "boolean" ? meta.configured : undefined,
-        commercial_supported: meta && typeof meta.commercial_supported === "boolean" ? meta.commercial_supported : undefined,
       });
     };
     if (Array.isArray(edition.tts_engine_choices) && edition.tts_engine_choices.length > 0) {
@@ -237,10 +147,7 @@ export function createEditionsModule(ctx) {
         pushEngine(item.id || item.engine, item);
       }
     } else {
-      const lang = typeof edition.language === "string" ? edition.language.trim().toLowerCase().split("-")[0] : "vi";
-      const defaults = lang === "vi"
-        ? ["vieneu", "omnivoice"]
-        : (lang === "en" || lang === "zh" ? ["kokoro", "espeak", "omnivoice"] : ["omnivoice"]);
+      const defaults = defaultTtsEnginesForLanguage(edition.language);
       for (const engId of defaults) {
         pushEngine(engId);
       }
@@ -290,8 +197,6 @@ export function createEditionsModule(ctx) {
       languageLabel: langLabel,
       label: raw.label || "",
       audioRevision: raw.audio_revision || "",
-      commercialEligible: typeof raw.commercial_eligible === "boolean" ? raw.commercial_eligible : null,
-      commercialReason: String(raw.commercial_reason || "").trim(),
       key: `prev-export:${detail.id}:${langCode || "default"}:${scope}:${raw.audio_revision || streamUrl || downloadUrl}`,
     };
   }
@@ -333,7 +238,7 @@ export function createEditionsModule(ctx) {
     const prevEdition = workspacePresentation.getSlice("edition");
     if (detail && edition) {
       const rawSrc = typeof edition.source_language === "string" ? edition.source_language.trim() : "";
-      const sourceScopeKey = `${detail.id || ""}:${detail.selected_volume_id ?? "all"}:${rawSrc}`;
+      const sourceScopeKey = `${detail.id || ""}:${detail.selected_volume_id ?? "all"}:${rawSrc}:${edition.mixed_source_languages ? "m" : "s"}:${edition.source_confirmed === false ? "0" : "1"}`;
       if (state.editionSourceScopeKey !== sourceScopeKey) {
         state.editionSourceScopeKey = sourceScopeKey;
         state.editionSourceEditorOpen = false;
@@ -366,11 +271,9 @@ export function createEditionsModule(ctx) {
         getEditionLanguageLabel,
         getSourceLanguageLabel,
         isOriginalReadingEdition,
-        evaluateEditionRights,
         detailNeedsRebuild,
         isValidSourceBcp47,
         sourcePresetCodes: SOURCE_PRESET_CODES,
-        supertonicLicenseUrl: SUPERTONIC_OPENRAIL_LICENSE_URL,
       },
       core,
     );
@@ -406,9 +309,6 @@ export function createEditionsModule(ctx) {
     };
     if (targetVolumeId !== null && targetVolumeId !== undefined) {
       body.volume_id = targetVolumeId;
-    }
-    if (patchFields && patchFields.purpose !== undefined) {
-      body.purpose = patchFields.purpose;
     }
     if (patchFields && patchFields.source_language !== undefined) {
       body.source_language = patchFields.source_language;
@@ -627,7 +527,6 @@ export function createEditionsModule(ctx) {
     resolveSelectedSourceLanguageCode,
     syncEditionSourceControlsState,
     isOriginalReadingEdition,
-    evaluateEditionRights,
     resolveEditionEngineChoices,
     detailNeedsRebuild,
     resolvePreviousExportDescriptor,

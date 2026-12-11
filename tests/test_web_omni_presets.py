@@ -283,9 +283,10 @@ def test_get_empty_without_model_or_project_and_upload_wav_preset(tmp_path: Path
 
         post_data = json.loads(post_text)
         assert post_data["count"] == 1
-        assert set(post_data["voice"].keys()) == {"id", "label", "language"}
+        assert set(post_data["voice"].keys()) == {"id", "label", "language", "supported_languages"}
         assert post_data["voice"]["label"] == "Minh Anh"
         assert post_data["voice"]["language"] == "vi"
+        assert post_data["voice"]["supported_languages"] == ["vi"]
         voice_id = post_data["voice"]["id"]
         assert voice_id
 
@@ -309,7 +310,14 @@ def test_get_empty_without_model_or_project_and_upload_wav_preset(tmp_path: Path
         assert "neutral.wav" not in get_text
         get_data = json.loads(get_text)
         assert get_data == {
-            "voices": [{"id": voice_id, "label": "Minh Anh", "language": "vi"}],
+            "voices": [
+                {
+                    "id": voice_id,
+                    "label": "Minh Anh",
+                    "language": "vi",
+                    "supported_languages": ["vi"],
+                }
+            ],
             "count": 1,
         }
     finally:
@@ -864,5 +872,169 @@ def test_same_session_project_discovery_and_grouped_preview_streaming(tmp_path: 
 
         # Verify model_identity remained stable throughout
         assert prev_data["model_identity"] == model_identity(tts_cfg)
+    finally:
+        _stop_server(server, thread)
+
+
+# ---------------------------------------------------------------------------
+# 7. Multi-language supported_languages upload validation, propagation, & old data
+# ---------------------------------------------------------------------------
+
+
+def test_supported_languages_create_validation_propagation_and_legacy_data(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib_dir = tmp_path / "lib"
+
+    # Track transcode/staging calls to prove invalid supported_languages fails BEFORE audio transcode/writes.
+    stage_calls: list[int] = []
+    real_stage = omni_upload.stage_validated_omni_samples
+
+    def _spied_stage(*args: Any, **kwargs: Any) -> Any:
+        stage_calls.append(1)
+        return real_stage(*args, **kwargs)
+
+    monkeypatch.setattr(omni_upload, "stage_validated_omni_samples", _spied_stage)
+
+    which_calls: list[str] = []
+
+    def _spied_which(bin_name: str) -> str | None:
+        which_calls.append(bin_name)
+        return None
+
+    svc = WebService(lib_dir, machine=_FakeMachine({}), which_fn=_spied_which)
+
+    # Seed an OLD persisted preset with ONLY legacy language='en-us' (no supported_languages field in voice.json).
+    old_dir = tmp_path / "seed-old"
+    old_dir.mkdir()
+    old_wav = old_dir / "neutral.wav"
+    old_wav.write_bytes(_make_wav_bytes(duration_s=1.2, freq_hz=330.0))
+    old_id = create_omni_preset(svc.omni_voice_dir, "Legacy US", {"neutral": old_wav}, language="en-us")
+    old_manifest_path = svc.omni_voice_dir / "Legacy US" / "voice.json"
+    old_manifest = json.loads(old_manifest_path.read_text(encoding="utf-8"))
+    assert "supported_languages" not in old_manifest
+
+    server = create_server(library_dir=lib_dir, port=0, service=svc)
+    thread = _start_server(server)
+    try:
+        wav_ok = _make_wav_bytes(duration_s=1.2, freq_hz=440.0)
+        # 1) Invalid supported_languages inputs fail BEFORE transcode/staging/writes (VI & EN)
+        invalid_cases: list[tuple[list[tuple[str, bytes, str | None, str | None]], str]] = [
+            ([("name", b"BadEmpty", None, None), ("supported_languages", b"[]", None, None), ("neutral", b"ID3fake", "n.mp3", "audio/mpeg")], "invalid_supported_languages"),
+            ([("name", b"BadJson", None, None), ("supported_languages", b"[not-json", None, None), ("neutral", b"ID3fake", "n.mp3", "audio/mpeg")], "invalid_supported_languages"),
+            ([("name", b"BadObj", None, None), ("supported_languages", b'{"vi":true}', None, None), ("neutral", wav_ok, "n.wav", "audio/wav")], "invalid_supported_languages"),
+            ([("name", b"BadStr", None, None), ("supported_languages", b'"vi"', None, None), ("neutral", wav_ok, "n.wav", "audio/wav")], "invalid_supported_languages"),
+            ([("name", b"BadCode", None, None), ("supported_languages", b'["xx"]', None, None), ("neutral", wav_ok, "n.wav", "audio/wav")], "invalid_supported_languages"),
+            ([("name", b"BadOrig", None, None), ("supported_languages", b'["original"]', None, None), ("neutral", wav_ok, "n.wav", "audio/wav")], "invalid_supported_languages"),
+            ([("name", b"BadFile", None, None), ("supported_languages", b'["vi"]', "langs.json", "application/json"), ("neutral", wav_ok, "n.wav", "audio/wav")], "invalid_supported_languages"),
+            ([("name", b"DupField", None, None), ("supported_languages", b'["vi"]', None, None), ("supported_languages", b'["en"]', None, None), ("neutral", wav_ok, "n.wav", "audio/wav")], "duplicate_field"),
+        ]
+        for parts, expected_code in invalid_cases:
+            ct_bad, body_bad = _encode_multipart(parts)
+            for loc in ("vi", "en"):
+                st_b, _, raw_b = _http(
+                    server,
+                    "POST",
+                    "/api/tts/omnivoice/voices",
+                    body=body_bad,
+                    headers={"Content-Type": ct_bad},
+                    auth=True,
+                    locale=loc,
+                )
+                assert st_b == 400, raw_b.decode("utf-8", errors="replace")
+                err_b = json.loads(raw_b.decode("utf-8"))
+                assert err_b["code"] == expected_code
+                if loc == "en":
+                    assert not _VN_DIACRITIC_RE.search(err_b["error"])
+        assert stage_calls == []
+        assert which_calls == []
+        assert [p.name for p in svc.omni_voice_dir.iterdir()] == ["Legacy US"]
+
+        # 2) Valid explicit supported_languages=['en-US', 'JA', 'en'] -> canonicalized ['en', 'ja'],
+        #    and legacy 'language' on the NEW speaker is set to the first explicit tag ('en')!
+        ct_new, body_new = _encode_multipart(
+            [
+                ("name", "Akira Multi".encode("utf-8"), None, None),
+                ("supported_languages", b'["en-US", "JA", "en"]', None, None),
+                ("neutral", wav_ok, "n.wav", "audio/wav"),
+            ]
+        )
+        st_new, _, raw_new = _http(
+            server,
+            "POST",
+            "/api/tts/omnivoice/voices",
+            body=body_new,
+            headers={"Content-Type": ct_new},
+            auth=True,
+        )
+        assert st_new == 201, raw_new.decode("utf-8", errors="replace")
+        new_data = json.loads(raw_new.decode("utf-8"))
+        assert new_data["count"] == 2
+        akira = new_data["voice"]
+        akira_id = akira["id"]
+        assert akira["language"] == "en"
+        assert akira["supported_languages"] == ["en", "ja"]
+        assert len(stage_calls) == 1
+
+        # Persisted voice.json stores canonical supported_languages and legacy language='en'
+        persisted = json.loads((svc.omni_voice_dir / "Akira Multi" / "voice.json").read_text(encoding="utf-8"))
+        assert persisted["language"] == "en"
+        assert persisted["supported_languages"] == ["en", "ja"]
+
+        # 3) Global list sees ALL presets; detail & /api/tts/voices propagate supported_languages
+        st_all, _, raw_all = _http(server, "GET", "/api/tts/omnivoice/voices")
+        assert st_all == 200
+        all_voices = {v["id"]: v for v in json.loads(raw_all.decode("utf-8"))["voices"]}
+        assert set(all_voices) == {old_id, akira_id}
+        assert all_voices[old_id]["supported_languages"] == ["en-us"]
+        assert all_voices[akira_id]["supported_languages"] == ["en", "ja"]
+
+        st_det, _, raw_det = _http(server, "GET", f"/api/tts/omnivoice/voices/{akira_id}")
+        assert st_det == 200
+        det_voice = json.loads(raw_det.decode("utf-8"))["voice"]
+        assert det_voice["language"] == "en"
+        assert det_voice["supported_languages"] == ["en", "ja"]
+
+        st_tts_all, _, raw_tts_all = _http(server, "GET", "/api/tts/voices?engine=omnivoice")
+        assert st_tts_all == 200
+        tts_all = {v["id"]: v for v in json.loads(raw_tts_all.decode("utf-8"))["voices"]}
+        assert tts_all[old_id]["supported_languages"] == ["en-us"]
+        assert tts_all[akira_id]["supported_languages"] == ["en", "ja"]
+
+        # Non-first tag ('ja') matches Akira; 'en' matches both; 'en-gb' matches neither; 'vi' matches neither
+        for q_lang, expected_ids in (
+            ("ja", [akira_id]),
+            ("en", [akira_id, old_id]),
+            ("en-us", [akira_id, old_id]),
+            ("en-gb", [akira_id]),
+            ("vi", []),
+        ):
+            st_q, _, raw_q = _http(server, "GET", f"/api/tts/omnivoice/voices?language={q_lang}")
+            assert st_q == 200
+            q_ids = sorted(v["id"] for v in json.loads(raw_q.decode("utf-8"))["voices"])
+            assert q_ids == sorted(expected_ids), f"Failed omni list filter for {q_lang}: {q_ids}"
+
+            st_tq, _, raw_tq = _http(server, "GET", f"/api/tts/voices?engine=omnivoice&language={q_lang}")
+            assert st_tq == 200
+            tq_ids = sorted(v["id"] for v in json.loads(raw_tq.decode("utf-8"))["voices"])
+            assert tq_ids == sorted(expected_ids), f"Failed tts voices filter for {q_lang}: {tq_ids}"
+
+        # Global preview for OmniVoice includes supported_languages while Kokoro preserves schema
+        st_pv, _, raw_pv = _http(
+            server,
+            "POST",
+            "/api/tts/voices/preview",
+            body={"engine": "omnivoice", "voice_id": akira_id},
+            auth=True,
+        )
+        assert st_pv == 200
+        pv_data = json.loads(raw_pv.decode("utf-8"))
+        assert pv_data["supported_languages"] == ["en", "ja"]
+
+        st_vie, _, raw_vie = _http(server, "GET", "/api/tts/voices?engine=vieneu")
+        assert st_vie == 200
+        for v in json.loads(raw_vie.decode("utf-8"))["voices"]:
+            assert "supported_languages" not in v
     finally:
         _stop_server(server, thread)

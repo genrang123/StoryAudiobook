@@ -35,6 +35,7 @@ from ..pipeline.workflow import (
 )
 from ..projects import project_library, project_runs
 from ..projects import registry as char_registry
+from ..projects.editions import primary_language_code
 from ..projects.store import (
     Chapter,
     Project,
@@ -52,8 +53,12 @@ from ..speech.local_tts import (
     model_identity,
     save_cached_voices,
 )
-from .config import TTS_ENGINES, evaluate_web_readiness
-from .omni_upload import resolve_fast_voice_catalog
+from .config import TTS_ENGINES
+from .omni_upload import (
+    effective_omni_supported_languages,
+    read_omni_voice_catalog,
+    resolve_fast_voice_catalog,
+)
 from .i18n import (
     language_label,
     localize_known_core_error,
@@ -70,14 +75,11 @@ from .studio_editing import (
     archive_chapter_exports_best_effort,
     chapter_source_language,
     chapter_spans_cover_text,
-    check_voice_commercial_eligibility,
     clear_single_voice_setting,
     collect_all_book_voice_roles,
     compute_edition_voice_revision,
     compute_sentence_edit_revision,
-    filter_voices_for_edition,
     is_chapter_original_edition,
-    language_matches_voice,
     read_chapter_translation_rows,
     read_single_voice_setting,
     resolve_edition_context,
@@ -132,14 +134,68 @@ def _base_voices(voices: list[Voice]) -> list[Voice]:
     return [v for v in voices if not v.base_voice_id and not v.emotion]
 
 
-def _safe_voice_dict(voice: Voice) -> dict[str, str]:
-    return {
+def _find_omni_voice_in_library(voice_dir: Path | None, voice_id: str) -> Voice | None:
+    if voice_dir is None:
+        return None
+    for candidate in _base_voices(read_omni_voice_catalog(voice_dir, language=None)):
+        if candidate.id == voice_id:
+            return candidate
+    return None
+
+
+def _resolve_eligible_voice_entry(
+    catalog: list[Voice],
+    voice_id: str,
+    reading_lang: str,
+    *,
+    tts_cfg: TtsConfig,
+    not_found_message: str,
+    mismatch_message: str,
+    not_found_status: int = 400,
+    mismatch_status: int = 400,
+) -> Voice:
+    voice_entry = next((v for v in _base_voices(catalog) if v.id == voice_id), None)
+    if voice_entry is not None:
+        if not voice_entry.supports_language(reading_lang):
+            raise WebServiceError(
+                mismatch_message,
+                status=mismatch_status,
+                code="voice_language_mismatch",
+            )
+        return voice_entry
+    if tts_cfg.engine == "omnivoice":
+        other_omni = _find_omni_voice_in_library(tts_cfg.voice_dir, voice_id)
+        if other_omni is not None and not other_omni.supports_language(reading_lang):
+            raise WebServiceError(
+                mismatch_message,
+                status=mismatch_status,
+                code="voice_language_mismatch",
+            )
+    raise WebServiceError(
+        not_found_message,
+        status=not_found_status,
+        code="voice_not_in_catalog",
+    )
+
+
+def _safe_voice_dict(
+    voice: Voice,
+    *,
+    include_supported_languages: bool = False,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "id": voice.id,
         "label": voice.label,
         "language": voice.language,
         "description": voice.description,
         "sample_text": voice.sample_text,
     }
+    if include_supported_languages:
+        payload["supported_languages"] = effective_omni_supported_languages(
+            voice.supported_languages,
+            fallback_language=voice.language,
+        )
+    return payload
 
 
 _PREVIEW_SAMPLE_TEXT_BY_LANG: dict[str, str] = {
@@ -147,17 +203,43 @@ _PREVIEW_SAMPLE_TEXT_BY_LANG: dict[str, str] = {
     "en": "Hello, this is a sample preview of this reading voice.",
     "zh": "你好，这是朗读声音的试听示例。",
     "ja": "こんにちは、これは朗読音声の試聴サンプルです。",
-    "es": "Hola, esta es una muestra de prueba de esta voz de lectura.",
+    "ko": "안녕하세요, 이 낭독 목소리의 미리 듣기 샘플입니다.",
     "fr": "Bonjour, ceci est un extrait d'écoute pour cette voix de lecture.",
+    "de": "Hallo, dies ist eine Hörprobe für diese Vorlesestimme.",
+    "es": "Hola, esta es una muestra de prueba de esta voz de lectura.",
     "it": "Ciao, questo è un breve esempio di ascolto per questa voce.",
     "pt": "Olá, esta é uma amostra de teste para esta voz de leitura.",
+    "ru": "Здравствуйте, это образец звучания данного голоса для чтения.",
     "hi": "नमस्ते, यह इस पढ़ने की आवाज़ का एक नमूना है।",
+    "th": "สวัสดี นี่คือตัวอย่างเสียงอ่านสำหรับทดลองฟัง",
+    "id": "Halo, ini adalah contoh cuplikan suara bacaan ini.",
 }
 
 
 def _preview_sample_text_for_language(language: str) -> str:
-    base = language.strip().replace("_", "-").lower().split("-", 1)[0]
+    primary = primary_language_code(language)
+    base = primary or language.strip().replace("_", "-").lower().split("-", 1)[0]
     return _PREVIEW_SAMPLE_TEXT_BY_LANG.get(base, _PREVIEW_SAMPLE_TEXT_BY_LANG["en"])
+
+
+def _resolve_studio_voice_catalog(
+    tts_cfg: TtsConfig,
+    language: str | None = None,
+    *,
+    cache_path: Path | None = None,
+) -> list[Voice] | None:
+    """Resolve fast voice catalog, allowing cached Kokoro custom/runtime voices when static metadata is empty."""
+    cached = resolve_fast_voice_catalog(tts_cfg, language, cache_path=cache_path)
+    if (
+        tts_cfg.engine == "kokoro"
+        and cached is not None
+        and not _base_voices(cached)
+        and cache_path is not None
+    ):
+        runtime_cached = load_cached_voices(cache_path, tts_cfg, language)
+        if runtime_cached:
+            return runtime_cached
+    return cached
 
 
 def _default_catalog_loader(
@@ -720,7 +802,6 @@ def _compute_voice_revision(
     engine: str,
     *,
     reading_language: str | None = None,
-    purpose: str = "personal",
 ) -> str:
     eff_reading = reading_language or (
         project.setting("source_language", "en") if target_lang == "original" else target_lang
@@ -731,7 +812,6 @@ def _compute_voice_revision(
         target_lang,
         engine,
         reading_language=eff_reading or TARGET,
-        purpose=purpose,
     )
 
 
@@ -1213,7 +1293,6 @@ class WebStudioController:
                             "reading_language": ctx.reading_language,
                             "mode": "original" if ctx.is_original else "translation",
                             "is_original": ctx.is_original,
-                            "purpose": ctx.purpose,
                             "editable": not ctx.is_original,
                             "reader_revision": reader_revision,
                             "translation_state": translation_state,
@@ -1357,7 +1436,6 @@ class WebStudioController:
                         "reading_language": ctx.reading_language,
                         "mode": "original" if ctx.is_original else "translation",
                         "is_original": ctx.is_original,
-                        "purpose": ctx.purpose,
                         "editable": not ctx.is_original,
                         "reader_revision": reader_revision,
                         "translation_state": translation_state,
@@ -1485,7 +1563,6 @@ class WebStudioController:
                         "reading_language": ctx.reading_language,
                         "mode": "original" if ctx.is_original else "translation",
                         "is_original": ctx.is_original,
-                        "purpose": ctx.purpose,
                         "editable": not ctx.is_original,
                         "reader_revision": compare_revision,
                     }
@@ -2287,7 +2364,6 @@ class WebStudioController:
                         voice_lookup_lang,
                         tts_cfg.engine,
                         reading_language=reading_lang,
-                        purpose=ctx.purpose,
                     )
                     if voice_revision is not None and voice_revision != actual_voice_rev:
                         raise WebServiceError(
@@ -2328,7 +2404,7 @@ class WebStudioController:
                         else nullcontext()
                     )
                     with guard:
-                        cached_catalog = resolve_fast_voice_catalog(
+                        cached_catalog = _resolve_studio_voice_catalog(
                             tts_cfg,
                             reading_lang,
                             cache_path=self.service.voice_cache_path,
@@ -2337,22 +2413,26 @@ class WebStudioController:
                         effective_voice_id = base_voice_id
                         voice_audio_rev = ""
                         if cached_catalog is not None:
-                            base_entry = next(
-                                (v for v in _base_voices(cached_catalog) if v.id == base_voice_id),
-                                None,
+                            base_entry = _resolve_eligible_voice_entry(
+                                cached_catalog,
+                                base_voice_id,
+                                reading_lang,
+                                tts_cfg=tts_cfg,
+                                not_found_message=t(
+                                    "Giọng đã gán không tồn tại trong danh mục giọng đọc hiện hành."
+                                ),
+                                mismatch_message=t(
+                                    "Giọng đã gán không còn hỗ trợ ngôn ngữ của bản sách này."
+                                ),
+                                not_found_status=404,
+                                mismatch_status=409,
                             )
-                            if base_entry is None:
-                                raise WebServiceError(
-                                    t("Giọng đã gán không tồn tại trong danh mục giọng đọc hiện hành."),
-                                    status=404,
-                                    code="voice_not_in_catalog",
-                                )
                             voice_audio_rev = base_entry.audio_revision
                             if tts_cfg.engine == "omnivoice" and target_span.segment_type == "dialogue":
                                 emotion_map = {
                                     (v.base_voice_id, v.emotion): v
                                     for v in cached_catalog
-                                    if v.base_voice_id
+                                    if v.base_voice_id and v.supports_language(reading_lang)
                                 }
                                 emotion = (target_span.emotion or "neutral").strip().lower()
                                 chosen_variant = (
@@ -2914,7 +2994,6 @@ class WebStudioController:
         target_lang: str,
         engine: str,
         reading_language: str | None = None,
-        purpose: str = "personal",
     ) -> dict[str, Any]:
         eff_reading_lang = reading_language or (
             project.setting("source_language", "en") if target_lang == "original" else target_lang
@@ -2946,7 +3025,7 @@ class WebStudioController:
         base_voices: list[Voice] = []
         if tts_cfg is not None:
             try:
-                cached = resolve_fast_voice_catalog(
+                cached = _resolve_studio_voice_catalog(
                     tts_cfg,
                     eff_reading_lang,
                     cache_path=self.service.voice_cache_path,
@@ -2955,7 +3034,9 @@ class WebStudioController:
                 cached = None
             if cached is not None:
                 catalog_loaded = True
-                base_voices = _base_voices(cached)
+                base_voices = [
+                    v for v in _base_voices(cached) if v.supports_language(eff_reading_lang)
+                ]
         else:
             try:
                 _, discovered = self.service.discover_engine_voices(
@@ -2966,20 +3047,19 @@ class WebStudioController:
                 discovered = []
             if discovered:
                 catalog_loaded = True
-                base_voices = _base_voices(discovered)
+                base_voices = [
+                    v for v in _base_voices(discovered) if v.supports_language(eff_reading_lang)
+                ]
 
-        suggested_voices, commercial_checks = filter_voices_for_edition(
-            eff_engine,
-            base_voices,
-            eff_reading_lang,
-            purpose=purpose,
-            tts_cfg=tts_cfg,
-            model_identity=tts_identity,
-        )
         valid_ids = {v.id for v in base_voices}
-        eligible_ids = {v.id for v in suggested_voices}
         voice_labels = {v.id: v.label for v in base_voices}
         voices_by_id = {v.id: v for v in base_voices}
+        omni_all_by_id: dict[str, Voice] | None = None
+        if eff_engine == "omnivoice":
+            omni_dir = tts_cfg.voice_dir if tts_cfg is not None else self.service.omni_voice_dir
+            omni_all_by_id = {
+                v.id: v for v in _base_voices(read_omni_voice_catalog(omni_dir, language=None))
+            }
 
         allowed: set[str] | None = None
         share_voices = False
@@ -3027,31 +3107,12 @@ class WebStudioController:
             voice_id = assigned[1] if assigned is not None else ""
             locked = assigned[2] if assigned is not None else False
             model_matches = bool(tts_identity and model_id == tts_identity)
-            in_full_catalog = bool(voice_id and catalog_loaded and voice_id in valid_ids and model_matches)
+            valid_in_catalog = bool(voice_id and catalog_loaded and voice_id in valid_ids and model_matches)
             matched_voice = voices_by_id.get(voice_id) if voice_id else None
-            if purpose == "commercial" and voice_id:
-                comm_check = commercial_checks.get(voice_id)
-                if comm_check is None and matched_voice is not None:
-                    comm_check = check_voice_commercial_eligibility(
-                        eff_engine,
-                        matched_voice,
-                        eff_reading_lang,
-                        purpose=purpose,
-                        tts_cfg=tts_cfg,
-                        catalog=base_voices,
-                    )
-                commercial_eligible = bool(comm_check is not None and comm_check.eligible)
-                commercial_reason = "" if commercial_eligible else (
-                    comm_check.reason
-                    if comm_check is not None
-                    else t("Giọng đã gán chưa được xác minh quyền sử dụng thương mại.")
-                )
-            else:
-                commercial_eligible = True
-                commercial_reason = ""
-
-            valid_in_catalog = bool(
-                in_full_catalog and (purpose != "commercial" or (voice_id in eligible_ids and commercial_eligible))
+            mismatched_omni = (
+                omni_all_by_id.get(voice_id)
+                if (omni_all_by_id is not None and voice_id and not valid_in_catalog)
+                else None
             )
             in_whitelist = True if (allowed is None or not voice_id) else (voice_id in allowed)
             affected_chapters = sorted(project.chapters_for_voice_role(role_key) & included_ids)
@@ -3064,7 +3125,13 @@ class WebStudioController:
             elif not model_matches:
                 preview_mode = "unavailable"
                 preview_reason = t("Giọng đã gán thuộc mô hình bộ đọc khác với mô hình hiện hành.")
-            elif catalog_loaded and not in_full_catalog:
+            elif (
+                mismatched_omni is not None
+                and not mismatched_omni.supports_language(eff_reading_lang)
+            ):
+                preview_mode = "unavailable"
+                preview_reason = t("Giọng đã gán không còn hỗ trợ ngôn ngữ của bản sách này.")
+            elif catalog_loaded and not valid_in_catalog:
                 preview_mode = "unavailable"
                 preview_reason = t("Giọng đã gán không có trong danh mục giọng hiện hành.")
             elif matched_voice is not None and matched_voice.preview is not None:
@@ -3076,6 +3143,9 @@ class WebStudioController:
             else:
                 preview_mode = "synthesize"
                 preview_reason = ""
+            resolved_voice_label = voice_labels.get(voice_id) or (
+                mismatched_omni.label if mismatched_omni is not None else voice_id
+            )
             role_items.append(
                 {
                     "role": role_key,
@@ -3084,13 +3154,11 @@ class WebStudioController:
                     "gender": gender,
                     "in_scope": role_key in roles_map,
                     "voice_id": voice_id,
-                    "voice_label": voice_labels.get(voice_id, voice_id),
+                    "voice_label": resolved_voice_label,
                     "model_matches": model_matches,
                     "locked": locked,
                     "assigned": bool(voice_id),
                     "valid_in_catalog": valid_in_catalog,
-                    "commercial_eligible": commercial_eligible,
-                    "commercial_reason": commercial_reason,
                     "in_whitelist": in_whitelist,
                     "affected_chapter_count": len(affected_chapters),
                     "affected_chapter_ids": affected_chapters,
@@ -3105,19 +3173,18 @@ class WebStudioController:
             target_lang,
             eff_engine,
             reading_language=eff_reading_lang,
-            purpose=purpose,
         )
         tts_install = self.service.get_tts_install_status(
             engine=eff_engine,
             target_language=eff_reading_lang,
         )
-        catalog_voice_dicts: list[dict[str, Any]] = []
-        for voice in suggested_voices:
-            check = commercial_checks.get(voice.id)
-            item: dict[str, Any] = dict(_safe_voice_dict(voice))
-            item["commercial_eligible"] = True if check is None else check.eligible
-            item["license_status"] = "personal" if check is None else check.license_status
-            catalog_voice_dicts.append(item)
+        catalog_voice_dicts = [
+            _safe_voice_dict(
+                voice,
+                include_supported_languages=(eff_engine == "omnivoice"),
+            )
+            for voice in base_voices
+        ]
 
         single_voice = read_single_voice_setting(project, target_lang, eff_engine)
         return {
@@ -3125,7 +3192,6 @@ class WebStudioController:
             "language": target_lang,
             "target_language": target_lang,
             "reading_language": eff_reading_lang,
-            "purpose": purpose,
             "single_voice": single_voice,
             "single_voice_supported": True,
             "voice_revision": voice_revision,
@@ -3134,10 +3200,7 @@ class WebStudioController:
             "tts_install": tts_install,
             "model_identity": tts_identity,
             "catalog_loaded": catalog_loaded,
-            "catalog_count": len(suggested_voices),
-            "all_catalog_count": len(base_voices),
-            "commercial_filtered_count": max(0, len(base_voices) - len(suggested_voices)),
-            "commercial_ready": bool(suggested_voices) if purpose == "commercial" else True,
+            "catalog_count": len(base_voices),
             "catalog_voices": catalog_voice_dicts,
             "roles": role_items,
             "whitelist": sorted(allowed) if allowed is not None else None,
@@ -3168,21 +3231,18 @@ class WebStudioController:
                         allow_original=True,
                         volume_id=selected_volume,
                     )
-                    report = evaluate_web_readiness(
-                        self._bridge.effective_project_settings(project),
-                        self.service.machine,
-                        self._bridge.installed_tts_fn,
-                        omni_voice_dir=self.service.omni_voice_dir,
-                        which_fn=self._bridge.which_fn,
+                    fallback_engine, _, _ = self.service.resolve_edition_tts(
+                        ctx.reading_language,
+                        project=project,
+                        voice_version=ctx.version,
                     )
                     voices = self._build_voices_snapshot(
                         project,
                         active_run_number=active_run_number,
                         volume_id=selected_volume,
                         target_lang=ctx.version,
-                        engine=report.tts_engine,
+                        engine=fallback_engine,
                         reading_language=ctx.reading_language,
-                        purpose=ctx.purpose,
                     )
                     return {
                         "project_id": project_id,
@@ -3228,6 +3288,9 @@ class WebStudioController:
                         project,
                         ctx,
                         installed_tts_fn=self._bridge.installed_tts_fn,
+                        allow_custom_catalog_fallback=(
+                            self._load_catalog_fn is not _default_catalog_loader
+                        ),
                     )
                 except (WebServiceError, ValueError, OSError) as exc:
                     if isinstance(exc, WebServiceError):
@@ -3334,7 +3397,6 @@ class WebStudioController:
                     target_lang,
                     tts_cfg.engine,
                     reading_language=reading_lang,
-                    purpose=ctx.purpose,
                 )
                 if voice_revision is not None and voice_revision != actual_rev:
                     raise WebServiceError(
@@ -3351,7 +3413,7 @@ class WebStudioController:
 
                 guard = self._bridge.omni_voices_guard() if tts_cfg.engine == "omnivoice" else nullcontext()
                 with guard:
-                    cached = resolve_fast_voice_catalog(
+                    cached = _resolve_studio_voice_catalog(
                         tts_cfg,
                         reading_lang,
                         cache_path=self.service.voice_cache_path,
@@ -3364,20 +3426,20 @@ class WebStudioController:
                             status=409,
                             code="catalog_not_loaded",
                         )
-                    base_list = _base_voices(cached)
-                    voice_entry = next((v for v in base_list if v.id == clean_voice), None)
-                    if voice_entry is None:
-                        raise WebServiceError(
-                            t("Không thể lưu mã giọng không có trong danh mục giọng đang nạp."),
-                            status=400,
-                            code="voice_not_in_catalog",
-                        )
-                    if not language_matches_voice(voice_entry.language, reading_lang):
-                        raise WebServiceError(
-                            t("Giọng đọc này không hỗ trợ ngôn ngữ của bản sách đang chọn."),
-                            status=400,
-                            code="voice_language_mismatch",
-                        )
+                    _resolve_eligible_voice_entry(
+                        cached,
+                        clean_voice,
+                        reading_lang,
+                        tts_cfg=tts_cfg,
+                        not_found_message=t(
+                            "Không thể lưu mã giọng không có trong danh mục giọng đang nạp."
+                        ),
+                        mismatch_message=t(
+                            "Giọng đọc này không hỗ trợ ngôn ngữ của bản sách đang chọn."
+                        ),
+                        not_found_status=400,
+                        mismatch_status=400,
+                    )
 
                     try:
                         allowed, share = voice_policy(project, tts_cfg.engine, reading_lang)
@@ -3394,30 +3456,6 @@ class WebStudioController:
                     previous_model = previous[0] if previous is not None else ""
 
                     voice_changed = (previous_model, previous_voice) != (identity, clean_voice)
-                    if ctx.purpose == "commercial" and (voice_changed or bool(locked)):
-                        comm_check = check_voice_commercial_eligibility(
-                            tts_cfg.engine,
-                            voice_entry,
-                            reading_lang,
-                            purpose=ctx.purpose,
-                            tts_cfg=tts_cfg,
-                            catalog=base_list,
-                        )
-                        if not comm_check.eligible:
-                            raise WebServiceError(
-                                comm_check.reason
-                                or t("Giọng này chưa được xác minh quyền sử dụng thương mại cho bản dùng để bán."),
-                                status=422,
-                                code="voice_not_commercial",
-                                details={
-                                    "voice_id": clean_voice,
-                                    "engine": tts_cfg.engine,
-                                    "language": target_lang,
-                                    "reading_language": reading_lang,
-                                    "purpose": ctx.purpose,
-                                    "license_status": comm_check.license_status,
-                                },
-                            )
 
                     if clean_voice != previous_voice:
                         if allowed is not None and clean_voice not in allowed:
@@ -3512,6 +3550,9 @@ class WebStudioController:
                         project,
                         ctx,
                         installed_tts_fn=self._bridge.installed_tts_fn,
+                        allow_custom_catalog_fallback=(
+                            self._load_catalog_fn is not _default_catalog_loader
+                        ),
                     )
                 except (WebServiceError, ValueError, OSError) as exc:
                     if isinstance(exc, WebServiceError):
@@ -3531,7 +3572,6 @@ class WebStudioController:
                     target_lang,
                     tts_cfg.engine,
                     reading_language=reading_lang,
-                    purpose=ctx.purpose,
                 )
                 if voice_revision is not None and voice_revision != actual_rev:
                     raise WebServiceError(
@@ -3574,7 +3614,7 @@ class WebStudioController:
                         )
                     guard = self._bridge.omni_voices_guard() if tts_cfg.engine == "omnivoice" else nullcontext()
                     with guard:
-                        cached = resolve_fast_voice_catalog(
+                        cached = _resolve_studio_voice_catalog(
                             tts_cfg,
                             reading_lang,
                             cache_path=self.service.voice_cache_path,
@@ -3585,42 +3625,27 @@ class WebStudioController:
                                 status=409,
                                 code="catalog_not_loaded",
                             )
-                        base_list = _base_voices(cached)
+                        base_list = [
+                            v for v in _base_voices(cached) if v.supports_language(reading_lang)
+                        ]
                         voices_by_id = {v.id: v for v in base_list}
                         unknown = [vid for vid in cleaned if vid not in voices_by_id]
                         if unknown:
-                            raise WebServiceError(
-                                t("Có mã giọng không thuộc danh mục hiện hành trong whitelist."),
-                                status=400,
-                                code="voice_not_in_catalog",
-                            )
-                        if ctx.purpose == "commercial":
-                            for vid in cleaned:
-                                comm_check = check_voice_commercial_eligibility(
-                                    tts_cfg.engine,
-                                    voices_by_id[vid],
+                            for vid in unknown:
+                                _resolve_eligible_voice_entry(
+                                    cached,
+                                    vid,
                                     reading_lang,
-                                    purpose=ctx.purpose,
                                     tts_cfg=tts_cfg,
-                                    catalog=base_list,
+                                    not_found_message=t(
+                                        "Có mã giọng không thuộc danh mục hiện hành trong whitelist."
+                                    ),
+                                    mismatch_message=t(
+                                        "Giọng đọc này không hỗ trợ ngôn ngữ của bản sách đang chọn."
+                                    ),
+                                    not_found_status=400,
+                                    mismatch_status=400,
                                 )
-                                if not comm_check.eligible:
-                                    raise WebServiceError(
-                                        comm_check.reason
-                                        or t(
-                                            "Giọng '{voice_id}' chưa được xác minh quyền sử dụng thương mại.",
-                                            voice_id=vid,
-                                        ),
-                                        status=422,
-                                        code="voice_not_commercial",
-                                        details={
-                                            "voice_id": vid,
-                                            "engine": tts_cfg.engine,
-                                            "language": target_lang,
-                                            "purpose": ctx.purpose,
-                                            "license_status": comm_check.license_status,
-                                        },
-                                    )
                         try:
                             save_voice_policy(project, tts_cfg.engine, reading_lang, cleaned, bool(share))
                         except ValueError as exc:
@@ -3717,7 +3742,6 @@ class WebStudioController:
                     target_lang,
                     tts_cfg.engine,
                     reading_language=reading_lang,
-                    purpose=ctx.purpose,
                 )
                 if expected_revision is not None and expected_revision != actual_rev:
                     raise WebServiceError(
@@ -3734,7 +3758,7 @@ class WebStudioController:
 
                 guard = self._bridge.omni_voices_guard() if tts_cfg.engine == "omnivoice" else nullcontext()
                 with guard:
-                    cached = resolve_fast_voice_catalog(
+                    cached = _resolve_studio_voice_catalog(
                         tts_cfg,
                         reading_lang,
                         cache_path=self.service.voice_cache_path,
@@ -3747,45 +3771,20 @@ class WebStudioController:
                             status=409,
                             code="catalog_not_loaded",
                         )
-                    base_list = _base_voices(cached)
-                    voice_entry = next((v for v in base_list if v.id == clean_voice), None)
-                    if voice_entry is None:
-                        raise WebServiceError(
-                            t("Giọng đọc không tồn tại trong danh mục giọng hiện hành cho ngôn ngữ này."),
-                            status=400,
-                            code="voice_not_in_catalog",
-                        )
-                    if not language_matches_voice(voice_entry.language, reading_lang):
-                        raise WebServiceError(
-                            t("Giọng đọc này không tương thích với ngôn ngữ của bản sách đang chọn."),
-                            status=400,
-                            code="voice_language_mismatch",
-                        )
-
-                    if ctx.purpose == "commercial":
-                        comm_check = check_voice_commercial_eligibility(
-                            tts_cfg.engine,
-                            voice_entry,
-                            reading_lang,
-                            purpose=ctx.purpose,
-                            tts_cfg=tts_cfg,
-                            catalog=base_list,
-                        )
-                        if not comm_check.eligible:
-                            raise WebServiceError(
-                                comm_check.reason
-                                or t("Giọng này chưa được xác minh quyền sử dụng thương mại cho bản dùng để bán."),
-                                status=422,
-                                code="voice_not_commercial",
-                                details={
-                                    "voice_id": clean_voice,
-                                    "engine": tts_cfg.engine,
-                                    "language": target_lang,
-                                    "reading_language": reading_lang,
-                                    "purpose": ctx.purpose,
-                                    "license_status": comm_check.license_status,
-                                },
-                            )
+                    voice_entry = _resolve_eligible_voice_entry(
+                        cached,
+                        clean_voice,
+                        reading_lang,
+                        tts_cfg=tts_cfg,
+                        not_found_message=t(
+                            "Giọng đọc không tồn tại trong danh mục giọng hiện hành cho ngôn ngữ này."
+                        ),
+                        mismatch_message=t(
+                            "Giọng đọc này không tương thích với ngôn ngữ của bản sách đang chọn."
+                        ),
+                        not_found_status=400,
+                        mismatch_status=400,
+                    )
 
                     saved = project.voice_assignments(target_lang, tts_cfg.engine)
                     try:
@@ -3862,7 +3861,6 @@ class WebStudioController:
             "active_run_number": active_run,
             "language": target_lang,
             "reading_language": reading_lang,
-            "purpose": ctx.purpose,
             "engine": tts_cfg.engine,
             "model_identity": identity,
             "voice_id": clean_voice,
@@ -4180,7 +4178,6 @@ class WebStudioController:
                         target_lang,
                         tts_cfg.engine,
                         reading_language=reading_lang,
-                        purpose=ctx.purpose,
                     )
                     if voice_revision is not None and voice_revision != actual_rev:
                         raise WebServiceError(
@@ -4238,31 +4235,39 @@ class WebStudioController:
                             },
                         )
 
-                    cached_catalog = resolve_fast_voice_catalog(
-                        tts_cfg,
-                        reading_lang,
-                        cache_path=self.service.voice_cache_path,
+                    guard = (
+                        self._bridge.omni_voices_guard()
+                        if tts_cfg.engine == "omnivoice"
+                        else nullcontext()
                     )
-                    voice_entry: Voice | None = None
-                    if cached_catalog is not None:
-                        voice_entry = next(
-                            (v for v in _base_voices(cached_catalog) if v.id == assigned_voice_id),
-                            None,
+                    with guard:
+                        cached_catalog = _resolve_studio_voice_catalog(
+                            tts_cfg,
+                            reading_lang,
+                            cache_path=self.service.voice_cache_path,
                         )
-                        if voice_entry is None:
-                            raise WebServiceError(
-                                t(
+                        voice_entry: Voice | None = None
+                        if cached_catalog is not None:
+                            voice_entry = _resolve_eligible_voice_entry(
+                                cached_catalog,
+                                assigned_voice_id,
+                                reading_lang,
+                                tts_cfg=tts_cfg,
+                                not_found_message=t(
                                     "Giọng đã gán không tồn tại trong danh mục giọng đọc hiện hành. Hãy chọn lại giọng khác."
                                 ),
+                                mismatch_message=t(
+                                    "Giọng đã gán không còn hỗ trợ ngôn ngữ của bản sách này."
+                                ),
+                                not_found_status=404,
+                                mismatch_status=409,
+                            )
+                        elif tts_cfg.engine == "omnivoice":
+                            raise WebServiceError(
+                                t("Không tìm thấy mẫu giọng OmniVoice đã gán trong thư mục giọng cục bộ."),
                                 status=404,
                                 code="voice_not_in_catalog",
                             )
-                    elif tts_cfg.engine == "omnivoice":
-                        raise WebServiceError(
-                            t("Không tìm thấy mẫu giọng OmniVoice đã gán trong thư mục giọng cục bộ."),
-                            status=404,
-                            code="voice_not_in_catalog",
-                        )
                     system_role_keys = set(char_registry.SYSTEM_TO_ROLE.values())
                     role_label = (
                         system_role_label(clean_role)
@@ -4386,14 +4391,14 @@ class WebStudioController:
         """Prepare a global Settings/Voices preview token without mutating settings or binding a project."""
         if not isinstance(engine, str) or not engine.strip():
             raise WebServiceError(
-                t("Thiếu tên bộ đọc TTS ('vieneu', 'omnivoice' hoặc 'kokoro')."),
+                t("Thiếu tên bộ đọc TTS ('vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic')."),
                 status=400,
                 code="invalid_engine",
             )
         clean_engine = engine.strip().lower()
         if clean_engine not in TTS_ENGINES:
             raise WebServiceError(
-                t("Bộ đọc TTS không hợp lệ (chỉ chấp nhận 'vieneu', 'omnivoice' hoặc 'kokoro')."),
+                t("Bộ đọc TTS không hợp lệ (chỉ chấp nhận 'vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic')."),
                 status=400,
                 code="invalid_engine",
             )
@@ -4446,7 +4451,7 @@ class WebStudioController:
                 engine=clean_engine,
                 voice_id=voice_entry.id,
             )
-            return {
+            payload: dict[str, Any] = {
                 "engine": clean_engine,
                 "voice_id": voice_entry.id,
                 "voice_label": voice_entry.label,
@@ -4457,6 +4462,12 @@ class WebStudioController:
                 "sample_text": voice_entry.sample_text,
                 "audio_url": f"/api/tts/voices/preview/{token}",
             }
+            if clean_engine == "omnivoice":
+                payload["supported_languages"] = effective_omni_supported_languages(
+                    voice_entry.supported_languages,
+                    fallback_language=voice_entry.language,
+                )
+            return payload
 
         # Path 2: Bounded local synthesis using the requested engine's effective profile without saving active engine
         try:
@@ -4489,7 +4500,7 @@ class WebStudioController:
             engine=clean_engine,
             voice_id=voice_entry.id,
         )
-        return {
+        synth_payload: dict[str, Any] = {
             "engine": clean_engine,
             "voice_id": voice_entry.id,
             "voice_label": voice_entry.label,
@@ -4501,6 +4512,12 @@ class WebStudioController:
             "sample_text": sample_text,
             "audio_url": f"/api/tts/voices/preview/{token}",
         }
+        if clean_engine == "omnivoice":
+            synth_payload["supported_languages"] = effective_omni_supported_languages(
+                voice_entry.supported_languages,
+                fallback_language=voice_entry.language,
+            )
+        return synth_payload
 
     def _stream_preview_entry(self, entry: _VoicePreviewTokenEntry) -> VoicePreviewStream:
         if entry.data is not None:

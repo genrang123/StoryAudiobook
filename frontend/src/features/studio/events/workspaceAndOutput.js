@@ -141,28 +141,6 @@ export function createWorkspaceAndOutputEventBindings(session) {
     );
   };
 
-  const handleEditionPurposeChange = (event) => {
-    const state = getSessionState(session);
-    if (!state) return;
-    const detail = state.projectDetail;
-    const edition = callAction(session, "getDetailEdition", detail);
-    if (!detail || !edition || state.editionBusy) return;
-    const selectEl = resolveEl(session, "editionPurposeSelect", "edition-purpose-select", event);
-    const nextPurpose = String((selectEl && selectEl.value) || "").trim().toLowerCase();
-    const curPurpose = String(edition.purpose || "personal").trim().toLowerCase();
-    if (!nextPurpose || nextPurpose === curPurpose) return;
-    callAction(
-      session,
-      "patchProjectEdition",
-      { purpose: nextPurpose },
-      {
-        toastSuccess: nextPurpose === "commercial"
-          ? translate(session, "Đã chuyển mục đích bản này sang Để bán.")
-          : translate(session, "Đã chuyển mục đích bản này sang Nghe cá nhân."),
-      },
-    );
-  };
-
   const handleEditionTtsEngineChange = (event) => {
     const selectEl = resolveEl(session, "editionTtsEngineSelect", "edition-tts-engine-select", event);
     callAction(session, "handleEditionEngineChange", selectEl ? selectEl.value : "");
@@ -301,10 +279,6 @@ export function createWorkspaceAndOutputEventBindings(session) {
         consentBody.language = pending.language;
         consentBody.expected_language = pending.language;
       }
-      if (pending.purpose) {
-        consentBody.purpose = pending.purpose;
-        consentBody.expected_purpose = pending.purpose;
-      }
 
       const updated = await callAction(
         session,
@@ -340,7 +314,6 @@ export function createWorkspaceAndOutputEventBindings(session) {
         rerun: Boolean(pending.rerun),
         fromPrimaryAction: Boolean(pending.fromPrimaryAction),
         language: pending.language,
-        purpose: pending.purpose,
         editionMode: pending.editionMode,
         skipPreConsent: true,
       });
@@ -404,7 +377,6 @@ export function createWorkspaceAndOutputEventBindings(session) {
       rerun: Boolean(pending.rerun),
       fromPrimaryAction: Boolean(pending.fromPrimaryAction),
       language: pending.language,
-      purpose: pending.purpose,
       editionMode: pending.editionMode,
       retryToken: pending.retryToken,
     });
@@ -458,10 +430,6 @@ export function createWorkspaceAndOutputEventBindings(session) {
     editionLanguageSelect: {
       onChange: handleEditionLanguageChange,
       ref: createNativeInteropRef([{ type: "change", handler: handleEditionLanguageChange }]),
-    },
-    editionPurposeSelect: {
-      onChange: handleEditionPurposeChange,
-      ref: createNativeInteropRef([{ type: "change", handler: handleEditionPurposeChange }]),
     },
     editionTtsEngineSelect: {
       onChange: handleEditionTtsEngineChange,

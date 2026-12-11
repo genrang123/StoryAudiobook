@@ -21,8 +21,7 @@ from ..pipeline.workflow import (
     voice_roles,
 )
 from ..projects.editions import (
-    DEFAULT_PURPOSE,
-    edition_purpose as read_edition_purpose,
+    CANONICAL_EDITION_LANGUAGES,
     is_original_language,
     is_supported_edition,
     volume_source_info,
@@ -35,7 +34,7 @@ from ..projects.store import (
     table_columns,
     table_exists,
 )
-from .i18n import current_locale, localize_readiness_detail, phase_label, t
+from .i18n import localize_readiness_detail, phase_label, t
 
 __all__ = [
     "PHASE_IDS",
@@ -96,7 +95,6 @@ class PipelinePlan:
     chapter_translated: dict[int, bool]
     chapter_audio_ready: dict[int, bool]
     edition_mode: str = "translation"
-    edition_purpose: str = DEFAULT_PURPOSE
     chapter_is_original: dict[int, bool] = field(default_factory=lambda: {})
     unconfirmed_volume_ids: tuple[int, ...] = ()
 
@@ -532,17 +530,13 @@ def compute_scope_revision(
     voice_assignments: dict[str, tuple[str, str, bool]],
     merged_available: bool,
     uncertain_items: list[dict[str, Any]],
-    edition_purpose: str = DEFAULT_PURPOSE,
     volume_sources: Sequence[tuple[int, str, bool, bool]] = (),
-    commercial_status: str = "",
 ) -> str:
     payload = {
         "run": active_run_number,
         "volume": selected_volume,
         "lang": target_lang,
-        "purpose": edition_purpose,
         "sources": list(volume_sources),
-        "commercial_status": commercial_status,
         "engine": engine,
         "tts": tts_identity,
         "chapters": chapter_states,
@@ -608,22 +602,6 @@ def _source_confirmation_blocker(unconfirmed_volume_ids: Sequence[int]) -> dict[
     }
 
 
-def _commercial_blocker(policy: Mapping[str, Any]) -> dict[str, Any]:
-    code = str(policy.get("code") or "commercial_rights_unverified")
-    message = str(
-        policy.get("message")
-        or t(
-            "Bản Để bán yêu cầu bộ đọc và tất cả giọng trong MP3 đã được xác minh quyền thương mại. "
-            "Bạn vẫn có thể Phân tích và Dịch trước."
-        )
-    )
-    return {
-        "code": code,
-        "purpose": "commercial",
-        "message": message,
-    }
-
-
 def evaluate_pipeline_plan(
     project: Project,
     all_chapters: list[Chapter],
@@ -643,17 +621,10 @@ def evaluate_pipeline_plan(
     active_phase_skip_if_complete: bool = False,
     busy_message: str | None = None,
     expected_audio_fingerprints: Mapping[int, str | None] | None = None,
-    edition_purpose: str | None = None,
-    commercial_policy: Mapping[str, Any] | None = None,
 ) -> PipelinePlan:
     """Compute the 5-phase Studio plan, artifact counts, blockers, and scope revision."""
     effective_busy_message = t("Dự án đang chạy nền.") if busy_message is None else busy_message
     supports_pipeline = is_supported_edition(target_lang)
-    effective_purpose = (
-        edition_purpose
-        if edition_purpose in {"personal", "commercial"}
-        else read_edition_purpose(project, target_lang)
-    )
     engine = readiness_report.tts_engine
     scoped_all = [
         c for c in all_chapters if selected_volume is None or c.volume_id == selected_volume
@@ -845,27 +816,6 @@ def evaluate_pipeline_plan(
         and all(chapter_audio_any.values())
     )
 
-    commercial_status = (
-        str(commercial_policy.get("status") or "")
-        if commercial_policy is not None and effective_purpose == "commercial"
-        else ""
-    )
-    commercial_engine_blocked = bool(
-        commercial_policy is not None
-        and effective_purpose == "commercial"
-        and commercial_policy.get("engine_eligible") is False
-    )
-    commercial_audio_blocked = bool(
-        commercial_policy is not None
-        and effective_purpose == "commercial"
-        and commercial_policy.get("audio_allowed") is False
-    )
-    commercial_export_blocked = bool(
-        commercial_policy is not None
-        and effective_purpose == "commercial"
-        and commercial_policy.get("export_allowed") is False
-    )
-
     scope_revision = compute_scope_revision(
         active_run_number=active_run_number,
         selected_volume=selected_volume,
@@ -876,9 +826,7 @@ def evaluate_pipeline_plan(
         voice_assignments=assignments,
         merged_available=merged_audio_available,
         uncertain_items=uncertain_items,
-        edition_purpose=effective_purpose,
         volume_sources=volume_source_states,
-        commercial_status=commercial_status,
     )
 
     # Build 5 ordered phase descriptors
@@ -919,13 +867,10 @@ def evaluate_pipeline_plan(
         elif not supports_pipeline:
             state = "blocked"
             can_run = False
-            unsupported_msg = (
-                f"Web Studio currently supports Vietnamese (vi), English (en), and Chinese (zh) as target languages; '{target_lang}' is not supported yet."
-                if current_locale() == "en"
-                else t(
-                    "Studio web hiện chỉ hỗ trợ ngôn ngữ đích tiếng Việt (vi), tiếng Anh (en) và tiếng Trung (zh), chưa hỗ trợ '{target_lang}'.",
-                    target_lang=target_lang,
-                )
+            unsupported_msg = t(
+                "Ngôn ngữ đích '{target_lang}' chưa được Studio web hỗ trợ (các mã hỗ trợ: {supported}).",
+                target_lang=target_lang,
+                supported=", ".join(CANONICAL_EDITION_LANGUAGES),
             )
             blockers = [
                 {
@@ -976,7 +921,7 @@ def evaluate_pipeline_plan(
         phases.append(entry)
         phase_map[phase_id] = entry
 
-    # Phase 1: analyze (always allowed independent of commercial audio/export eligibility)
+    # Phase 1: analyze
     p1_blockers: list[dict[str, Any]] = []
     if unconfirmed_volume_ids and not analyze_complete:
         p1_blockers.append(_source_confirmation_blocker(unconfirmed_volume_ids))
@@ -989,7 +934,7 @@ def evaluate_pipeline_plan(
             p1_blockers.append(setup1)
     _finalize_phase("analyze", 1, analyzed_done, total_chapters, analyze_complete, p1_needs_ai, p1_blockers)
 
-    # Phase 2: translate (skipped with 0 AI cost in original mode; always independent of commercial audio eligibility)
+    # Phase 2: translate (skipped with 0 AI cost in original mode)
     p2_blockers: list[dict[str, Any]] = []
     if all_original:
         _finalize_phase("translate", 2, 0, 0, translate_complete, False, [], skipped=True)
@@ -1027,8 +972,6 @@ def evaluate_pipeline_plan(
                 "message": t("Cần hoàn tất bước 1. Phân tích để có danh sách nhân vật trước khi gán giọng."),
             }
         )
-    if commercial_engine_blocked and commercial_policy is not None and not voices_complete:
-        p3_blockers.append(_commercial_blocker(commercial_policy))
     is_series = len(project.volumes()) > 1
     p3_needs_assign = not voices_complete
     if is_series and analyze_complete:
@@ -1100,8 +1043,6 @@ def evaluate_pipeline_plan(
                 "message": t("Cần hoàn tất bước 3. Gán giọng hợp lệ cho mọi vai trước khi tạo audio."),
             }
         )
-    if commercial_audio_blocked and commercial_policy is not None and not synthesize_complete:
-        p4_blockers.append(_commercial_blocker(commercial_policy))
     if not synthesize_complete:
         setup4 = missing_setup_info(readiness_report, which_fn, need_ai=False, need_tts=True, need_ffmpeg=True)
         if setup4 is not None:
@@ -1121,8 +1062,6 @@ def evaluate_pipeline_plan(
                     "message": t("Cần tạo đủ MP3 cho mọi chương trong phạm vi trước khi ghép audio."),
                 }
             )
-        if commercial_export_blocked and commercial_policy is not None:
-            p5_blockers.append(_commercial_blocker(commercial_policy))
         setup5 = missing_setup_info(readiness_report, which_fn, need_ai=False, need_tts=False, need_ffmpeg=True)
         if setup5 is not None:
             p5_blockers.append(setup5)
@@ -1158,7 +1097,6 @@ def evaluate_pipeline_plan(
         chapter_translated=chapter_translated,
         chapter_audio_ready=chapter_audio_own,
         edition_mode=edition_mode,
-        edition_purpose=effective_purpose,
         chapter_is_original=chapter_is_original,
         unconfirmed_volume_ids=unconfirmed_volume_ids,
     )

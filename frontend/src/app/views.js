@@ -44,7 +44,6 @@ export {
 
 export {
   WorkspaceChapterList,
-  WorkspaceEditionRightsNote,
   WorkspaceProjectRailList,
   WorkspaceReaderSubtitle,
   WorkspaceSelectOptions,

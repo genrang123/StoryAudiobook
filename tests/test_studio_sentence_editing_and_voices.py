@@ -1,9 +1,7 @@
-"""Backend contract tests for per-edition sentence editing, spoken sentence preview, single-voice & commercial voices."""
+"""Backend contract tests for per-edition sentence editing, spoken sentence preview, single-voice & legacy settings."""
 
 from __future__ import annotations
 
-from collections.abc import Generator
-from contextlib import contextmanager
 from http.client import HTTPConnection
 import hashlib
 import io
@@ -26,7 +24,6 @@ from story_audiobook.projects import edition_exports, editions
 from story_audiobook.projects.importers import DraftChapter
 from story_audiobook.projects.registry import register_character, voice_role
 from story_audiobook.projects.store import AnalysisSpan, Project
-from story_audiobook.speech import commercial_voices
 from story_audiobook.speech.audio import (
     TARGET_CHANNELS,
     TARGET_SAMPLE_RATE,
@@ -212,8 +209,6 @@ def _seed_multilingual_project(
         proj.set_setting("project_title", "Multilingual Studio Book")
         proj.set_setting("source_language", "ja")
         proj.set_setting("target_language", "en")
-        editions.set_edition_purpose(proj, "en", "personal")
-        editions.set_edition_purpose(proj, "zh", "personal")
         proj.append_volume(
             src,
             [
@@ -296,52 +291,6 @@ def _seed_multilingual_project(
         _seed_fake_audio(proj, 1, "zh", "fp-zh-ch1", b"ID3-ZH-CH1-AUDIO")
 
         return proj_dir, alice_role, [s.id for s in ch1_spans], [s.id for s in ch2_spans]
-
-
-@contextmanager
-def _patched_commercial_engine(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    engine: str,
-    eligible_ids: frozenset[str],
-) -> Generator[None, None, None]:
-    """Patch speech.commercial_voices.assess_commercial_engine for deterministic commercial-eligibility tests."""
-    orig_assess = commercial_voices.assess_commercial_engine
-
-    def _fake_assess(
-        req_engine: str | None = None,
-        *,
-        config: Any | None = None,
-        python: Path | None = None,
-        model: Path | None = None,
-        device: str | None = None,
-        hf_cache: Path | None = None,
-        voice_dir: Path | None = None,
-        catalog: Any | None = None,
-    ) -> commercial_voices.CommercialEngineAssessment:
-        eff_engine = (req_engine or getattr(config, "engine", "") or "").strip().lower()
-        if eff_engine == engine:
-            return commercial_voices.CommercialEngineAssessment(
-                engine=engine,
-                status="eligible",
-                eligible=True,
-                eligible_voice_ids=eligible_ids,
-                reason="",
-                license_basis="test-verified-commercial",
-            )
-        return orig_assess(
-            req_engine,
-            config=config,
-            python=python,
-            model=model,
-            device=device,
-            hf_cache=hf_cache,
-            voice_dir=voice_dir,
-            catalog=catalog,
-        )
-
-    monkeypatch.setattr(commercial_voices, "assess_commercial_engine", _fake_assess)
-    yield
 
 
 # ---------------------------------------------------------------------------
@@ -455,6 +404,7 @@ def test_sentence_patch_save_keep_generated_and_edition_isolation(tmp_path: Path
         assert st_r == 200
         reader_en = json.loads(raw_r.decode("utf-8"))
         assert reader_en["language"] == "en"
+        assert "purpose" not in reader_en
         assert reader_en["translation_state"] == "complete"
         assert len(reader_en["cards"]) == 2
         card0 = reader_en["cards"][0]
@@ -473,6 +423,7 @@ def test_sentence_patch_save_keep_generated_and_edition_isolation(tmp_path: Path
         assert st_c == 200
         cmp_zh = json.loads(raw_c.decode("utf-8"))
         assert cmp_zh["language"] == "zh"
+        assert "purpose" not in cmp_zh
         assert cmp_zh["rows"][0]["span_id"] == ch1_spans[0]
         assert cmp_zh["rows"][0]["translated_text"] == "寒风掠过山谷。"
         assert cmp_zh["rows"][0]["generated_text"] == "寒风掠过山谷。"
@@ -1116,6 +1067,9 @@ def test_single_voice_confirmation_future_chapters_and_edition_isolation(tmp_pat
         assert st_v == 200
         voices_en = json.loads(raw_v.decode("utf-8"))
         assert voices_en["single_voice_supported"] is True
+        assert "purpose" not in voices_en
+        assert "commercial_ready" not in voices_en
+        assert "commercial_filtered_count" not in voices_en
         rev_en = voices_en["voice_revision"]
 
         # 1) confirm=False when existing assignments exist -> 409 confirmation_required, 0 writes!
@@ -1173,6 +1127,7 @@ def test_single_voice_confirmation_future_chapters_and_edition_isolation(tmp_pat
         assert st_ok == 200
         ok_body = json.loads(raw_ok.decode("utf-8"))
         assert ok_body["language"] == "en"
+        assert "purpose" not in ok_body
         assert ok_body["voice_id"] == "en_solo"
         assert ok_body["single_voice"] is True
         assert ok_body["voices"]["single_voice"]["voice_id"] == "en_solo"
@@ -1216,29 +1171,32 @@ def test_single_voice_confirmation_future_chapters_and_edition_isolation(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# 6. Commercial voice filtering/validation, per-edition locks, and en/zh/vi preview fallbacks
+# 6. Legacy purpose settings ignored (assign, policy, single-voice, edit, preview),
+#    per-edition locks, normal catalog guards, and en/zh/vi preview fallbacks
 # ---------------------------------------------------------------------------
 
 
-def test_commercial_voice_filtering_validation_per_edition_locks_and_preview_fallbacks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_legacy_purpose_settings_ignored_per_edition_locks_and_preview_fallbacks(
+    tmp_path: Path,
 ) -> None:
     lib_dir = tmp_path / "lib"
     machine, tts_cfg = _kokoro_machine(tmp_path)
-    proj_dir, alice_role, _ch1_spans, _ = _seed_multilingual_project(
-        tmp_path, lib_dir, project_name="commercial-book", tts_cfg=tts_cfg
+    proj_dir, alice_role, ch1_spans, _ = _seed_multilingual_project(
+        tmp_path, lib_dir, project_name="legacy-purpose-book", tts_cfg=tts_cfg
     )
     identity = model_identity(tts_cfg)
 
+    # Seed legacy commercial/personal/corrupt purpose keys directly in SQLite (no destructive migration).
     with Project(proj_dir, create=False) as proj:
-        editions.set_edition_purpose(proj, "en", "commercial")
-        editions.set_edition_purpose(proj, "zh", "personal")
-        editions.set_edition_purpose(proj, TARGET, "personal")
+        proj.set_setting("edition_purpose:en", "commercial")
+        proj.set_setting("edition_purpose:zh", "personal")
+        proj.set_setting(f"edition_purpose:{TARGET}", "corrupt_unknown_mode")
+        proj.set_setting("usage_mode", "commercial")
         proj.set_voice(TARGET, "narrator", identity, "vi_an", False)
 
     en_voices = [
-        Voice("en_free_ok", "EN Commercial OK", "en"),
-        Voice("en_personal_only", "EN Personal Only", "en"),
+        Voice("en_free_ok", "EN Voice A", "en"),
+        Voice("en_personal_only", "EN Voice B", "en"),
         Voice("en_narrator", "EN Narrator", "en"),
         Voice("en_alice", "EN Alice", "en"),
     ]
@@ -1269,126 +1227,188 @@ def test_commercial_voice_filtering_validation_per_edition_locks_and_preview_fal
     server = create_server(library_dir=lib_dir, port=0, service=svc, studio_controller=controller)
     _start_server(server)
     try:
-        # 1) With default kokoro commercial policy (unverified), commercial 'en' filters all suggestions out
-        #    and blocks assignment/policy/single-voice with 422 voice_not_commercial!
-        st_unv, _, raw_unv = _http(server, "GET", "/api/projects/commercial-book/voices?language=en")
-        assert st_unv == 200
-        unv_en = json.loads(raw_unv.decode("utf-8"))
-        assert unv_en["purpose"] == "commercial"
-        assert unv_en["catalog_voices"] == []
-        assert unv_en["commercial_ready"] is False
-        assert unv_en["commercial_filtered_count"] == len(en_voices)
+        # 1) Legacy edition_purpose:en=commercial & usage_mode=commercial are ignored:
+        #    all catalog voices are available with no sale/purpose fields on panel, catalog, or roles.
+        st_en_get, _, raw_en_get = _http(
+            server, "GET", "/api/projects/legacy-purpose-book/voices?language=en"
+        )
+        assert st_en_get == 200
+        v_en = json.loads(raw_en_get.decode("utf-8"))
+        for removed_key in ("purpose", "commercial_ready", "commercial_filtered_count", "all_catalog_count"):
+            assert removed_key not in v_en
+        assert v_en["catalog_count"] == len(en_voices)
+        assert [v["id"] for v in v_en["catalog_voices"]] == [
+            "en_free_ok",
+            "en_personal_only",
+            "en_narrator",
+            "en_alice",
+        ]
+        for voice_item in v_en["catalog_voices"]:
+            assert "commercial_eligible" not in voice_item
+            assert "license_status" not in voice_item
+        for role_item in v_en["roles"]:
+            assert "commercial_eligible" not in role_item
+            assert "commercial_reason" not in role_item
 
-        st_blk, _, raw_blk = _http(
+        # Corrupt legacy edition_purpose:vi also opens normally.
+        st_vi_get, _, raw_vi_get = _http(
+            server, "GET", f"/api/projects/legacy-purpose-book/voices?language={TARGET}"
+        )
+        assert st_vi_get == 200
+        v_vi = json.loads(raw_vi_get.decode("utf-8"))
+        assert "purpose" not in v_vi
+        assert [v["id"] for v in v_vi["catalog_voices"]] == ["vi_an"]
+
+        # 2) Reader, sentence editing, and sentence preview work normally under legacy settings
+        #    and tolerate unused legacy `purpose` fields from older HTTP clients.
+        st_rdr, _, raw_rdr = _http(
+            server, "GET", "/api/projects/legacy-purpose-book/chapters/1/reader?language=en"
+        )
+        assert st_rdr == 200
+        rdr = json.loads(raw_rdr.decode("utf-8"))
+        assert "purpose" not in rdr
+        edit_rev = rdr["cards"][0]["edit_revision"]
+
+        st_edit, _, raw_edit = _http(
             server,
-            "POST",
-            "/api/projects/commercial-book/voices/assign",
+            "PATCH",
+            f"/api/projects/legacy-purpose-book/chapters/1/sentences/{ch1_spans[0]}",
             body={
                 "language": "en",
-                "role": "narrator",
-                "voice_id": "en_free_ok",
-                "locked": True,
+                "purpose": "commercial",
+                "action": "save",
+                "text": "The cool wind swept across the valley.",
+                "expected_revision": edit_rev,
                 "expected_run_number": 1,
             },
             auth=True,
         )
-        assert st_blk == 422
-        assert json.loads(raw_blk.decode("utf-8"))["code"] == "voice_not_commercial"
+        assert st_edit == 200
+        edited = json.loads(raw_edit.decode("utf-8"))
+        assert edited["edited"] is True
+        assert edited["text"] == "The cool wind swept across the valley."
 
-        # 2) With commercial_voices allowing ONLY 'en_free_ok', commercial 'en' filters suggestions
-        #    to ['en_free_ok'], blocks 'en_personal_only', and allows 'en_free_ok'!
-        with _patched_commercial_engine(
-            monkeypatch, engine="kokoro", eligible_ids=frozenset({"en_free_ok"})
-        ):
-            st_ok_get, _, raw_ok_get = _http(
-                server, "GET", "/api/projects/commercial-book/voices?language=en"
+        st_sprev, _, raw_sprev = _http(
+            server,
+            "POST",
+            f"/api/projects/legacy-purpose-book/chapters/1/sentences/{ch1_spans[0]}/preview",
+            body={
+                "language": "en",
+                "purpose": "commercial",
+                "expected_revision": edited["edit_revision"],
+                "expected_run_number": 1,
+            },
+            auth=True,
+        )
+        assert st_sprev == 200
+        sprev = json.loads(raw_sprev.decode("utf-8"))
+        assert sprev["text"] == "The cool wind swept across the valley."
+        assert sprev["audio_url"].startswith("/api/projects/legacy-purpose-book/voices/preview/")
+        st_wav, hdr_wav, wav_bytes = _http(server, "GET", sprev["audio_url"])
+        assert st_wav == 200
+        assert hdr_wav["content-type"] == "audio/wav"
+        assert wav_bytes.startswith(b"RIFF")
+
+        # 3) Assign & lock voice on 'en' (ignoring legacy commercial setting & unused purpose field) ->
+        #    per-edition lock does NOT affect 'zh'!
+        st_assign, _, raw_assign = _http(
+            server,
+            "POST",
+            "/api/projects/legacy-purpose-book/voices/assign",
+            body={
+                "language": "en",
+                "purpose": "commercial",
+                "role": alice_role,
+                "voice_id": "en_free_ok",
+                "locked": True,
+                "expected_run_number": 1,
+                "expected_voice_revision": v_en["voice_revision"],
+            },
+            auth=True,
+        )
+        assert st_assign == 200
+        assign_body = json.loads(raw_assign.decode("utf-8"))
+        assert "purpose" not in assign_body["voices"]
+        with Project(proj_dir, create=False) as proj:
+            assert proj.voice_assignments("en", "kokoro")[alice_role] == (
+                identity,
+                "en_free_ok",
+                True,
             )
-            assert st_ok_get == 200
-            v_en = json.loads(raw_ok_get.decode("utf-8"))
-            assert [v["id"] for v in v_en["catalog_voices"]] == ["en_free_ok"]
-            assert v_en["commercial_ready"] is True
-            assert v_en["commercial_filtered_count"] == 3
-
-            # Reject ineligible voice in assign, policy, and single-voice
-            for endpoint, payload in (
-                (
-                    "/api/projects/commercial-book/voices/assign",
-                    {
-                        "language": "en",
-                        "role": "narrator",
-                        "voice_id": "en_personal_only",
-                        "locked": True,
-                        "expected_run_number": 1,
-                    },
-                ),
-                (
-                    "/api/projects/commercial-book/voices/policy",
-                    {
-                        "language": "en",
-                        "allow_all": False,
-                        "voice_ids": ["en_personal_only"],
-                        "share": True,
-                        "expected_run_number": 1,
-                    },
-                ),
-                (
-                    "/api/projects/commercial-book/voices/single",
-                    {
-                        "language": "en",
-                        "voice_id": "en_personal_only",
-                        "confirm": True,
-                        "expected_run_number": 1,
-                    },
-                ),
-            ):
-                st_rej, _, raw_rej = _http(server, "POST", endpoint, body=payload, auth=True)
-                assert st_rej == 422, f"{endpoint} returned {st_rej}: {raw_rej!r}"
-                assert json.loads(raw_rej.decode("utf-8"))["code"] == "voice_not_commercial"
-
-            # Assign & lock eligible commercial voice for Alice in 'en' -> per-edition lock does NOT affect 'zh'!
-            st_assign, _, _ = _http(
-                server,
-                "POST",
-                "/api/projects/commercial-book/voices/assign",
-                body={
-                    "language": "en",
-                    "role": alice_role,
-                    "voice_id": "en_free_ok",
-                    "locked": True,
-                    "expected_run_number": 1,
-                    "expected_voice_revision": v_en["voice_revision"],
-                },
-                auth=True,
+            # 'zh' Alice remains unlocked with 'zh_alice'
+            assert proj.voice_assignments("zh", "kokoro")[alice_role] == (
+                identity,
+                "zh_alice",
+                False,
             )
-            assert st_assign == 200
-            with Project(proj_dir, create=False) as proj:
-                assert proj.voice_assignments("en", "kokoro")[alice_role] == (
-                    identity,
-                    "en_free_ok",
-                    True,
-                )
-                # 'zh' Alice remains unlocked with 'zh_alice'
-                assert proj.voice_assignments("zh", "kokoro")[alice_role] == (
-                    identity,
-                    "zh_alice",
-                    False,
-                )
 
-            # Personal 'zh' edition sees ALL zh voices (unfiltered)
-            st_zh_get, _, raw_zh_get = _http(
-                server, "GET", "/api/projects/commercial-book/voices?language=zh"
-            )
-            assert st_zh_get == 200
-            v_zh = json.loads(raw_zh_get.decode("utf-8"))
-            assert v_zh["purpose"] == "personal"
-            assert [v["id"] for v in v_zh["catalog_voices"]] == ["zh_narrator", "zh_alice"]
+        # Policy and single-voice also succeed normally under legacy commercial settings
+        st_pol, _, raw_pol = _http(
+            server,
+            "POST",
+            "/api/projects/legacy-purpose-book/voices/policy",
+            body={
+                "language": "en",
+                "purpose": "commercial",
+                "allow_all": False,
+                "voice_ids": ["en_personal_only", "en_free_ok"],
+                "share": True,
+                "expected_run_number": 1,
+            },
+            auth=True,
+        )
+        assert st_pol == 200
+        pol_body = json.loads(raw_pol.decode("utf-8"))
+        assert pol_body["whitelist"] == ["en_free_ok", "en_personal_only"]
 
-        # 3) Project voice-preview fallback sentences for en, zh, and vi
+        st_single, _, raw_single = _http(
+            server,
+            "POST",
+            "/api/projects/legacy-purpose-book/voices/single",
+            body={
+                "language": "en",
+                "purpose": "commercial",
+                "voice_id": "en_personal_only",
+                "confirm": True,
+                "expected_run_number": 1,
+                "expected_revision": pol_body["voice_revision"],
+            },
+            auth=True,
+        )
+        assert st_single == 200
+        single_body = json.loads(raw_single.decode("utf-8"))
+        assert "purpose" not in single_body
+        assert single_body["voice_id"] == "en_personal_only"
+
+        # Normal catalog/language restrictions remain enforced!
+        st_unknown, _, raw_unknown = _http(
+            server,
+            "POST",
+            "/api/projects/legacy-purpose-book/voices/assign",
+            body={
+                "language": "en",
+                "role": "narrator",
+                "voice_id": "nonexistent_voice",
+                "locked": False,
+                "expected_run_number": 1,
+            },
+            auth=True,
+        )
+        assert st_unknown == 400
+        assert json.loads(raw_unknown.decode("utf-8"))["code"] == "voice_not_in_catalog"
+
+        # Legacy settings remain intact on disk (non-destructive)
+        with Project(proj_dir, create=False) as proj:
+            assert proj.setting("edition_purpose:en") == "commercial"
+            assert proj.setting("usage_mode") == "commercial"
+            assert proj.setting(f"edition_purpose:{TARGET}") == "corrupt_unknown_mode"
+
+        # 4) Project voice-preview fallback sentences for en, zh, and vi
         st_pen, _, raw_pen = _http(
             server,
             "POST",
-            "/api/projects/commercial-book/voices/preview",
-            body={"language": "en", "role": "narrator", "expected_run_number": 1},
+            "/api/projects/legacy-purpose-book/voices/preview",
+            body={"language": "en", "purpose": "commercial", "role": "narrator", "expected_run_number": 1},
             auth=True,
         )
         assert st_pen == 200
@@ -1400,7 +1420,7 @@ def test_commercial_voice_filtering_validation_per_edition_locks_and_preview_fal
         st_pzh, _, raw_pzh = _http(
             server,
             "POST",
-            "/api/projects/commercial-book/voices/preview",
+            "/api/projects/legacy-purpose-book/voices/preview",
             body={"language": "zh", "role": "narrator", "expected_run_number": 1},
             auth=True,
         )
@@ -1413,7 +1433,7 @@ def test_commercial_voice_filtering_validation_per_edition_locks_and_preview_fal
         st_pvi, _, raw_pvi = _http(
             server,
             "POST",
-            "/api/projects/commercial-book/voices/preview",
+            "/api/projects/legacy-purpose-book/voices/preview",
             body={"language": TARGET, "role": "narrator", "expected_run_number": 1},
             auth=True,
         )
@@ -1456,9 +1476,6 @@ def test_original_source_immutability_per_volume_mixed_books_and_preview(tmp_pat
         editions.record_volume_source_language(proj, 1, "en", origin="epub_metadata")
         proj.set_setting("volume_source_language:2", "zh-Hant")
         proj.set_setting("volume_source_language_origin:2", "epub_metadata")
-
-        editions.set_edition_purpose(proj, "en", "personal")
-        editions.set_edition_purpose(proj, "zh", "personal")
 
         with proj.script_transaction():
             proj.apply_analysis(
@@ -1724,13 +1741,13 @@ def test_original_source_immutability_per_volume_mixed_books_and_preview(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# 8. Direct editions / edition_exports APIs: no silent fallback to personal,
-#    legacy/known edition lookup, and fail-closed purpose propagation
+# 8. Direct studio_editing APIs: legacy/known edition discovery via actual data,
+#    no purpose field on EditionContext or voice revision, legacy keys ignored
 # ---------------------------------------------------------------------------
 
 
-def test_studio_editing_direct_editions_apis_and_no_silent_personal_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_studio_editing_direct_editions_discovery_and_legacy_purpose_ignored(
+    tmp_path: Path,
 ) -> None:
     from story_audiobook.web import studio_editing
     from story_audiobook.web.service import WebServiceError
@@ -1742,30 +1759,43 @@ def test_studio_editing_direct_editions_apis_and_no_silent_personal_fallback(
     )
 
     with Project(proj_dir, create=False) as proj:
-        # 1) Legacy subtag edition in translations ('en-gb') is preserved alongside canonical 'en'
+        # 1) Legacy subtag edition in translations ('en-gb') & export-only edition ('fr')
+        #    are discovered from actual edition data, while stale edition_purpose:de is ignored.
         with proj.script_transaction():
             proj.db.execute(
                 "INSERT INTO translations(span, language, generated, edited, stale) VALUES (?, 'en-gb', ?, NULL, 0)",
                 (ch1_spans[0], "Colourful autumn leaves."),
             )
-        editions.set_edition_purpose(proj, "en", "commercial")
+        proj.set_setting("audio_export:fr:all", json.dumps({"filename": "fr.mp3", "chapters": []}))
+        proj.set_setting("edition_purpose:de", "commercial")
+        proj.set_setting("edition_purpose:en", "corrupt_legacy_value")
+        proj.set_setting("usage_mode", "commercial")
+
         ctx_en = studio_editing.resolve_edition_context(proj, "en", require_existing=True)
         assert ctx_en.version == "en"
-        assert ctx_en.purpose == "commercial"
+        assert not hasattr(ctx_en, "purpose")
         assert "en-gb" in ctx_en.registered_editions
+        assert "fr" in ctx_en.registered_editions
+        assert "de" not in ctx_en.registered_editions
 
-        # Unknown non-legacy edition is still rejected with 404 edition_not_found
+        # Edition with only a stale edition_purpose:de setting and no actual data is rejected with 404
         with pytest.raises(WebServiceError) as err_info:
             studio_editing.resolve_edition_context(proj, "de", require_existing=True)
         assert err_info.value.status == 404
         assert err_info.value.code == "edition_not_found"
 
-        # 2) If editions.edition_purpose fails, read_edition_purpose MUST NOT silently fall back to 'personal'
-        def _boom(_proj: Project, _lang: str) -> Any:
-            raise RuntimeError("purpose store unavailable")
-
-        monkeypatch.setattr(editions, "edition_purpose", _boom)
-        with pytest.raises(RuntimeError, match="purpose store unavailable"):
-            studio_editing.read_edition_purpose(proj, "en")
-        with pytest.raises(RuntimeError, match="purpose store unavailable"):
-            studio_editing.resolve_edition_context(proj, "en", require_existing=True)
+        # 2) Voice revision token is deterministic and independent of legacy purpose settings
+        rev_commercial = studio_editing.compute_edition_voice_revision(
+            proj, 1, "en", "kokoro", reading_language="en"
+        )
+        proj.set_setting("edition_purpose:en", "personal")
+        proj.set_setting("usage_mode", "personal")
+        rev_personal = studio_editing.compute_edition_voice_revision(
+            proj, 1, "en", "kokoro", reading_language="en"
+        )
+        proj.set_setting("edition_purpose:en", "")
+        proj.set_setting("usage_mode", "")
+        rev_empty = studio_editing.compute_edition_voice_revision(
+            proj, 1, "en", "kokoro", reading_language="en"
+        )
+        assert rev_commercial == rev_personal == rev_empty

@@ -460,17 +460,20 @@ export function createTtsInstallModule(ctx) {
       ? detail.active_run_number
       : 1;
     const targetVolumeId = detail.selected_volume_id === undefined ? null : detail.selected_volume_id;
+    const refreshLang = actions.getEditionLanguage(detail);
     const dialogOpenAtStart = Boolean(els.voiceDialog && els.voiceDialog.open && state.pendingVoiceRole);
     const dialogRoleAtStart = dialogOpenAtStart ? state.pendingVoiceRole.role : null;
 
     try {
+      const refreshBody = {
+        expected_run_number: targetRunNumber,
+        volume_id: targetVolumeId,
+      };
+      if (refreshLang) refreshBody.language = refreshLang;
       const updated = await actions.apiRequest(`/api/projects/${encodeURIComponent(targetProjectId)}/voices/catalog/refresh`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          expected_run_number: targetRunNumber,
-          volume_id: targetVolumeId,
-        }),
+        body: JSON.stringify(refreshBody),
       });
       if (state.disposed) return null;
       const stillSameProject = Boolean(
@@ -524,6 +527,7 @@ export function createTtsInstallModule(ctx) {
         silent: true,
         background: true,
         skipAuxFetches: true,
+        language: refreshLang,
       }).catch(() => {});
       return updated;
     } catch (err) {
@@ -533,13 +537,14 @@ export function createTtsInstallModule(ctx) {
           silent: true,
           background: true,
           skipAuxFetches: true,
+          language: refreshLang,
         }).catch(() => null);
         if (!state.disposed && freshDetail && freshDetail.id === targetProjectId) {
           return refreshCurrentVoiceCatalogAfterInstall(engine, { allowStaleRetry: false });
         }
       }
       if (actions.isViewingScope(targetProjectId, targetVolumeId)) {
-        await actions.loadVoices(targetProjectId, targetVolumeId).catch(() => {});
+        await actions.loadVoices(targetProjectId, targetVolumeId, { language: refreshLang }).catch(() => {});
       }
       return null;
     }

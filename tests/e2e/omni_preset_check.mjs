@@ -148,6 +148,25 @@ async function attachWavFiles(session, fileMap) {
   }
 }
 
+async function selectSupportedLanguages(session, languages) {
+  const available = await session.evalJs(`Array.from(document.querySelectorAll('#omni-supported-languages input[type="checkbox"]')).map((el) => el.value)`);
+  assert.deepEqual(available.slice().sort(), ["vi", "en", "zh", "ja", "ko", "fr", "de", "es", "it", "pt", "ru", "hi", "th", "id"].sort());
+  await session.evalJs(`((languages) => {
+    for (const value of ${JSON.stringify(available)}) {
+      const input = document.querySelector('#omni-supported-languages input[value="' + value + '"]');
+      if (input.checked !== languages.includes(value)) input.click();
+    }
+  })(${JSON.stringify(languages)})`);
+  const selected = await session.evalJs(`Array.from(document.querySelectorAll('#omni-supported-languages input:checked')).map((el) => el.value).sort()`);
+  assert.deepEqual(selected, languages.slice().sort(), "Language choices must update through checkbox events");
+}
+
+function assertLanguagePart(formKeys, languages) {
+  const parts = formKeys.filter((key) => key.startsWith("supported_languages="));
+  assert.equal(parts.length, 1, "Capabilities must be one JSON array multipart text field");
+  assert.deepEqual(JSON.parse(parts[0].slice("supported_languages=".length)).sort(), languages.slice().sort());
+}
+
 async function setVoiceName(session, value) {
   await session.evalJs(`(() => {
     const inp = document.getElementById("omni-voice-name");
@@ -438,6 +457,7 @@ async function run() {
 
       // 2) No neutral file fails -> retains name & optional happy file, 0 POSTs
       await setVoiceName(session, "Nam");
+      await selectSupportedLanguages(session, ["vi", "en"]);
       await attachWavFiles(session, { happy: wavs.namHappy });
       await session.evalJs(`document.getElementById("omni-add-voice-submit-btn").click()`);
       const missingNeutralState = await session.evalJs(`({
@@ -525,6 +545,17 @@ async function run() {
       assert.equal(shortPosts[0].status, 400);
       assert.equal(shortPosts[0].isFormData, true, "Upload must use multipart FormData");
 
+      // A valid name/audio without any tags must be rejected locally, retaining files and name.
+      await attachWavFiles(session, { neutral: wavs.namNeutral });
+      await selectSupportedLanguages(session, []);
+      await clearFetchSpy(session);
+      await session.evalJs(`document.getElementById("omni-add-voice-submit-btn").click()`);
+      assert.equal((await readFetchSpy(session)).filter((f) => f.method === "POST").length, 0);
+      assert.equal(await session.evalJs(`document.getElementById("omni-add-voice-feedback").hidden`), false);
+      assert.equal(await session.evalJs(`document.getElementById("omni-voice-name").value`), "Nam");
+      assert.equal(await session.evalJs(`document.getElementById("omni-voice-file-neutral").files.length`), 1);
+      await selectSupportedLanguages(session, ["vi", "en"]);
+
       // 4) Select TWO neutral WAVs (multi-neutral) + optional happy (omitting sad/angry) -> double-click submit -> ONE 201 POST!
       await clearFetchSpy(session);
       await attachWavFiles(session, { neutral: [wavs.namNeutral, wavs.namNeutral2] });
@@ -553,6 +584,8 @@ async function run() {
       assert.equal(namPosts[0].responseJson?.count, 1);
       assert.equal(namPosts[0].responseJson?.voice?.label, "Nam");
       assert.equal(namPosts[0].responseJson?.voice?.language, "vi");
+      assertLanguagePart(namPosts[0].formKeys, ["vi", "en"]);
+      assert.deepEqual(namPosts[0].responseJson?.voice?.supported_languages, ["vi", "en"]);
       const namVoiceId = namPosts[0].responseJson.voice.id;
       assert.ok(typeof namVoiceId === "string" && namVoiceId.length > 0, "201 response must include non-empty voice.id");
       const respStr = JSON.stringify(namPosts[0].responseJson);
@@ -590,6 +623,7 @@ async function run() {
         label: "dialog opens for neutral-only Binh",
       });
       await setVoiceName(session, "Binh");
+      await selectSupportedLanguages(session, ["vi"]);
       await attachWavFiles(session, { neutral: wavs.binhNeutral });
       await session.evalJs(`document.getElementById("omni-add-voice-submit-btn").click()`);
       await session.waitFor(
@@ -655,6 +689,7 @@ async function run() {
         `Edit neutral hint should mention 1–8 max: ${editInit.existingNeutralText}`,
       );
       assert.equal(editInit.nameVal, "Nam");
+      assert.deepEqual(await session.evalJs(`Array.from(document.querySelectorAll('#omni-supported-languages input:checked')).map((el) => el.value)`), ["vi", "en"]);
       assert.equal(editInit.neutralRequired, false, "Edit mode must NOT require re-uploading neutral");
       assert.equal(editInit.primaryHidden, false, "2 existing neutral clips must expose primary neutral selector");
       assert.deepEqual(editInit.primaryOptions, ["1", "2"]);
@@ -707,6 +742,32 @@ async function run() {
       })`);
       assert.deepEqual(afterPatch1.samples, { neutral: 2, happy: 0, sad: 1, angry: 0 });
       assert.ok(afterPatch1.listLabels.includes("Nam Moi"));
+
+      // Tags-only edit: remove the reference language from capability tags without changing ID/audio/name.
+      await session.evalJs(`document.getElementById("settings-omni-edit-voice-btn").click()`);
+      await session.waitFor(`Boolean(document.getElementById("omni-add-voice-dialog").open)`, { label: "Tags-only editor opens" });
+      await selectSupportedLanguages(session, []);
+      await clearFetchSpy(session);
+      await session.evalJs(`document.getElementById("omni-add-voice-submit-btn").click()`);
+      assert.equal((await readFetchSpy(session)).filter((f) => f.method === "PATCH").length, 0);
+      assert.equal(await session.evalJs(`document.getElementById("omni-add-voice-feedback").hidden`), false);
+      await selectSupportedLanguages(session, ["en", "ja"]);
+      await clearFetchSpy(session);
+      await session.evalJs(`document.getElementById("omni-add-voice-submit-btn").click()`);
+      await session.waitFor(`!document.getElementById("omni-add-voice-dialog").open`, { label: "Tags-only edit saves" });
+      const tagPatches = (await readFetchSpy(session)).filter((f) => f.method === "PATCH");
+      assert.equal(tagPatches.length, 1);
+      assert.equal(tagPatches[0].status, 200);
+      assertLanguagePart(tagPatches[0].formKeys, ["en", "ja"]);
+      assert.equal(tagPatches[0].formKeys.some((key) => key.includes(":file:") || key.startsWith("name=")), false);
+      assert.equal(tagPatches[0].responseJson?.voice?.id, namVoiceId);
+      assert.equal(tagPatches[0].responseJson?.voice?.language, "vi");
+      assert.deepEqual(tagPatches[0].responseJson?.voice?.samples, afterPatch1.samples);
+      const displayedTags = await session.evalJs(`({
+        list: Array.from(document.querySelectorAll('#settings-voice-library-list .settings-voice-item[data-voice-id=' + CSS.escape(${JSON.stringify(namVoiceId)}) + '] [data-lang]')).map((el) => el.dataset.lang),
+        detail: Array.from(document.querySelectorAll('#settings-omni-detail-lang [data-lang]')).map((el) => el.dataset.lang),
+      })`);
+      assert.deepEqual(displayedTags, { list: ["en", "ja"], detail: ["en", "ja"] }, "List/detail show declared capabilities after removing reference-language tag");
 
       // 7) Second Edit on "Nam Moi": replace whole neutral set with 1 new WAV (disables primary selector while file picked)
       await session.evalJs(`document.getElementById("settings-omni-edit-voice-btn").click()`);
@@ -806,6 +867,7 @@ async function run() {
         label: "dialog opens for duplicate check",
       });
       await setVoiceName(session, "nam moi");
+      await selectSupportedLanguages(session, ["vi"]);
       await attachWavFiles(session, { neutral: wavs.namNeutral });
       await session.evalJs(`document.getElementById("omni-add-voice-submit-btn").click()`);
       await session.waitFor(
@@ -893,6 +955,7 @@ async function run() {
         label: "OmniVoice add dialog opens from role chooser",
       });
       await setVoiceName(session, "Lan");
+      await selectSupportedLanguages(session, ["vi", "en", "ja"]);
       await attachWavFiles(session, { neutral: wavs.lanNeutral });
       await session.evalJs(`document.getElementById("omni-add-voice-submit-btn").click()`);
       await session.waitFor(`!document.getElementById("omni-add-voice-dialog").open`, {
@@ -918,6 +981,7 @@ async function run() {
       assert.equal(lanPosts[0].responseJson?.count, 2, "Count must increment +1 once (1 -> 2)");
       assert.equal(lanPosts[0].responseJson?.voice?.label, "Lan");
       assert.equal(lanPosts[0].responseJson?.voice?.language, "vi");
+      assertLanguagePart(lanPosts[0].formKeys, ["vi", "en", "ja"]);
       const lanVoiceId = lanPosts[0].responseJson.voice.id;
       assert.equal(
         fetchLog.filter((f) => f.url.includes("/voices/assign")).length,
@@ -980,6 +1044,7 @@ async function run() {
         return { voicesRes, omniRes, statusRes };
       })()`);
       assert.equal(postReload.omniRes.count, 2, "GET /api/tts/omnivoice/voices must persist count=2 after reload");
+      assert.deepEqual(postReload.omniRes.voices.find((v) => v.id === lanVoiceId)?.supported_languages, ["vi", "en", "ja"]);
       assert.equal(postReload.voicesRes.catalog_count, 2, "Project catalog_count must persist 2 after reload");
       assert.equal(postReload.voicesRes.tts_ready, true, "OmniVoice tts_ready must be true after reload");
       const ttsComp = postReload.statusRes.readiness.components.find((c) => c.key === "tts");
@@ -1136,6 +1201,7 @@ async function run() {
 
       // Trigger server-localized EN 409 error (duplicate "Lan Moi") and verify name + files retained
       await setVoiceName(session, "Lan Moi");
+      await selectSupportedLanguages(session, ["vi", "en", "ja"]);
       await attachWavFiles(session, { neutral: wavs.lanNeutral, happy: wavs.lanHappy });
       await session.evalJs(`document.getElementById("omni-add-voice-submit-btn").click()`);
       await session.waitFor(
@@ -1170,6 +1236,7 @@ async function run() {
       assert.deepEqual([viRetained.neutral, viRetained.happy, viRetained.sad, viRetained.angry], ["Trung tính", "Vui", "Buồn", "Giận"]);
       assert.equal(viRetained.nameVal, "Lan Moi", "Name must be retained across locale switch while dialog is open");
       assert.deepEqual(viRetained.fileCounts, [1, 1, 0, 0], "Selected files must be retained across locale switch");
+      assert.deepEqual(await session.evalJs(`Array.from(document.querySelectorAll('#omni-supported-languages input:checked')).map((el) => el.value)`), ["vi", "en", "ja"]);
 
       await session.evalJs(`document.getElementById("omni-add-voice-cancel-btn").click()`);
       await session.waitFor(`!document.getElementById("omni-add-voice-dialog").open`, {

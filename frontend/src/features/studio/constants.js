@@ -36,7 +36,7 @@ export function isCpuOnlyTtsEngine(engine) {
   return TTS_CPU_ONLY_ENGINES.has(cleaned);
 }
 
-export const SOURCE_PRESET_CODES = new Set(["vi", "en", "zh", "ja", "ko"]);
+export { CANONICAL_EDITION_LANGUAGES, SOURCE_PRESET_CODES } from "../../i18n/languages.js";
 export const SOURCE_BCP47_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
 export const TTS_INSTALL_POLL_MS = 700;
 export const TTS_INSTALL_ACTIVE_STORAGE_KEY = "story_audiobook_tts_install_active";

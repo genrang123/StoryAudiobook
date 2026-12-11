@@ -6,7 +6,6 @@ import {
   useWorkspaceAndOutputEvents,
 } from "../StudioEvents.jsx";
 import {
-  WorkspaceEditionRightsNote,
   WorkspaceReaderSubtitle,
 } from "./Workspace.jsx";
 import { WorkspacePhasePanel } from "./WorkspacePhase.jsx";
@@ -27,18 +26,17 @@ import {
   useLocalizedSakugaTabsRef,
 } from "../../../i18n/index.jsx";
 
-const EDITION_PURPOSE_OPTIONS = [
-  { value: "personal", label: "Nghe cá nhân" },
-  { value: "commercial", label: "Để bán" },
-];
+import {
+  BASE_LANGUAGE_KEYS,
+  CANONICAL_EDITION_LANGUAGES,
+} from "../../../i18n/languages.js";
 
 const EDITION_SOURCE_OPTIONS = [
   { value: "", label: "Chọn ngôn ngữ gốc…" },
-  { value: "vi", label: "Tiếng Việt" },
-  { value: "en", label: "Tiếng Anh" },
-  { value: "zh", label: "Tiếng Trung" },
-  { value: "ja", label: "Tiếng Nhật" },
-  { value: "ko", label: "Tiếng Hàn" },
+  ...CANONICAL_EDITION_LANGUAGES.map((code) => ({
+    value: code,
+    label: BASE_LANGUAGE_KEYS[code] || code,
+  })),
   { value: "other", label: "Ngôn ngữ khác (mã BCP47)…" },
 ];
 
@@ -55,7 +53,6 @@ export function ReaderHeader() {
 
   const headerRootRef = useLocalizedRootRef();
   const editionLangRef = useRef(null);
-  const editionPurposeRef = useRef(null);
   const editionSourceSelectRef = useRef(null);
   const editionSourceCustomRef = useRef(null);
   const phaseStripRef = useRef(null);
@@ -74,10 +71,6 @@ export function ReaderHeader() {
     value: edition.languageValue,
     disabled: edition.languageDisabled,
     options: edition.languageOptions,
-  });
-  useSakugaSelectSync(editionPurposeRef, {
-    value: edition.purposeValue,
-    disabled: edition.purposeDisabled,
   });
   useSakugaSelectSync(editionSourceSelectRef, {
     value: edition.sourceBar.selectValue,
@@ -105,10 +98,6 @@ export function ReaderHeader() {
     workspaceEvents,
     "editionLanguageSelect",
   );
-  const { ref: editionPurposeEventRef, ...editionPurposeEventProps } = bindStudioControlProps(
-    workspaceEvents,
-    "editionPurposeSelect",
-  );
   const { ref: editionSourceSelectEventRef, ...editionSourceSelectEventProps } =
     bindStudioControlProps(workspaceEvents, "editionSourceSelect");
   const { ref: editionSourceCustomEventRef, ...editionSourceCustomEventProps } =
@@ -124,9 +113,6 @@ export function ReaderHeader() {
 
   const mergedEditionLangRef = useLocalizedSakugaSelectRef(
     composeRefs(editionLangRef, editionLangEventRef),
-  );
-  const mergedEditionPurposeRef = useLocalizedSakugaSelectRef(
-    composeRefs(editionPurposeRef, editionPurposeEventRef),
   );
   const mergedEditionSourceRef = useLocalizedSakugaSelectRef(
     composeRefs(editionSourceSelectRef, editionSourceSelectEventRef),
@@ -235,7 +221,7 @@ export function ReaderHeader() {
         id="edition-bar"
         className="edition-bar"
         role="region"
-        aria-label={t("Bản ngôn ngữ và mục đích sử dụng")}
+        aria-label={t("Bản ngôn ngữ")}
         data-i18n-attrs="aria-label"
         hidden={edition.hidden}
       >
@@ -265,27 +251,6 @@ export function ReaderHeader() {
               ))}
             </sakuga-select>
           </div>
-          <div className="edition-field">
-            <label className="edition-field-label" htmlFor="edition-purpose-select" data-i18n="">
-              {t("Mục đích")}
-            </label>
-            <sakuga-select
-              id="edition-purpose-select"
-              ref={mergedEditionPurposeRef}
-              className="edition-select"
-              label={t("Mục đích sử dụng")}
-              data-i18n-attrs="label"
-              value={edition.purposeValue}
-              disabled={edition.purposeDisabled || undefined}
-              {...editionPurposeEventProps}
-            >
-              {EDITION_PURPOSE_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value} data-i18n="">
-                  {t(opt.label)}
-                </option>
-              ))}
-            </sakuga-select>
-          </div>
           <div className="edition-badges inline-flex flex-wrap items-center">
             <span
               id="edition-mode-badge"
@@ -294,14 +259,6 @@ export function ReaderHeader() {
               hidden={edition.modeBadge.hidden}
             >
               {edition.modeBadge.text}
-            </span>
-            <span
-              id="edition-rights-pill"
-              className={edition.rightsPill.className}
-              data-rights-state={edition.rightsPill.rightsState}
-              hidden={edition.rightsPill.hidden}
-            >
-              {edition.rightsPill.text}
             </span>
             <span
               id="edition-rebuild-pill"
@@ -386,23 +343,6 @@ export function ReaderHeader() {
               </button>
             </sakuga-action>
           </div>
-        </div>
-
-        <div
-          id="edition-rights-note"
-          className={edition.rightsNote.className}
-          role="status"
-          aria-live="polite"
-          hidden={edition.rightsNote.hidden}
-        >
-          {!edition.rightsNote.hidden ? (
-            <WorkspaceEditionRightsNote
-              noteText={edition.rightsNote.noteText}
-              disclosureText={edition.rightsNote.disclosureText}
-              licenseUrl={edition.rightsNote.licenseUrl}
-              licenseLabel={edition.rightsNote.licenseLabel}
-            />
-          ) : null}
         </div>
       </div>
 

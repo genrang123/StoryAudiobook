@@ -392,29 +392,3 @@ export function WorkspaceReaderSubtitle({
     </>
   );
 }
-
-export function WorkspaceEditionRightsNote({
-  noteText = "",
-  disclosureText = "",
-  licenseUrl = "",
-  licenseLabel = "",
-}) {
-  return (
-    <>
-      {noteText ? <span>{noteText}</span> : null}
-      {disclosureText ? (
-        <span className="edition-rights-disclosure">
-          {noteText ? ` ${disclosureText} ` : `${disclosureText} `}
-          <a
-            className="inline-license-link"
-            href={licenseUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            {licenseLabel}
-          </a>
-        </span>
-      ) : null}
-    </>
-  );
-}

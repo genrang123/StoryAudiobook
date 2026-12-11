@@ -1,5 +1,5 @@
 // Real Chromium/Edge CDP acceptance check for StoryAudiobook multilingual Studio workflow:
-// 1. Load materialized EN original edition (vi/en/zh selector, original read-only cards, EN merged URL SHA-256)
+// 1. Open the English original and verify its edition selector, read-only cards and merged audio digest.
 // 2. Switch to Mandarin (zh) -> inline edit sentence -> preview edited sentence audio -> save edit
 // 3. Verify retained 'Previous Export' (Bản xuất trước) appears and plays in listening dock
 // 4. Switch back to EN -> reload page -> verify EN persists and saved old EN URL returns identical bytes
@@ -83,7 +83,9 @@ async function main() {
       })()`);
 
       assert.equal(enState.langVal, "en", `Expected initial edition 'en', got ${enState.langVal}`);
-      assert.deepEqual(enState.options, ["vi", "en", "zh"], `Expected candidate keys vi/en/zh, got ${JSON.stringify(enState.options)}`);
+      assert.deepEqual(enState.options, [
+        "vi", "en", "zh", "ja", "ko", "fr", "de", "es", "it", "pt", "ru", "hi", "th", "id",
+      ]);
       assert.ok(enState.mergedHref.includes("language=en"), `Expected EN merged download link: ${enState.mergedHref}`);
       assert.equal(enState.editButtons, 0, "Original EN mode must not expose inline sentence edit buttons");
       assert.equal(enState.textareas, 0, "Original EN mode must have zero textareas");

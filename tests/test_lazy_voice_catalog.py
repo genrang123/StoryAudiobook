@@ -504,7 +504,14 @@ def test_http_get_voices_and_project_refresh_never_start_runtime_or_write_settin
             assert st_ov == 200
             assert json.loads(raw_ov.decode("utf-8")) == {
                 "engine": "omnivoice",
-                "voices": [{"id": grouped_id, "label": "Minh Anh", "language": "vi"}],
+                "voices": [
+                    {
+                        "id": grouped_id,
+                        "label": "Minh Anh",
+                        "language": "vi",
+                        "supported_languages": ["vi"],
+                    }
+                ],
                 "count": 1,
             }
 
@@ -996,7 +1003,8 @@ def test_active_synth_job_guard_caller_injection_and_legacy_tts_probe(
 
         # Clear fake active job so project write operations can verify caller load_catalog_fn injection
         svc._jobs.clear()  # pyright: ignore[reportPrivateUsage]
-        st_ref, _, _ = _http(
+        before_ref_snap = machine.snapshot()
+        st_ref, _, raw_ref = _http(
             server,
             "POST",
             "/api/projects/inj-book/voices/catalog/refresh",
@@ -1005,6 +1013,11 @@ def test_active_synth_job_guard_caller_injection_and_legacy_tts_probe(
         )
         assert st_ref == 200
         assert custom_loader_calls == [("kokoro", "vi")]
+        ref_payload = json.loads(raw_ref.decode("utf-8"))
+        assert ref_payload["engine"] == "kokoro"
+        assert ref_payload["tts_ready"] is True
+        assert [v["id"] for v in ref_payload["catalog_voices"]] == ["custom_v1"]
+        assert machine.snapshot() == before_ref_snap
 
         # Legacy POST /api/settings/probe/tts remains intact
         st_pr, _, raw_pr = _http(
@@ -1086,3 +1099,121 @@ def test_project_voices_exposes_discoverable_omni_catalog_without_model_weights(
         assert machine.snapshot() == initial_settings
     finally:
         _stop_server(server, thread)
+
+
+def test_custom_catalog_loader_prefers_compatible_alternate_and_blocks_cross_language_voices(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Caller-injected load_catalog_fn prefers a configured compatible alternate and never exposes wrong-language voices."""
+    _forbid_runtime_start(monkeypatch)
+
+    # 1) When a usable compatible alternate (VieNeu) IS configured alongside global Kokoro,
+    #    target 'vi' prefers VieNeu instead of falling back to Kokoro (without mutating global settings).
+    lib_alt = tmp_path / "lib-alt"
+    kokoro_prof = _create_kokoro_onnx_fixture(tmp_path / "kokoro-alt")
+    vieneu_prof = _create_desktop_vieneu_fixture(tmp_path / "vieneu-alt")
+    initial_alt = {
+        "tts/engine": "kokoro",
+        "tts/python": kokoro_prof["python"],
+        "tts/model": kokoro_prof["model"],
+        "tts/device": "cpu",
+        "tts/profiles/kokoro/python": kokoro_prof["python"],
+        "tts/profiles/kokoro/model": kokoro_prof["model"],
+        "tts/profiles/kokoro/device": "cpu",
+        "tts/profiles/vieneu/python": vieneu_prof["python"],
+        "tts/profiles/vieneu/model": vieneu_prof["model"],
+        "tts/profiles/vieneu/device": "cpu",
+        "tts/profiles/vieneu/hf_cache": vieneu_prof["hf_cache"],
+    }
+    machine_alt = _FakeMachine(initial_alt)
+    svc_alt = WebService(
+        lib_alt,
+        machine=machine_alt,
+        installed_tts_fn=lambda _e: {"python": "", "model": "", "device": "cpu", "hf_cache": ""},
+    )
+    proj_alt = lib_alt / "vi-alt"
+    src_alt = tmp_path / "vi-alt.txt"
+    src_alt.write_text("Xin chào.", encoding="utf-8")
+    with Project(proj_alt, create=True) as proj:
+        proj.append_volume(src_alt, [DraftChapter("Ch 1", "Xin chào.")])
+
+    alt_calls: list[tuple[str, str]] = []
+
+    def _alt_loader(cfg: TtsConfig, lang: str) -> list[Voice]:
+        alt_calls.append((cfg.engine, lang))
+        return [Voice(id="Vĩnh", label="Vĩnh", language=lang)]
+
+    ctrl_alt = WebStudioController(svc_alt, load_catalog_fn=_alt_loader)
+    srv_alt = create_server(library_dir=lib_alt, port=0, service=svc_alt, studio_controller=ctrl_alt)
+    t_alt = _start_server(srv_alt)
+    try:
+        st_alt, _, raw_alt = _http(
+            srv_alt,
+            "POST",
+            "/api/projects/vi-alt/voices/catalog/refresh",
+            body={"expected_run_number": 1},
+            auth=True,
+        )
+        assert st_alt == 200
+        assert alt_calls == [("vieneu", "vi")]
+        assert json.loads(raw_alt.decode("utf-8"))["engine"] == "vieneu"
+        assert machine_alt.snapshot() == initial_alt
+    finally:
+        _stop_server(srv_alt, t_alt)
+
+    # 2) When custom loader returns ONLY wrong-language voices ('en' for 'vi'), they are never
+    #    cached/exposed as valid 'vi' voices and readiness remains 'missing'.
+    lib_mismatch = tmp_path / "lib-mismatch"
+    initial_mm = {
+        "tts/engine": "kokoro",
+        "tts/python": kokoro_prof["python"],
+        "tts/model": kokoro_prof["model"],
+        "tts/device": "cpu",
+        "tts/profiles/kokoro/python": kokoro_prof["python"],
+        "tts/profiles/kokoro/model": kokoro_prof["model"],
+        "tts/profiles/kokoro/device": "cpu",
+    }
+    machine_mm = _FakeMachine(initial_mm)
+    svc_mm = WebService(
+        lib_mismatch,
+        machine=machine_mm,
+        installed_tts_fn=lambda _e: {"python": "", "model": "", "device": "cpu", "hf_cache": ""},
+    )
+    proj_mm = lib_mismatch / "vi-mismatch"
+    with Project(proj_mm, create=True) as proj:
+        proj.append_volume(src_alt, [DraftChapter("Ch 1", "Xin chào.")])
+
+    mm_calls: list[tuple[str, str]] = []
+
+    def _wrong_lang_loader(cfg: TtsConfig, lang: str) -> list[Voice]:
+        mm_calls.append((cfg.engine, lang))
+        return [Voice(id="af_heart", label="Heart (EN)", language="en-US")]
+
+    ctrl_mm = WebStudioController(svc_mm, load_catalog_fn=_wrong_lang_loader)
+    srv_mm = create_server(library_dir=lib_mismatch, port=0, service=svc_mm, studio_controller=ctrl_mm)
+    t_mm = _start_server(srv_mm)
+    try:
+        st_mm, _, raw_mm = _http(
+            srv_mm,
+            "POST",
+            "/api/projects/vi-mismatch/voices/catalog/refresh",
+            body={"expected_run_number": 1},
+            auth=True,
+        )
+        assert st_mm == 200
+        assert mm_calls == [("kokoro", "vi")]
+        mm_payload = json.loads(raw_mm.decode("utf-8"))
+        assert mm_payload["engine"] == "vieneu"
+        assert mm_payload["tts_ready"] is False
+        assert mm_payload["catalog_voices"] == []
+        with Project(proj_mm) as proj:
+            readiness = svc_mm.evaluate_edition_readiness(
+                svc_mm._effective_project_settings(proj),  # pyright: ignore[reportPrivateUsage]
+                "vi",
+                project=proj,
+            )
+            assert readiness.tts.state == "missing"
+        assert machine_mm.snapshot() == initial_mm
+    finally:
+        _stop_server(srv_mm, t_mm)

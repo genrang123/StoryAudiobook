@@ -1,4 +1,4 @@
-"""Focused tests for language-pinned media URLs, retained 'previous' merged exports, reset/delete cleanup, and commercial download provenance."""
+"""Focused tests for language-pinned media URLs, retained 'previous' merged exports, reset/delete cleanup, and legacy commercial settings compatibility."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ import pytest
 from story_audiobook.pipeline import backend, workflow
 from story_audiobook.projects import (
     audio_integrity,
-    commercial_provenance,
     edition_exports,
     editions,
     project_runs,
@@ -26,7 +25,6 @@ from story_audiobook.projects import (
 )
 from story_audiobook.projects.importers import DraftChapter
 from story_audiobook.projects.store import AnalysisSpan, Project
-from story_audiobook.speech import commercial_voices
 from story_audiobook.speech.local_tts import Voice
 from story_audiobook.web import service as web_service_mod
 from story_audiobook.web.http_server import WebServer, create_server
@@ -603,160 +601,91 @@ def test_previous_export_revocation_on_reset_delete_inactive_run_and_owned_bytes
         _teardown_server(svc, server, thread)
 
 
-def test_commercial_download_provenance_gate_blocks_personal_relabel_and_allows_attested(
+def test_legacy_commercial_settings_ignored_for_chapter_merged_and_previous_exports(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Commercial downloads (chapter/merged/previous) enforce actual recorded voice provenance and reject relabeled personal artifacts."""
+    """Legacy edition_purpose/usage_mode settings are ignored non-destructively while safe media pins remain enforced."""
     audio_integrity.clear_digest_cache()
     lib_dir = tmp_path / "library"
-    proj_dir = lib_dir / "commercial-gate"
+    proj_dir = lib_dir / "legacy-commercial-settings"
     ch_ids, _ = _seed_multilingual_project(proj_dir, tmp_path, volumes=1)
 
     ch_info, merged_path, merged_bytes, merged_sha = _populate_edition_audio(
-        proj_dir, language="vi", chapter_ids=ch_ids, tag="vi-comm", scope="all"
+        proj_dir, language="vi", chapter_ids=ch_ids, tag="vi-legacy", scope="all"
     )
     with Project(proj_dir, create=False) as proj:
         editions.set_selected_edition_language(proj, "vi")
-        editions.set_edition_purpose(proj, "vi", "personal")
+        proj.set_setting("edition_purpose:vi", "commercial")
+        proj.set_setting("edition_purpose:en", "corrupt_legacy_mode")
+        proj.set_setting("usage_mode", "commercial")
 
     svc, _, server, thread = _make_server(lib_dir)
     try:
-        # 1) Personal edition allows chapter & merged downloads without commercial provenance
-        st_d, _, raw_d = _http(server, "GET", "/api/projects/commercial-gate?volume_id=all")
+        # 1) Project detail exposes no purpose/rights/commercial keys even with legacy commercial settings in SQLite
+        st_d, _, raw_d = _http(server, "GET", "/api/projects/legacy-commercial-settings?volume_id=all")
         assert st_d == 200
         det = json.loads(raw_d)
+        for forbidden_key in (
+            "purpose",
+            "purposes",
+            "available_purposes",
+            "rights",
+            "rights_state",
+            "rights_message",
+            "commercial_ready",
+            "commercial_eligible",
+        ):
+            assert forbidden_key not in det["edition"]
+        assert "purpose" not in det["job"]
+
+        # 2) Chapter and merged downloads succeed normally without any commercial provenance/manifest
         ch_dl_url = str(det["chapters"][0]["download_url"])
         mg_dl_url = str(det["merged_audio"]["download_url"])
-        assert _http(server, "GET", ch_dl_url)[0] == 200
-        assert _http(server, "GET", mg_dl_url)[0] == 200
+        st_ch_dl, hdr_ch_dl, body_ch_dl = _http(server, "GET", ch_dl_url)
+        assert st_ch_dl == 200
+        assert body_ch_dl == ch_info[ch_ids[0]][1]
+        assert "attachment" in hdr_ch_dl["content-disposition"]
 
-        # 2) Switch personal -> commercial WITHOUT verified commercial provenance -> CANNOT relabel personal artifact!
+        st_mg_dl, hdr_mg_dl, body_mg_dl = _http(server, "GET", mg_dl_url)
+        assert st_mg_dl == 200
+        assert body_mg_dl == merged_bytes
+        assert "attachment" in hdr_mg_dl["content-disposition"]
+
+        # 3) Archived previous export download also succeeds normally and exposes no commercial_* fields
         with Project(proj_dir, create=False) as proj:
-            editions.set_edition_purpose(proj, "vi", "commercial")
-
-        st_blk_ch, _, raw_blk_ch = _http(server, "GET", ch_dl_url)
-        assert st_blk_ch == 403 and json.loads(raw_blk_ch)["code"] == "missing_commercial_provenance"
-        st_blk_mg, _, raw_blk_mg = _http(server, "GET", mg_dl_url)
-        assert st_blk_mg == 403 and json.loads(raw_blk_mg)["code"] == "missing_commercial_manifest"
-
-        # Also block previous_export download when archived from unverified personal artifact!
-        with Project(proj_dir, create=False) as proj:
-            edition_exports.archive_current_export_as_previous(proj, "vi", "all", reason="edited")
+            snap = edition_exports.archive_current_export_as_previous(proj, "vi", "all", reason="edited")
+            assert snap is not None
             with proj.script_transaction():
                 proj.invalidate_audio(ch_ids[0], "vi")
-        st_p_blk, _, raw_p_blk = _http(server, "GET", "/api/projects/commercial-gate?volume_id=all")
-        assert st_p_blk == 200
-        prev_blk = json.loads(raw_p_blk)["previous_export"]
-        assert prev_blk is not None and prev_blk["commercial_eligible"] is False
-        st_blk_prev, _, _ = _http(server, "GET", str(prev_blk["download_url"]))
-        assert st_blk_prev == 403
 
-        # 3) Record genuine VieNeu v3 Turbo shipped-preset commercial attestations (with pinned asset digest)
-        pinned_digest = commercial_voices.pinned_vieneu_asset_digest("cpu")
-        assert pinned_digest
-        cleared_voice = "Bình" if "Bình" in commercial_voices.VIENEU_V3_TURBO_SHIPPED_PRESET_IDS else sorted(
-            commercial_voices.VIENEU_V3_TURBO_SHIPPED_PRESET_IDS
-        )[0]
-        assessment = commercial_voices.CommercialEngineAssessment(
-            engine="vieneu",
-            device="cpu",
-            status="eligible",
-            eligible=True,
-            eligible_voice_ids=commercial_voices.VIENEU_V3_TURBO_SHIPPED_PRESET_IDS,
-            model_identity="vieneu:pnnbao-ump/VieNeu-TTS-0.3B-q4-gguf",
-            asset_digest=pinned_digest,
-            license_basis=commercial_voices.VIENEU_LICENSE_BASIS,
-            reason="Verified pinned VieNeu v3 Turbo shipped presets.",
+        st_p, _, raw_p = _http(server, "GET", "/api/projects/legacy-commercial-settings?volume_id=all")
+        assert st_p == 200
+        prev_info = json.loads(raw_p)["previous_export"]
+        assert prev_info is not None
+        assert prev_info["sha256"] == merged_sha
+        assert "commercial_eligible" not in prev_info
+        assert "commercial_reason" not in prev_info
+        prev_dl_url = str(prev_info["download_url"])
+        st_prev_dl, hdr_prev_dl, body_prev_dl = _http(server, "GET", prev_dl_url)
+        assert st_prev_dl == 200
+        assert body_prev_dl == merged_bytes
+        assert "attachment" in hdr_prev_dl["content-disposition"]
+
+        # 4) Actual stale revision pin and tamper checks remain strictly enforced fail-closed
+        stale_prev_url = prev_dl_url.replace(
+            f"rev={prev_info['audio_revision']}",
+            "rev=000000000000000000000000",
         )
+        st_stale, _, raw_stale = _http(server, "GET", stale_prev_url)
+        assert st_stale == 409
+        assert json.loads(raw_stale)["code"] == "stale_revision"
 
+        # 5) Legacy settings in SQLite were neither destructively migrated nor deleted
         with Project(proj_dir, create=False) as proj:
-            # Restore current=1 and clear old unverified previous archive
-            proj.db.execute("DELETE FROM settings WHERE name=?", (edition_exports.previous_setting_key("vi", "all"),))
-            for cid in ch_ids:
-                proj.db.execute("UPDATE audio SET current=1 WHERE chapter=? AND version='vi'", (cid,))
-                fp = f"fp-vi-vi-comm-ch{cid}"
-                p_ch, _, ch_sha = ch_info[cid]
-                st_ch = p_ch.stat()
-                prov = commercial_provenance.build_chapter_voice_provenance(
-                    chapter_id=cid,
-                    version="vi",
-                    audio_fingerprint=fp,
-                    file_sha256=ch_sha,
-                    file_size=st_ch.st_size,
-                    file_mtime_ns=st_ch.st_mtime_ns,
-                    used_voice_ids=[cleared_voice],
-                    role_voices={"narrator": [cleared_voice]},
-                    clip_count=1,
-                    assessment=assessment,
-                )
-                assert prov["eligible"] is True
-                commercial_provenance.save_chapter_voice_provenance(proj, cid, "vi", prov)
-            proj.db.commit()
-            manifest = commercial_provenance.record_merged_commercial_manifest(
-                proj,
-                proj.chapters(),
-                "vi",
-                None,
-                file_path=merged_path,
-                file_sha256=merged_sha,
-            )
-            assert manifest["eligible"] is True
-
-        # Now chapter AND merged commercial downloads succeed!
-        assert _http(server, "GET", ch_dl_url)[0] == 200
-        assert _http(server, "GET", mg_dl_url)[0] == 200
-
-        # Archive verified commercial merged export, then overwrite chapter 1 with an unverified Kokoro voice
-        # AND remove the live merged commercial manifest to prove archived attestations stay self-contained!
-        with Project(proj_dir, create=False) as proj:
-            snap_ok = edition_exports.archive_current_export_as_previous(proj, "vi", "all", reason="edited")
-            assert snap_ok is not None
-            assert snap_ok.raw_receipt["commercial_manifest"]["file_sha256"] == merged_sha
-            proj.set_setting(commercial_provenance.merged_manifest_key("vi", "all"), "")
-            # Overwrite Ch 1 provenance with non-commercial Kokoro voice & invalidate audio
-            ch1_path, _, ch1_sha = ch_info[ch_ids[0]]
-            st1 = ch1_path.stat()
-            bad_prov = commercial_provenance.build_chapter_voice_provenance(
-                chapter_id=ch_ids[0],
-                version="vi",
-                audio_fingerprint="fp-vi-kokoro-new",
-                file_sha256=ch1_sha,
-                file_size=st1.st_size,
-                file_mtime_ns=st1.st_mtime_ns,
-                used_voice_ids=["af_heart"],
-                role_voices={"narrator": ["af_heart"]},
-                engine="kokoro",
-                device="cpu",
-                model_identity="kokoro:v1.0",
-            )
-            commercial_provenance.save_chapter_voice_provenance(proj, ch_ids[0], "vi", bad_prov)
-            with proj.script_transaction():
-                proj.invalidate_audio(ch_ids[0], "vi")
-
-            # Passing a wrong-bytes open handle against the archived manifest MUST fail closed!
-            wrong_file = tmp_path / "wrong-handle.mp3"
-            wrong_file.write_bytes(b"ID3" + b"NOT-THE-ATTESTED-PREVIOUS-BYTES" * 16)
-            with wrong_file.open("rb") as wrong_handle:
-                mismatch_decision = edition_exports.check_commercial_download_allowed(
-                    proj,
-                    language="vi",
-                    artifact_kind="previous",
-                    scope="all",
-                    file_sha256=merged_sha,
-                    receipt_payload=snap_ok.raw_receipt,
-                    file_handle=wrong_handle,
-                )
-            assert mismatch_decision.allowed is False
-            assert mismatch_decision.code == "audio_file_digest_mismatch"
-
-        # Retained previous export was genuinely produced with verified VieNeu shipped preset -> allowed!
-        st_p_ok, _, raw_p_ok = _http(server, "GET", "/api/projects/commercial-gate?volume_id=all")
-        assert st_p_ok == 200
-        prev_ok = json.loads(raw_p_ok)["previous_export"]
-        assert prev_ok is not None and prev_ok["commercial_eligible"] is True
-        st_dl_prev_ok, _, body_prev_ok = _http(server, "GET", str(prev_ok["download_url"]))
-        assert st_dl_prev_ok == 200 and body_prev_ok == merged_bytes
+            assert proj.setting("edition_purpose:vi") == "commercial"
+            assert proj.setting("edition_purpose:en") == "corrupt_legacy_mode"
+            assert proj.setting("usage_mode") == "commercial"
+            assert merged_path.is_file()
     finally:
         _teardown_server(svc, server, thread)
 

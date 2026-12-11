@@ -10,6 +10,7 @@ import re
 from typing import Any, Literal
 
 from ..pipeline.readiness import ComponentStatus, ReadinessReport
+from ..projects.editions import primary_language_code
 
 __all__ = [
     "DEFAULT_LOCALE",
@@ -255,6 +256,12 @@ _EN_CATALOG: dict[str, CatalogEntry] = {
     "Chưa có chương nào được bật trong phạm vi.": "No chapters are enabled in this scope.",
     "Studio web hiện chỉ hỗ trợ ngôn ngữ đích tiếng Việt (vi), chưa hỗ trợ '{target_lang}'.": (
         "Web Studio currently supports Vietnamese (vi) as the target language only; '{target_lang}' is not supported yet."
+    ),
+    "Ngôn ngữ đích '{target_lang}' chưa được Studio web hỗ trợ (các mã hỗ trợ: {supported}).": (
+        "Target language '{target_lang}' is not supported by Web Studio yet (supported: {supported})."
+    ),
+    "Ngôn ngữ bản xuất bản không hợp lệ hoặc chưa được hỗ trợ (các mã hỗ trợ: {supported}).": (
+        "Edition language is invalid or not supported yet (supported: {supported})."
     ),
     "Có yêu cầu AI trước đó chưa rõ kết quả và có thể đã tính phí. Cần xác nhận rõ trước khi gửi lại.": (
         "A previous AI request has an unknown outcome and may have already been billed. "
@@ -961,6 +968,12 @@ _EN_CATALOG: dict[str, CatalogEntry] = {
     "Không thể lưu mã giọng không có trong danh mục giọng đang nạp.": (
         "Cannot save a voice ID that is not in the loaded voice catalog."
     ),
+    "Giọng đọc này không hỗ trợ ngôn ngữ của bản sách đang chọn.": (
+        "This voice does not support the language of the selected edition."
+    ),
+    "Giọng đọc này không tương thích với ngôn ngữ của bản sách đang chọn.": (
+        "This voice is not compatible with the language of the selected edition."
+    ),
     "Giọng này không nằm trong danh sách cho phép (whitelist) đã lưu.": (
         "This voice is not in the saved allowed voice list (whitelist)."
     ),
@@ -987,6 +1000,9 @@ _EN_CATALOG: dict[str, CatalogEntry] = {
     ),
     "Thiếu tên bộ đọc TTS ('vieneu', 'omnivoice' hoặc 'kokoro').": (
         "Choose a voice engine ('vieneu', 'omnivoice' or 'kokoro')."
+    ),
+    "Thiếu tên bộ đọc TTS ('vieneu', 'omnivoice', 'kokoro', 'espeak' hoặc 'supertonic').": (
+        "Choose a voice engine ('vieneu', 'omnivoice', 'kokoro', 'espeak', or 'supertonic')."
     ),
     "Thiếu mã giọng đọc cần nghe thử.": "Choose a voice to preview.",
     "Mã giọng đọc không hợp lệ.": "Invalid voice ID.",
@@ -1021,6 +1037,9 @@ _EN_CATALOG: dict[str, CatalogEntry] = {
     ),
     "Giọng đã gán không tồn tại trong danh mục giọng đọc hiện hành. Hãy chọn lại giọng khác.": (
         "The assigned voice does not exist in the current voice catalog. Choose another voice."
+    ),
+    "Giọng đã gán không còn hỗ trợ ngôn ngữ của bản sách này.": (
+        "The assigned voice no longer supports the language of this edition."
     ),
     "Không tìm thấy mẫu giọng OmniVoice đã gán trong thư mục giọng cục bộ.": (
         "The assigned OmniVoice voice preset was not found in the local voice folder."
@@ -1236,6 +1255,9 @@ _EN_CATALOG: dict[str, CatalogEntry] = {
         "OmniVoice voice '{name}' already exists in the library. Please choose a different name."
     ),
     "Dữ liệu giọng OmniVoice không hợp lệ.": "Invalid OmniVoice voice data.",
+    "Danh sách ngôn ngữ hỗ trợ (supported_languages) không hợp lệ: phải là mảng JSON không rỗng gồm các mã ngôn ngữ được hỗ trợ.": (
+        "Invalid supported_languages: must be a non-empty JSON array of supported language codes."
+    ),
     "Không thể lưu bộ giọng OmniVoice vào thư viện cục bộ.": (
         "Could not save the OmniVoice voice preset to the local library."
     ),
@@ -1315,6 +1337,21 @@ _LANGUAGE_LABELS: dict[Locale, dict[str, str]] = {
         "zh": "Tiếng Trung",
         "ja": "Tiếng Nhật",
         "ko": "Tiếng Hàn",
+        "fr": "Tiếng Pháp",
+        "de": "Tiếng Đức",
+        "es": "Tiếng Tây Ban Nha",
+        "it": "Tiếng Ý",
+        "pt": "Tiếng Bồ Đào Nha",
+        "ru": "Tiếng Nga",
+        "hi": "Tiếng Hindi",
+        "th": "Tiếng Thái",
+        "id": "Tiếng Indonesia",
+        "ar": "Tiếng Ả Rập",
+        "uk": "Tiếng Ukraina",
+        "pl": "Tiếng Ba Lan",
+        "nl": "Tiếng Hà Lan",
+        "tr": "Tiếng Thổ Nhĩ Kỳ",
+        "sv": "Tiếng Thụy Điển",
     },
     "en": {
         "vi": "Vietnamese",
@@ -1322,6 +1359,21 @@ _LANGUAGE_LABELS: dict[Locale, dict[str, str]] = {
         "zh": "Chinese",
         "ja": "Japanese",
         "ko": "Korean",
+        "fr": "French",
+        "de": "German",
+        "es": "Spanish",
+        "it": "Italian",
+        "pt": "Portuguese",
+        "ru": "Russian",
+        "hi": "Hindi",
+        "th": "Thai",
+        "id": "Indonesian",
+        "ar": "Arabic",
+        "uk": "Ukrainian",
+        "pl": "Polish",
+        "nl": "Dutch",
+        "tr": "Turkish",
+        "sv": "Swedish",
     },
 }
 
@@ -1338,9 +1390,11 @@ def language_label(
         if not default_if_empty:
             return ""
         return _LANGUAGE_LABELS[loc].get(default_if_empty, default_if_empty)
-    base = cleaned.split("-", 1)[0].lower()
+    normalized = cleaned.replace("_", "-").lower()
+    base = normalized.split("-", 1)[0]
+    primary = primary_language_code(normalized)
     table = _LANGUAGE_LABELS[loc]
-    return table.get(cleaned.lower(), table.get(base, cleaned))
+    return table.get(normalized, table.get(base, table.get(primary, cleaned)))
 
 
 _TTS_GUIDANCE: dict[Locale, dict[str, str]] = {
@@ -1359,7 +1413,9 @@ _TTS_GUIDANCE: dict[Locale, dict[str, str]] = {
         ),
         "espeak": (
             "Chuẩn bị thư mục eSpeak NG chứa tệp espeak-ng và dữ liệu espeak-ng-data "
-            "(chạy CPU ngoại tuyến cho tiếng Anh và tiếng Trung; không cần bộ nhớ đệm VieNeu)."
+            "(chạy CPU ngoại tuyến đa ngôn ngữ cho tiếng Anh, tiếng Trung, tiếng Nhật, tiếng Hàn, "
+            "tiếng Pháp, tiếng Đức, tiếng Tây Ban Nha, tiếng Ý, tiếng Bồ Đào Nha, tiếng Nga, "
+            "tiếng Hindi, tiếng Thái và tiếng Indonesia; không cần bộ nhớ đệm VieNeu)."
         ),
         "supertonic": (
             "Chọn Supertonic 3 để đọc tiếng Anh trên CPU với 10 giọng gốc F1–F5 và M1–M5. "
@@ -1381,7 +1437,9 @@ _TTS_GUIDANCE: dict[Locale, dict[str, str]] = {
         ),
         "espeak": (
             "Prepare an eSpeak NG folder containing the espeak-ng executable and espeak-ng-data "
-            "(CPU-only offline synthesis for English and Mandarin; no VieNeu cache is needed)."
+            "(CPU-only offline multilingual synthesis for English, Mandarin, Japanese, Korean, "
+            "French, German, Spanish, Italian, Portuguese, Russian, Hindi, Thai, and Indonesian; "
+            "no VieNeu cache is needed)."
         ),
         "supertonic": (
             "Use Supertonic 3 for offline English narration on CPU with its ten stock F1–F5 and M1–M5 voices. "
@@ -1543,6 +1601,18 @@ _READINESS_EXACT_EN: dict[str, str] = {
     "Mở Cài đặt → Giọng đọc offline → Kiểm tra FFmpeg để xác nhận.": (
         "Open Settings → Offline voices → Test FFmpeg to verify."
     ),
+    "Mở Cài đặt → Giọng đọc offline để thiết lập bộ giọng cho ngôn ngữ này.": (
+        "Open Settings → Offline voices to configure a voice engine for this language."
+    ),
+    "Mở Cài đặt → Giọng đọc offline để cài đặt hoặc chọn thư mục bộ giọng.": (
+        "Open Settings → Offline voices to install or select a voice bundle folder."
+    ),
+    "Mở Cài đặt → Giọng đọc offline để thêm giọng mẫu cho ngôn ngữ này hoặc chọn bộ đọc phù hợp.": (
+        "Open Settings → Offline voices to add voice presets for this language or choose a compatible voice engine."
+    ),
+    "Mở Cài đặt → Giọng đọc offline để cài đặt lại eSpeak NG hoặc chọn bộ đọc phù hợp.": (
+        "Open Settings → Offline voices to reinstall eSpeak NG or choose a compatible voice engine."
+    ),
 }
 
 _AI_VERIFIED_RE = re.compile(r"^Đã kiểm tra hoạt động \((.+)\)\.$")
@@ -1551,6 +1621,21 @@ _TTS_MISSING_LIST_RE = re.compile(r"^Chưa tìm thấy (.+)\.$")
 _TTS_INVALID_RE = re.compile(r"^Cấu hình bộ giọng (\S+) chưa hợp lệ\.$")
 _TTS_VERIFIED_RE = re.compile(r"^Bộ giọng (\S+) đã kiểm tra hoạt động\.$")
 _TTS_CONFIGURED_RE = re.compile(r"^Đã tìm thấy cấu hình bộ giọng (\S+) \((tự nhận diện trên máy|đã lưu)\); chưa thử đọc\.$")
+_TTS_EDITION_MISSING_RE = re.compile(
+    r"^Cần cài đặt hoặc cấu hình bộ giọng (\S+) cho ngôn ngữ '([^']+)' \(chưa tìm thấy (.+)\)\.$"
+)
+_TTS_EDITION_UNSUPPORTED_RE = re.compile(
+    r"^Bộ giọng (\S+) không hỗ trợ ngôn ngữ '([^']+)'\. Hãy cài đặt hoặc cấu hình bộ giọng phù hợp cho ngôn ngữ này\.$"
+)
+_TTS_OMNI_NO_PRESETS_RE = re.compile(
+    r"^Mô hình OmniVoice đã có trên máy, nhưng chưa có giọng mẫu cho ngôn ngữ '([^']+)'\.$"
+)
+_TTS_ESPEAK_MISSING_LANG_RE = re.compile(
+    r"^Bộ giọng eSpeak NG hiện thiếu dữ liệu giọng cho ngôn ngữ '([^']+)'\.$"
+)
+_TTS_ENGINE_NO_LANG_VOICES_RE = re.compile(
+    r"^Bộ giọng (\S+) hiện chưa có giọng đọc cho ngôn ngữ '([^']+)'\.$"
+)
 
 
 def readiness_state_label(state: str, *, locale: Locale | None = None) -> str:
@@ -1603,6 +1688,31 @@ def localize_readiness_detail(text: str, *, locale: Locale | None = None) -> str
     if match is not None:
         origin = "auto-detected locally" if match.group(2) == "tự nhận diện trên máy" else "saved"
         return f"Voice engine {match.group(1)} configuration found ({origin}); not yet tested."
+    match = _TTS_EDITION_MISSING_RE.fullmatch(text)
+    if match is not None:
+        parts = [item.strip() for item in match.group(3).split(",")]
+        translated_parts = [_READINESS_TTS_MISSING_PARTS_EN.get(p, p) for p in parts]
+        return (
+            f"Install or configure voice engine {match.group(1)} for language '{match.group(2)}' "
+            f"(missing {', '.join(translated_parts)})."
+        )
+    match = _TTS_EDITION_UNSUPPORTED_RE.fullmatch(text)
+    if match is not None:
+        return (
+            f"Voice engine {match.group(1)} does not support language '{match.group(2)}'. "
+            "Install or configure a compatible voice engine for this language."
+        )
+    match = _TTS_OMNI_NO_PRESETS_RE.fullmatch(text)
+    if match is not None:
+        return (
+            f"OmniVoice model is installed locally, but no voice presets exist for language '{match.group(1)}' yet."
+        )
+    match = _TTS_ESPEAK_MISSING_LANG_RE.fullmatch(text)
+    if match is not None:
+        return f"eSpeak NG is missing voice data for language '{match.group(1)}'."
+    match = _TTS_ENGINE_NO_LANG_VOICES_RE.fullmatch(text)
+    if match is not None:
+        return f"Voice engine {match.group(1)} has no voices available for language '{match.group(2)}'."
     return text
 
 
@@ -1714,6 +1824,10 @@ _TTS_INSTALL_EXACT_EN: dict[str, str] = {
         "The OmniVoice model and runtime are fully installed, but the voice preset folder currently has no voice samples. "
         "No model redownload is needed; add preset voices to omnivoice-voices/."
     ),
+    "Mô hình và môi trường OmniVoice đã có trên máy, nhưng thư mục giọng preset hiện chưa có giọng mẫu nào. Không cần tải lại mô hình; hãy thêm giọng mẫu vào omnivoice-voices/.": (
+        "The OmniVoice model and runtime are fully installed, but the voice preset folder currently has no voice samples. "
+        "No model redownload is needed; add preset voices to omnivoice-voices/."
+    ),
     "Đã hủy quá trình cài đặt bộ đọc TTS.": "TTS voice engine installation was cancelled.",
     "Đã hủy cài đặt bộ đọc cục bộ.": "Local voice engine installation was cancelled.",
 }
@@ -1786,7 +1900,7 @@ _TTS_MISSING_MODEL_RE = re.compile(
     r"^(Bộ mô hình chưa đầy đủ|Chưa có mô hình trên máy) cho (.+?) \((CPU|CUDA)\): thiếu (.+)\.$"
 )
 _TTS_OMNI_NO_LANG_RE = re.compile(
-    r"^Mô hình OmniVoice đã sẵn sàng, nhưng thư mục giọng preset hiện chưa có giọng cho ngôn ngữ '(.+)'\. Không cần tải lại mô hình\.$"
+    r"^Mô hình OmniVoice (?:đã sẵn sàng|đã có trên máy), nhưng thư mục giọng preset hiện chưa có giọng cho ngôn ngữ '(.+)'\. Không cần tải lại mô hình\.$"
 )
 _TTS_UNSUPPORTED_LANG_RE = re.compile(
     r"^Bộ đọc (.+?) đã cài đặt đầy đủ \((.+)\), nhưng không hỗ trợ ngôn ngữ đích '(.+)'\. Không cần tải lại (.+?); hãy chọn bộ đọc phù hợp hơn\.$"

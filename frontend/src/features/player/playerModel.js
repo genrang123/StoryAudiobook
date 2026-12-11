@@ -1,3 +1,5 @@
+import { formatEditionLanguageLabel } from "../../i18n/languages.js";
+
 export const DEFAULT_PEAKS = [
   18, 28, 42, 30, 20, 34, 58, 76, 94, 82, 64, 48, 30, 22, 18, 28, 44, 62, 50, 34,
   24, 38, 66, 86, 98, 78, 56, 40, 26, 20, 32, 48, 70, 58, 42, 26, 22, 36, 54, 78,
@@ -75,10 +77,9 @@ export function resolvedMergedScopeLabel(track, t) {
 export function resolvedEditionLanguageLabel(track, t) {
   if (!track) return "";
   const code = typeof track.editionLanguage === "string" ? track.editionLanguage.trim().toLowerCase() : "";
-  if (code === "vi") return t("Tiếng Việt");
-  if (code === "en") return t("Tiếng Anh (Mỹ)");
-  if (code === "zh") return t("Quan thoại (Giản thể)");
-  return track.editionLanguageLabel ? String(track.editionLanguageLabel).trim() : "";
+  const fallback = track.editionLanguageLabel ? String(track.editionLanguageLabel).trim() : "";
+  if (!code) return fallback;
+  return formatEditionLanguageLabel(code, { fallback, t });
 }
 
 export function describeTrackPresentation(track, t) {

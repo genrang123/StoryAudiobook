@@ -91,6 +91,23 @@ export function ReaderEmptyState({ title, copy, actionLabel, useSakugaHost, onAc
   );
 }
 
+function renderCandidateLabel(candidateLabel, candidate) {
+  if (typeof candidateLabel !== "string" || typeof candidate !== "string" || !candidate) {
+    return candidateLabel;
+  }
+  const idx = candidateLabel.indexOf(candidate);
+  if (idx === -1 || (idx === 0 && candidateLabel.length === candidate.length)) {
+    return candidateLabel;
+  }
+  return (
+    <>
+      {candidateLabel.slice(0, idx)}
+      <bdi dir="auto">{candidate}</bdi>
+      {candidateLabel.slice(idx + candidate.length)}
+    </>
+  );
+}
+
 const ReaderCard = React.memo(function ReaderCard({
   card,
   spanId,
@@ -191,6 +208,7 @@ const ReaderCard = React.memo(function ReaderCard({
             defaultValue={editingDraft}
             disabled={isSaving}
             lang={textLang || undefined}
+            dir="auto"
             aria-label={labels.editAriaLabel}
           />
           <div className="reader-edit-actions">
@@ -226,7 +244,7 @@ const ReaderCard = React.memo(function ReaderCard({
           </div>
         </div>
       ) : (
-        <p className="reader-card-text" lang={textLang || undefined}>
+        <p className="reader-card-text" lang={textLang || undefined} dir="auto">
           {card.text || ""}
         </p>
       )}
@@ -235,8 +253,8 @@ const ReaderCard = React.memo(function ReaderCard({
         <div className="reader-review-box" role="status">
           <p className="reader-review-note">{labels.reviewNote}</p>
           {candidate ? (
-            <p className="reader-review-candidate" lang={textLang || undefined}>
-              {candidateLabel}
+            <p className="reader-review-candidate" lang={textLang || undefined} dir="auto">
+              {renderCandidateLabel(candidateLabel, candidate)}
             </p>
           ) : null}
           <div className="reader-review-actions">

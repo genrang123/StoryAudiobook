@@ -8,6 +8,7 @@ import re
 import sqlite3
 import stat
 import tempfile
+import unicodedata
 import wave
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -37,19 +38,8 @@ from ..projects.audio_integrity import (
     open_regular_audio,
     parse_chapter_receipt,
 )
-from ..projects.commercial_provenance import (
-    build_chapter_voice_provenance,
-    check_chapter_commercial_eligibility,
-    is_commercial_project,
-    save_chapter_voice_provenance,
-)
 from ..projects.exports import write_text
 from ..json_types import is_dict
-from ..speech.commercial_voices import (
-    CommercialVoiceError,
-    assess_commercial_engine,
-    assert_commercial_voices_eligible,
-)
 from ..speech.local_tts import (
     TtsConfig, TtsSession, Voice, fast_voice_catalog, model_identity, save_cached_voices,
 )
@@ -112,11 +102,14 @@ def _chunks(text: str, limit: int) -> Iterator[tuple[int, str]]:
         end = min(start + limit, len(text))
         if end < len(text):
             middle = start + limit // 2
-            for boundary in ('\n', '。', '！', '？', '. ', ' '):
+            for boundary in ('\n', '。', '！', '？', '। ', '।', '؟ ', '؟', '、', '. ', ' '):
                 cut = text.rfind(boundary, middle, end)
                 if cut != -1:
                     end = cut + len(boundary)
                     break
+            else:
+                while end > middle and unicodedata.category(text[end]).startswith('M'):
+                    end -= 1
         yield start, text[start:end]
         start = end
 
@@ -458,30 +451,6 @@ class Runner:
         fingerprint = recipe.fingerprint
         recipes = recipe.recipes
         pauses = recipe.pauses
-        role_voices_dict = {role: list(vids) for role, vids in recipe.role_voices}
-        session_config = getattr(session, 'config', None)
-        engine_name = identity.partition(':')[0]
-        commercial_assessment = (
-            assess_commercial_engine(engine_name or None, config=session_config)
-            if session_config is not None
-            else assess_commercial_engine(engine_name)
-        )
-        commercial_mode = is_commercial_project(self.project, version=version)
-        if commercial_mode:
-            assert_commercial_voices_eligible(
-                recipe.used_voice_ids,
-                engine_name or None,
-                assessment=commercial_assessment,
-            )
-            if commercial_assessment.model_identity and commercial_assessment.model_identity != identity:
-                raise CommercialVoiceError(
-                    'Định danh mô hình đang dùng không khớp bộ trọng số đã xác minh thương mại.',
-                    code='unverified_assets',
-                    details={
-                        'expected_model_identity': commercial_assessment.model_identity,
-                        'actual_model_identity': identity,
-                    },
-                )
         output = self.project.audio_path(chapter.id, version)
         encoded_audio: EncodedAudio | None = None
         re_encoded = False
@@ -492,18 +461,6 @@ class Runner:
             require_current=False,
             strict_fingerprint=True,
         )
-        if not needs_reencode and commercial_mode:
-            existing_check = check_chapter_commercial_eligibility(
-                self.project,
-                chapter.id,
-                version,
-                expected_fingerprint=fingerprint,
-                expected_used_voice_ids=recipe.used_voice_ids,
-                verify_file_digest=True,
-                require_current=False,
-            )
-            if not existing_check.eligible:
-                needs_reencode = True
         if needs_reencode:
             cache = self.project.output_root / 'clips'
             if cache.resolve().parent != self.project.output_root:
@@ -628,23 +585,6 @@ class Runner:
                         )
                 except OSError:
                     chapter_published_changed = True
-            chapter_provenance: dict[str, Any] | None = None
-            if encoded_audio.file_sha256 is not None and not chapter_published_changed:
-                chapter_provenance = build_chapter_voice_provenance(
-                    chapter_id=chapter.id,
-                    version=version,
-                    audio_fingerprint=fingerprint,
-                    file_sha256=encoded_audio.file_sha256,
-                    file_size=file_size,
-                    file_mtime_ns=file_mtime_ns,
-                    used_voice_ids=recipe.used_voice_ids,
-                    role_voices=role_voices_dict,
-                    clip_count=len(recipes),
-                    assessment=commercial_assessment,
-                    engine=engine_name,
-                    device=str(getattr(session_config, 'device', '') or ''),
-                    model_identity=identity,
-                )
             self.project.save_chapter_audio_index(
                 chapter.id,
                 version,
@@ -660,7 +600,6 @@ class Runner:
                 ],
                 file_sha256=encoded_audio.file_sha256,
                 receipt_stale=chapter_published_changed,
-                voice_provenance=chapter_provenance,
             )
             if chapter_published_changed:
                 self.project.invalidate_audio_exports(chapter.id, version)
@@ -678,29 +617,6 @@ class Runner:
             with self.project.script_transaction():
                 self.project.db.execute('INSERT OR REPLACE INTO audio VALUES (?,?,?,1)',
                                         (chapter.id, version, fingerprint))
-            if re_encoded:
-                fallback_prov: dict[str, Any] | None = None
-                try:
-                    if output.is_file() and output.stat().st_size > 0:
-                        fallback_sha, fallback_st = hash_staged_file(output)
-                        fallback_prov = build_chapter_voice_provenance(
-                            chapter_id=chapter.id,
-                            version=version,
-                            audio_fingerprint=fingerprint,
-                            file_sha256=fallback_sha,
-                            file_size=int(fallback_st.st_size),
-                            file_mtime_ns=int(fallback_st.st_mtime_ns),
-                            used_voice_ids=recipe.used_voice_ids,
-                            role_voices=role_voices_dict,
-                            clip_count=len(recipes),
-                            assessment=commercial_assessment,
-                            engine=engine_name,
-                            device=str(getattr(session_config, 'device', '') or ''),
-                            model_identity=identity,
-                        )
-                except (OSError, RuntimeError, ValueError):
-                    fallback_prov = None
-                save_chapter_voice_provenance(self.project, chapter.id, version, fallback_prov)
         if re_encoded:
             self.project.invalidate_audio_exports(chapter.id, version)
         cache = self.project.output_root / 'clips'
@@ -1112,7 +1028,13 @@ class Runner:
             for c in chapters:
                 validate_chapter(self.project, c.id, version)
             output = self.project.audio_path(chapters[0].id, version).with_name('toan-bo.mp3')
-            reading_language = _language_for_role(version, language or self.project.setting('source_language', 'en'))
+            vol_source = source_language_for_volume(self.project, chapters[0].volume_id)
+            if vol_source == 'other':
+                vol_source = ''
+            reading_language = _language_for_role(
+                version,
+                language or vol_source or self.project.setting('source_language', 'en'),
+            )
             identity = model_identity(tts)
             with TtsSession(tts) as session:
                 entries = session.voices(reading_language)

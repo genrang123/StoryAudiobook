@@ -1,18 +1,12 @@
-"""Canonical multilingual edition state, per-volume source language, and commercial policy helpers."""
+"""Canonical multilingual edition state, per-volume source language, and TTS engine compatibility helpers."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
-from ..speech.commercial_voices import (
-    CommercialVoiceError,
-    assess_commercial_engine,
-    assert_commercial_voices_eligible,
-    engine_commercial_policy_summary,
-)
-from ..speech import tts_manifests
+from ..speech import espeak_spec, tts_manifests
 from .store import language_code
 
 if TYPE_CHECKING:
@@ -21,22 +15,16 @@ if TYPE_CHECKING:
 __all__ = [
     "CANONICAL_EDITION_LANGUAGES",
     "DEFAULT_EDITION_LANGUAGE",
-    "DEFAULT_PURPOSE",
     "EditionMode",
-    "EditionPurpose",
     "ScopeSourceSummary",
-    "SUPPORTED_PURPOSES",
     "SourceOrigin",
     "VolumeSourceInfo",
-    "edition_purpose",
     "edition_tts_engine_override",
     "engine_supports_language",
-    "evaluate_commercial_policy",
     "is_original_language",
     "is_supported_edition",
     "known_tts_engines",
     "normalize_edition_language",
-    "normalize_purpose",
     "normalize_source_language",
     "preferred_engines_for_language",
     "primary_language_code",
@@ -44,23 +32,17 @@ __all__ = [
     "reliable_epub_source_language",
     "scope_source_summary",
     "selected_edition_language",
-    "set_edition_purpose",
     "set_edition_tts_engine_override",
     "set_selected_edition_language",
     "source_language_for_volume",
     "volume_source_info",
 ]
 
-EditionPurpose = Literal["personal", "commercial"]
 EditionMode = Literal["original", "translation"]
 SourceOrigin = Literal["epub_metadata", "manual", "legacy", "unknown"]
 
-CANONICAL_EDITION_LANGUAGES: tuple[str, ...] = ("vi", "en", "zh")
 DEFAULT_EDITION_LANGUAGE = "vi"
-SUPPORTED_PURPOSES: tuple[EditionPurpose, ...] = ("personal", "commercial")
-DEFAULT_PURPOSE: EditionPurpose = "personal"
 
-_EDITION_PURPOSE_PREFIX = "edition_purpose:"
 _EDITION_TTS_ENGINE_PREFIX = "edition_tts_engine:"
 _VOLUME_SOURCE_LANG_PREFIX = "volume_source_language:"
 _VOLUME_SOURCE_ORIGIN_PREFIX = "volume_source_language_origin:"
@@ -75,25 +57,59 @@ def known_tts_engines() -> tuple[str, ...]:
             ordered.append(cleaned)
     return tuple(ordered)
 
-_CANONICAL_LANG_ALIASES: dict[str, str] = {
-    "vi": "vi",
-    "vi-vn": "vi",
-    "vie": "vi",
-    "en": "en",
-    "en-us": "en",
-    "en-gb": "en",
-    "eng": "en",
-    "zh": "zh",
-    "zh-cn": "zh",
-    "zh-hans": "zh",
-    "zh-hant": "zh",
-    "zh-sg": "zh",
-    "zh-tw": "zh",
-    "zh-hk": "zh",
-    "cmn": "zh",
-    "zho": "zh",
-    "chi": "zh",
+
+_CANONICAL_EDITION_VARIANTS: dict[str, tuple[str, ...]] = {
+    "vi": ("vi-vn", "vie"),
+    "en": ("en-us", "en-gb", "en-au", "en-ca", "eng"),
+    "zh": (
+        "zh-cn",
+        "zh-hans",
+        "zh-hant",
+        "zh-hans-cn",
+        "zh-hant-tw",
+        "zh-hant-hk",
+        "zh-sg",
+        "zh-tw",
+        "zh-hk",
+        "cmn",
+        "zho",
+        "chi",
+    ),
+    "ja": ("ja-jp", "ja-jpan", "ja-jpan-jp", "jpn"),
+    "ko": ("ko-kr", "ko-kore", "ko-kore-kr", "kor"),
+    "fr": ("fr-fr", "fr-ca", "fr-be", "fr-ch", "fra", "fre"),
+    "de": ("de-de", "de-at", "de-ch", "deu", "ger"),
+    "es": ("es-es", "es-419", "es-mx", "es-ar", "es-co", "es-us", "spa"),
+    "it": ("it-it", "it-ch", "ita"),
+    "pt": ("pt-pt", "pt-br", "por"),
+    "ru": ("ru-ru", "ru-cyrl", "ru-cyrl-ru", "rus"),
+    "hi": ("hi-in", "hi-deva", "hi-deva-in", "hin"),
+    "th": ("th-th", "th-thai", "th-thai-th", "tha"),
+    "id": ("id-id", "ind"),
 }
+
+_CANONICAL_LANG_ALIASES: dict[str, str] = {
+    alias: canonical
+    for canonical, variants in _CANONICAL_EDITION_VARIANTS.items()
+    for alias in (canonical, *variants)
+}
+
+
+def _derive_canonical_edition_languages() -> tuple[str, ...]:
+    """Derive ordered canonical edition codes from DEFAULT_EDITION_LANGUAGE + eSpeak NG spec."""
+    ordered: list[str] = [DEFAULT_EDITION_LANGUAGE]
+    for tag in espeak_spec.ESPEAK_SUPPORTED_LANGUAGES:
+        cleaned = tag.strip().lower().replace("_", "-")
+        primary = _CANONICAL_LANG_ALIASES.get(cleaned) or _CANONICAL_LANG_ALIASES.get(
+            cleaned.split("-", 1)[0], cleaned.split("-", 1)[0]
+        )
+        if primary and primary not in ordered:
+            ordered.append(primary)
+    return tuple(ordered)
+
+
+CANONICAL_EDITION_LANGUAGES: tuple[str, ...] = _derive_canonical_edition_languages()
+_CANONICAL_EDITION_SET: frozenset[str] = frozenset(CANONICAL_EDITION_LANGUAGES)
 
 _IGNORED_SOURCE_LANGUAGES: frozenset[str] = frozenset(
     {
@@ -139,7 +155,7 @@ class ScopeSourceSummary:
 
 
 def primary_language_code(value: str | None) -> str:
-    """Return canonical primary subtag (mapping common vi/en/zh variants) or '' if blank/invalid."""
+    """Return canonical primary subtag (mapping common aliases and region/script variants) or '' if blank/invalid."""
     if not isinstance(value, str):
         return ""
     cleaned = value.strip().lower().replace("_", "-")
@@ -156,43 +172,38 @@ def primary_language_code(value: str | None) -> str:
 
 
 def normalize_edition_language(raw: object) -> str:
-    """Strictly normalize a canonical Web Studio edition language code ('vi', 'en', or 'zh')."""
+    """Strictly normalize a canonical Web Studio edition language code."""
+    supported = ", ".join(repr(code) for code in CANONICAL_EDITION_LANGUAGES)
     if not isinstance(raw, str):
-        raise ValueError("Mã ngôn ngữ bản xuất bản phải là chuỗi ('vi', 'en' hoặc 'zh').")
+        raise ValueError(f"Mã ngôn ngữ bản xuất bản phải là chuỗi ({supported}).")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError(f"Ngôn ngữ bản xuất bản không hợp lệ: {raw!r}.")
     cleaned = raw.strip().lower().replace("_", "-")
     if not cleaned:
-        raise ValueError("Thiếu mã ngôn ngữ bản xuất bản ('vi', 'en' hoặc 'zh').")
-    canonical = _CANONICAL_LANG_ALIASES.get(cleaned, cleaned)
-    if canonical not in CANONICAL_EDITION_LANGUAGES:
+        raise ValueError(f"Thiếu mã ngôn ngữ bản xuất bản ({supported}).")
+    try:
+        validated = language_code(cleaned)
+    except ValueError as exc:
         raise ValueError(
-            f"Ngôn ngữ bản xuất bản không được hỗ trợ: {raw!r} (chỉ hỗ trợ 'vi', 'en' hoặc 'zh')."
+            f"Ngôn ngữ bản xuất bản không hợp lệ: {raw!r} (chỉ hỗ trợ {supported})."
+        ) from exc
+    canonical = _CANONICAL_LANG_ALIASES.get(validated)
+    if canonical is None or canonical not in _CANONICAL_EDITION_SET:
+        raise ValueError(
+            f"Ngôn ngữ bản xuất bản không được hỗ trợ: {raw!r} (chỉ hỗ trợ {supported})."
         )
     return canonical
 
 
 def is_supported_edition(language: str | None) -> bool:
-    """Return True iff *language* resolves to one of the supported canonical editions (vi, en, zh)."""
+    """Return True iff *language* resolves to one of the supported canonical editions."""
     if not isinstance(language, str):
         return False
-    cleaned = language.strip().lower().replace("_", "-")
-    if not cleaned:
+    try:
+        normalize_edition_language(language)
+    except ValueError:
         return False
-    canonical = _CANONICAL_LANG_ALIASES.get(cleaned, cleaned)
-    return canonical in CANONICAL_EDITION_LANGUAGES
-
-
-def normalize_purpose(raw: object) -> EditionPurpose:
-    """Strictly validate an edition purpose ('personal' or 'commercial')."""
-    if not isinstance(raw, str):
-        raise ValueError("Mục đích sử dụng phải là 'personal' hoặc 'commercial'.")
-    cleaned = raw.strip().lower()
-    if cleaned == "personal":
-        return "personal"
-    if cleaned == "commercial":
-        return "commercial"
-    raise ValueError(
-        f"Mục đích sử dụng không hợp lệ: {raw!r} (chỉ chấp nhận 'personal' hoặc 'commercial')."
-    )
+    return True
 
 
 def normalize_source_language(raw: object, *, allow_other: bool = False) -> str:
@@ -256,27 +267,6 @@ def set_selected_edition_language(project: Project, language: str) -> str:
     canonical = normalize_edition_language(language)
     project.set_setting("target_language", canonical)
     return canonical
-
-
-def edition_purpose(project: Project, language: str) -> EditionPurpose:
-    """Return the persisted independent purpose ('personal' | 'commercial') for *language*."""
-    cleaned = language.strip().lower().replace("_", "-")
-    if not cleaned:
-        norm_lang = DEFAULT_EDITION_LANGUAGE
-    else:
-        norm_lang = _CANONICAL_LANG_ALIASES.get(cleaned, cleaned)
-    raw = project.setting(f"{_EDITION_PURPOSE_PREFIX}{norm_lang}", "").strip().lower()
-    if raw == "commercial":
-        return "commercial"
-    return DEFAULT_PURPOSE
-
-
-def set_edition_purpose(project: Project, language: str, purpose: str) -> EditionPurpose:
-    """Persist independent purpose ('personal' | 'commercial') for one canonical edition."""
-    canonical_lang = normalize_edition_language(language)
-    canonical_purpose = normalize_purpose(purpose)
-    project.set_setting(f"{_EDITION_PURPOSE_PREFIX}{canonical_lang}", canonical_purpose)
-    return canonical_purpose
 
 
 def edition_tts_engine_override(
@@ -523,22 +513,25 @@ def engine_supports_language(engine: str, language: str) -> bool:
         return any(primary_language_code(lang) == primary for lang in spec.languages)
     if eng == "vieneu":
         return primary == "vi"
-    if eng in {"kokoro", "espeak"}:
+    if eng == "kokoro":
         return primary in {"en", "zh"}
+    if eng == "espeak":
+        return any(
+            primary_language_code(lang) == primary
+            for lang in espeak_spec.ESPEAK_SUPPORTED_LANGUAGES
+        )
     return False
 
 
-def preferred_engines_for_language(
-    language: str,
-    *,
-    purpose: str = DEFAULT_PURPOSE,
-) -> tuple[str, ...]:
-    """Return deterministic TTS engine preference order for *language* and *purpose* using shipped specs."""
+def preferred_engines_for_language(language: str) -> tuple[str, ...]:
+    """Return deterministic TTS engine preference order for *language* using shipped specs."""
     primary = primary_language_code(language)
     if primary == "vi":
         ordered: list[str] = ["vieneu", "omnivoice"]
     elif primary in {"en", "zh"}:
         ordered = ["kokoro", "espeak", "omnivoice"]
+    elif primary and engine_supports_language("espeak", primary):
+        ordered = ["espeak", "omnivoice"]
     else:
         ordered = ["omnivoice"]
 
@@ -547,119 +540,4 @@ def preferred_engines_for_language(
         if cleaned and cleaned not in ordered and engine_supports_language(cleaned, primary):
             ordered.append(cleaned)
 
-    if purpose == "commercial":
-        commercial_capable = [
-            eng
-            for eng in ordered
-            if engine_commercial_policy_summary(eng).get("supports_commercial") is True
-        ]
-        other = [eng for eng in ordered if eng not in commercial_capable]
-        return tuple([*commercial_capable, *other])
     return tuple(ordered)
-
-
-def evaluate_commercial_policy(
-    project: Project,
-    *,
-    language: str,
-    purpose: EditionPurpose,
-    engine: str,
-    tts_config: Any = None,
-    volume_id: int | None = None,
-    voice_ids: Sequence[str] | None = None,
-    omni_voice_dir: Any = None,
-) -> dict[str, Any]:
-    """Coordinate commercial eligibility with `speech.commercial_voices` (analysis/translation stay independent)."""
-    _ = (project, volume_id)
-    if purpose != "commercial":
-        return {
-            "purpose": "personal",
-            "status": "personal",
-            "eligible": True,
-            "commercial_ready": False,
-            "audio_allowed": True,
-            "export_allowed": True,
-            "engine_eligible": True,
-            "license_basis": "",
-            "code": "",
-            "message": "",
-        }
-
-    norm_lang = primary_language_code(language) or DEFAULT_EDITION_LANGUAGE
-    norm_engine = engine.strip().lower()
-    default_msg = (
-        "Bản Để bán yêu cầu bộ đọc và tất cả giọng trong MP3 đã được xác minh quyền thương mại. "
-        "Bạn vẫn có thể Phân tích và Dịch trước."
-    )
-
-    if tts_config is not None:
-        assessment = assess_commercial_engine(
-            norm_engine or None,
-            config=tts_config,
-            voice_dir=omni_voice_dir if norm_engine == "omnivoice" else None,
-        )
-        engine_eligible = assessment.eligible
-        status: str = assessment.status or ("eligible" if engine_eligible else "unverified_assets")
-        reason: str = assessment.reason
-        license_basis: str = assessment.license_basis
-        voices_ok = engine_eligible
-        code: str = "" if engine_eligible else status
-        if engine_eligible and voice_ids:
-            try:
-                assert_commercial_voices_eligible(voice_ids, norm_engine, assessment=assessment)
-            except CommercialVoiceError as exc:
-                voices_ok = False
-                code = exc.code or "commercial_voice_ineligible"
-                reason = str(exc) or default_msg
-                status = code
-        return {
-            "purpose": "commercial",
-            "language": norm_lang,
-            "engine": norm_engine,
-            "status": "verified" if voices_ok else status,
-            "eligible": voices_ok,
-            "commercial_ready": voices_ok,
-            "audio_allowed": voices_ok,
-            "export_allowed": voices_ok,
-            "engine_eligible": engine_eligible,
-            "license_basis": license_basis,
-            "code": "" if voices_ok else (code or "commercial_voice_ineligible"),
-            "message": "" if voices_ok else (reason or default_msg),
-        }
-
-    if norm_engine:
-        summary = engine_commercial_policy_summary(norm_engine)
-        supports_comm = summary.get("supports_commercial") is True
-        status = str(summary.get("status") or ("unverified_assets" if supports_comm else "blocked"))
-        reason = str(summary.get("reason") or default_msg)
-        license_basis = str(summary.get("license_basis") or "")
-        # Without live asset verification (tts_config is None), commercial audio/export stays fail-closed.
-        return {
-            "purpose": "commercial",
-            "language": norm_lang,
-            "engine": norm_engine,
-            "status": "unverified" if supports_comm else status,
-            "eligible": False,
-            "commercial_ready": False,
-            "audio_allowed": False,
-            "export_allowed": False,
-            "engine_eligible": supports_comm,
-            "license_basis": license_basis,
-            "code": "unverified_assets" if supports_comm else status,
-            "message": reason,
-        }
-
-    return {
-        "purpose": "commercial",
-        "language": norm_lang,
-        "engine": norm_engine,
-        "status": "unverified",
-        "eligible": False,
-        "commercial_ready": False,
-        "audio_allowed": False,
-        "export_allowed": False,
-        "engine_eligible": False,
-        "license_basis": "",
-        "code": "commercial_rights_unverified",
-        "message": default_msg,
-    }

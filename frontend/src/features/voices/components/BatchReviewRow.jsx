@@ -1,4 +1,5 @@
 import React from 'react';
+import { OmniLanguageTagPicker } from './OmniLanguageTagPicker.jsx';
 
 const { useLayoutEffect, useRef } = React;
 
@@ -17,10 +18,17 @@ export function BatchReviewRow({
   removeLabel,
   removeAriaLabel,
   sourceText,
+  supportedLanguages,
+  languageGroupLabel,
+  languageBadgeText,
+  languageGroupAriaLabel,
   emotionChips,
   messages,
+  t,
+  locale,
   onToggleIncluded,
   onRenameRow,
+  onToggleRowLanguage,
   onRemoveRow,
 }) {
   const checkboxRef = useRef(null);
@@ -141,6 +149,24 @@ export function BatchReviewRow({
             : null}
         </div>
       </div>
+
+      <OmniLanguageTagPicker
+        dataBatchLanguages={true}
+        compact={true}
+        label={languageGroupLabel}
+        groupAriaLabel={languageGroupAriaLabel}
+        badgeText={languageBadgeText}
+        badgeRequired={true}
+        selectedLanguages={supportedLanguages}
+        disabled={Boolean(locked)}
+        t={t}
+        locale={locale}
+        onToggleLanguage={(langCode, nextChecked) => {
+          if (typeof onToggleRowLanguage === 'function') {
+            onToggleRowLanguage(id, langCode, nextChecked);
+          }
+        }}
+      />
 
       <div className="omni-batch-row-messages" hidden={!hasMessages}>
         {hasMessages

@@ -15,7 +15,8 @@ from ..chat.chat_client import (
 )
 from ..chat.diagnostics import record_failure
 from ..json_types import is_dict, is_list
-from ..projects.store import Chapter, Project
+from ..projects.editions import volume_source_info
+from ..projects.store import Chapter, Project, language_code
 
 _SCHEMA = _object(rules=_array(_object(pair=_INT, self_term=_STR, address_term=_STR)))
 _PROMPT = ('Suggest default forms of address in the target language for each directed pair, based on the '
@@ -74,6 +75,12 @@ def _propose_batch(project: Project, chapter: int, version: str, chat: ChatClien
             samples.append({'before': text[max(0, lo-100):lo], 'turn': text[lo:min(hi, lo+200)], 'after': text[hi:hi+100]})
         data.append({'pair': pair_index, 'speaker': names[p.speaker_id], 'listener': names[p.target_id], 'samples': samples})
     payload: dict[str, Any] = {'target_language': version, 'pairs': data}
+    src_info = volume_source_info(project, project.chapter_volume(chapter))
+    if src_info.confirmed and src_info.language and src_info.language != 'other':
+        try:
+            payload['source_language'] = language_code(src_info.language)
+        except ValueError:
+            pass
     records = [(*key, signature, 'uncertain') for key, (_, signature) in zip(keys, batch)]
     goal = project.setting('goal_mode') == '1'
     attempt = 0

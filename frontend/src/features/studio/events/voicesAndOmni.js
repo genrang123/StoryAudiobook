@@ -274,6 +274,10 @@ export function createVoiceAndOmniEventBindings(session) {
     }
   };
 
+  const handleOmniLanguageToggle = (code, checked) => {
+    callAction(session, "toggleOmniAddVoiceLanguage", code, checked);
+  };
+
   const handleOmniAddVoiceCancelClick = () => {
     const state = getSessionState(session);
     if (state && state.omniAddVoiceBusy) return;
@@ -373,6 +377,7 @@ export function createVoiceAndOmniEventBindings(session) {
       onInput: handleOmniVoiceNameInput,
       ref: createNativeInteropRef([{ type: "input", handler: handleOmniVoiceNameInput }]),
     },
+    onToggleOmniLanguage: handleOmniLanguageToggle,
     omniAddVoiceCancelBtn: {
       onClick: handleOmniAddVoiceCancelClick,
       ref: createNativeInteropRef([{ type: "click", handler: handleOmniAddVoiceCancelClick }]),

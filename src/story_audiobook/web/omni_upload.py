@@ -18,6 +18,7 @@ import unicodedata
 from uuid import uuid4
 import wave
 
+from ..speech import omni_presets
 from ..speech.local_tts import (
     TtsConfig,
     Voice,
@@ -50,12 +51,15 @@ __all__ = [
     "OMNI_EMOTIONS",
     "OPTIONAL_OMNI_EMOTIONS",
     "PATCH_UPLOAD_FIELDS",
+    "OmniCreatePayload",
     "OmniPatchPayload",
     "OmniUploadError",
     "create_omni_voice_preset",
     "delete_omni_voice_preset",
+    "effective_omni_supported_languages",
     "get_omni_voice_preset_detail",
     "list_public_omni_voices",
+    "parse_omni_create_multipart",
     "parse_omni_patch_multipart",
     "parse_omni_upload_multipart",
     "read_omni_voice_catalog",
@@ -68,9 +72,9 @@ __all__ = [
 
 OMNI_EMOTIONS: tuple[str, ...] = ("neutral", "happy", "sad", "angry")
 OPTIONAL_OMNI_EMOTIONS: tuple[str, ...] = ("happy", "sad", "angry")
-CREATE_UPLOAD_FIELDS: frozenset[str] = frozenset({"name", *OMNI_EMOTIONS})
+CREATE_UPLOAD_FIELDS: frozenset[str] = frozenset({"name", "supported_languages", *OMNI_EMOTIONS})
 PATCH_UPLOAD_FIELDS: frozenset[str] = frozenset(
-    {"revision", "name", *OMNI_EMOTIONS, "remove", "primary_neutral"}
+    {"revision", "name", "supported_languages", *OMNI_EMOTIONS, "remove", "primary_neutral"}
 )
 
 MAX_VOICE_NAME_CHARS = 80
@@ -151,6 +155,15 @@ def _empty_samples_dict() -> dict[str, bytes | list[bytes]]:
 
 
 @dataclass(frozen=True)
+class OmniCreatePayload:
+    """Validated multipart POST payload for creating a grouped OmniVoice preset."""
+
+    name: str
+    samples: dict[str, bytes | list[bytes]] = field(default_factory=_empty_samples_dict)
+    supported_languages: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
 class OmniPatchPayload:
     """Validated multipart PATCH payload for editing an existing OmniVoice preset."""
 
@@ -159,6 +172,7 @@ class OmniPatchPayload:
     samples: dict[str, bytes | list[bytes]] = field(default_factory=_empty_samples_dict)
     remove: tuple[str, ...] = ()
     primary_neutral: int | None = None
+    supported_languages: tuple[str, ...] | None = None
 
 
 class OmniUploadError(Exception):
@@ -226,14 +240,28 @@ def read_omni_voice_catalog(
         return []
 
 
+def effective_omni_supported_languages(
+    raw_supported: object = None,
+    *,
+    fallback_language: str = "",
+) -> list[str]:
+    """Return the effective public supported_languages list for an OmniVoice preset or Voice."""
+    if isinstance(raw_supported, (list, tuple)):
+        items = [str(item).strip() for item in cast(Sequence[object], raw_supported) if isinstance(item, str) and item.strip()]
+        if items:
+            return items
+    cleaned = fallback_language.strip()
+    return [cleaned] if cleaned else []
+
+
 def list_public_omni_voices(
     voice_dir: Path | None,
     *,
     language: str | None = None,
-) -> list[dict[str, str]]:
-    """Return unique public neutral/base OmniVoice voices ({id, label, language}) with zero local paths."""
+) -> list[dict[str, Any]]:
+    """Return unique public neutral/base OmniVoice voices ({id, label, language, supported_languages}) with zero local paths."""
     catalog = base_voices(read_omni_voice_catalog(voice_dir, language=language))
-    public: list[dict[str, str]] = []
+    public: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for voice in catalog:
         if voice.id in seen_ids:
@@ -244,6 +272,10 @@ def list_public_omni_voices(
                 "id": voice.id,
                 "label": voice.label,
                 "language": voice.language,
+                "supported_languages": effective_omni_supported_languages(
+                    voice.supported_languages,
+                    fallback_language=voice.language,
+                ),
             }
         )
     return public
@@ -523,15 +555,42 @@ def _parse_primary_neutral(raw_primary: str) -> int | None:
     return value
 
 
-def parse_omni_upload_multipart(
+def _normalize_supported_languages_input(raw: object) -> tuple[str, ...]:
+    try:
+        normalized = omni_presets.normalize_supported_languages(raw)
+    except ValueError as exc:
+        raise OmniUploadError(
+            t(
+                "Danh sách ngôn ngữ hỗ trợ (supported_languages) không hợp lệ: "
+                "phải là mảng JSON không rỗng gồm các mã ngôn ngữ được hỗ trợ."
+            ),
+            status=400,
+            code="invalid_supported_languages",
+            details={"field": "supported_languages"},
+        ) from exc
+    if not normalized:
+        raise OmniUploadError(
+            t(
+                "Danh sách ngôn ngữ hỗ trợ (supported_languages) không hợp lệ: "
+                "phải là mảng JSON không rỗng gồm các mã ngôn ngữ được hỗ trợ."
+            ),
+            status=400,
+            code="invalid_supported_languages",
+            details={"field": "supported_languages"},
+        )
+    return normalized
+
+
+def parse_omni_create_multipart(
     content_type: str,
     raw_body: bytes,
-) -> tuple[str, dict[str, bytes | list[bytes]]]:
-    """Parse multipart/form-data for creation: name + >=1 neutral (repeated allowed) + optional single happy/sad/angry."""
+) -> OmniCreatePayload:
+    """Parse multipart/form-data for creation: name + >=1 neutral + optional emotions + optional supported_languages."""
     message = _parse_multipart_envelope(content_type, raw_body)
 
     seen_single_fields: set[str] = set()
     raw_name: str | None = None
+    raw_supported_languages: str | None = None
     neutral_samples: list[bytes] = []
     optional_samples: dict[str, bytes] = {}
     part_count = 0
@@ -586,6 +645,9 @@ def parse_omni_upload_multipart(
         if field_name == "name":
             raw_name = _read_text_part(part, payload, "name")
             continue
+        if field_name == "supported_languages":
+            raw_supported_languages = _read_text_part(part, payload, "supported_languages")
+            continue
 
         validated_bytes = _validate_audio_part_bytes(field_name, payload)
         if field_name == "neutral":
@@ -612,6 +674,11 @@ def parse_omni_upload_multipart(
         )
 
     clean_name = validate_omni_voice_name(raw_name)
+    supported_languages = (
+        _normalize_supported_languages_input(raw_supported_languages)
+        if raw_supported_languages is not None
+        else None
+    )
     if not neutral_samples:
         raise OmniUploadError(
             t("Thiếu tệp âm thanh mẫu bắt buộc cho cảm xúc {emotion}.", emotion=_emotion_display("neutral")),
@@ -624,7 +691,20 @@ def parse_omni_upload_multipart(
     for emotion in OPTIONAL_OMNI_EMOTIONS:
         if emotion in optional_samples:
             samples[emotion] = optional_samples[emotion]
-    return clean_name, samples
+    return OmniCreatePayload(
+        name=clean_name,
+        samples=samples,
+        supported_languages=supported_languages,
+    )
+
+
+def parse_omni_upload_multipart(
+    content_type: str,
+    raw_body: bytes,
+) -> tuple[str, dict[str, bytes | list[bytes]]]:
+    """Parse multipart/form-data for creation and return (name, samples) for legacy callers."""
+    parsed = parse_omni_create_multipart(content_type, raw_body)
+    return parsed.name, parsed.samples
 
 
 def parse_omni_patch_multipart(
@@ -639,6 +719,7 @@ def parse_omni_patch_multipart(
     raw_name: str | None = None
     raw_remove: str | None = None
     raw_primary_neutral: str | None = None
+    raw_supported_languages: str | None = None
     neutral_samples: list[bytes] = []
     optional_samples: dict[str, bytes] = {}
     part_count = 0
@@ -702,6 +783,9 @@ def parse_omni_patch_multipart(
         if field_name == "primary_neutral":
             raw_primary_neutral = _read_text_part(part, payload, "primary_neutral")
             continue
+        if field_name == "supported_languages":
+            raw_supported_languages = _read_text_part(part, payload, "supported_languages")
+            continue
 
         validated_bytes = _validate_audio_part_bytes(field_name, payload)
         if field_name == "neutral":
@@ -729,6 +813,11 @@ def parse_omni_patch_multipart(
 
     revision = _validate_revision_token(raw_revision)
     clean_name = validate_omni_voice_name(raw_name) if raw_name is not None else None
+    supported_languages = (
+        _normalize_supported_languages_input(raw_supported_languages)
+        if raw_supported_languages is not None
+        else None
+    )
     remove_emotions = _parse_remove_emotions(raw_remove) if raw_remove is not None else ()
     primary_neutral = _parse_primary_neutral(raw_primary_neutral) if raw_primary_neutral is not None else None
 
@@ -762,6 +851,7 @@ def parse_omni_patch_multipart(
         samples=samples,
         remove=remove_emotions,
         primary_neutral=primary_neutral,
+        supported_languages=supported_languages,
     )
 
 
@@ -1294,10 +1384,15 @@ def _sanitize_preset_detail(raw: Mapping[str, Any]) -> dict[str, Any]:
     for emotion in OMNI_EMOTIONS:
         val: object = raw_samples.get(emotion, 0)
         sample_counts[emotion] = int(val) if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else 0
+    language = str(raw.get("language", "")).strip()
     return {
         "id": str(raw.get("id", "")).strip(),
         "label": str(raw.get("label", "")).strip(),
-        "language": str(raw.get("language", "")).strip(),
+        "language": language,
+        "supported_languages": effective_omni_supported_languages(
+            raw.get("supported_languages"),
+            fallback_language=language,
+        ),
         "revision": str(raw.get("revision", "")).strip(),
         "samples": sample_counts,
     }
@@ -1436,10 +1531,21 @@ def create_omni_voice_preset(
     *,
     which_fn: Callable[[str], str | None] = shutil.which,
     lock: Any | None = None,
-    language: str = "vi",
-) -> tuple[dict[str, str], int]:
+    language: str | None = None,
+    supported_languages: Sequence[str] | str | None = None,
+) -> tuple[dict[str, Any], int]:
     """Validate uploaded emotion clips in isolated staging and publish via speech.omni_presets."""
     clean_name = validate_omni_voice_name(name)
+    norm_supported = (
+        _normalize_supported_languages_input(supported_languages)
+        if supported_languages is not None
+        else None
+    )
+    effective_language = (
+        language
+        if language is not None
+        else (norm_supported[0] if norm_supported is not None else "vi")
+    )
 
     # Fast pre-check before audio decoding/transcoding.
     if _has_duplicate_voice_name(omni_voice_dir, clean_name):
@@ -1460,7 +1566,7 @@ def create_omni_voice_preset(
             require_neutral=True,
         )
 
-        def _publish() -> tuple[dict[str, str], int]:
+        def _publish() -> tuple[dict[str, Any], int]:
             if _has_duplicate_voice_name(omni_voice_dir, clean_name):
                 raise OmniUploadError(
                     t("Giọng OmniVoice '{name}' đã tồn tại trong thư viện. Hãy đặt tên khác.", name=clean_name),
@@ -1473,7 +1579,8 @@ def create_omni_voice_preset(
                     omni_voice_dir,
                     clean_name,
                     validated_wavs,
-                    language=language,
+                    language=effective_language,
+                    supported_languages=norm_supported,
                 )
             except OmniPresetConflictError as exc:
                 raise _map_conflict_error(exc, name=clean_name) from exc
@@ -1518,7 +1625,11 @@ def create_omni_voice_preset(
                 matched = {
                     "id": clean_id,
                     "label": clean_name,
-                    "language": language,
+                    "language": effective_language,
+                    "supported_languages": effective_omni_supported_languages(
+                        norm_supported,
+                        fallback_language=effective_language,
+                    ),
                 }
             return matched, len(public_voices)
 
@@ -1542,6 +1653,11 @@ def update_omni_voice_preset(
     clean_id = validate_omni_voice_id(voice_id)
     expected_revision = _validate_revision_token(patch.revision)
     clean_name = validate_omni_voice_name(patch.name) if patch.name is not None else None
+    norm_supported = (
+        _normalize_supported_languages_input(patch.supported_languages)
+        if patch.supported_languages is not None
+        else None
+    )
 
     # Fast read-only pre-check before audio decoding/transcoding.
     current = get_omni_voice_preset_detail(omni_voice_dir, clean_id)
@@ -1622,6 +1738,7 @@ def update_omni_voice_preset(
                 samples=validated_wavs if validated_wavs else None,
                 remove=patch.remove,
                 primary_neutral=patch.primary_neutral,
+                supported_languages=norm_supported,
                 expected_revision=expected_revision,
             )
         except (FileNotFoundError, KeyError, LookupError) as exc:

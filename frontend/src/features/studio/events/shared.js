@@ -78,6 +78,7 @@ export const REQUIRED_SESSION_ACTIONS = Object.freeze([
   "closeOmniAddVoiceDialog",
   "openOmniEditVoiceDialog",
   "openOmniDeleteVoiceDialog",
+  "toggleOmniAddVoiceLanguage",
   "handleOmniAddVoiceSubmit",
   "getOmniInputFiles",
   "updateOmniFileStatus",

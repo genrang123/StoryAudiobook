@@ -36,12 +36,15 @@ from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 import threading
 import time
 from typing import Any, TypeGuard, cast
@@ -60,6 +63,39 @@ _DELETED_ARCHIVE_DIR_NAME = ".deleted-presets"
 _JOURNAL_FILE_NAME = ".omni-journal.json"
 _DIGEST_SAMPLE_BYTES = 4096
 _DEFAULT_MANUAL_LANGUAGE = "vi"
+
+
+def _derive_canonical_supported_languages() -> tuple[tuple[str, ...], dict[str, str]]:
+    if __package__:
+        spec_mod: Any = importlib.import_module(".espeak_spec", __package__)
+    else:
+        sibling = Path(__file__).resolve().with_name("espeak_spec.py")
+        spec_mod = sys.modules.get("espeak_spec")
+        if spec_mod is None:
+            spec = importlib.util.spec_from_file_location("espeak_spec", sibling)
+            if spec is None or spec.loader is None:
+                raise ModuleNotFoundError(f"espeak_spec.py helper not found next to {__file__}")
+            spec_mod = importlib.util.module_from_spec(spec)
+            sys.modules["espeak_spec"] = spec_mod
+            spec.loader.exec_module(spec_mod)
+    ordered: list[str] = [_DEFAULT_MANUAL_LANGUAGE]
+    aliases: dict[str, str] = {_DEFAULT_MANUAL_LANGUAGE: _DEFAULT_MANUAL_LANGUAGE}
+    for tag in getattr(spec_mod, "ESPEAK_SUPPORTED_LANGUAGES", ()):
+        if not isinstance(tag, str):
+            continue
+        cleaned = tag.strip().replace("_", "-").lower()
+        primary = cleaned.split("-", 1)[0]
+        if not primary:
+            continue
+        if primary not in ordered:
+            ordered.append(primary)
+        aliases[primary] = primary
+        aliases[cleaned] = primary
+    return tuple(ordered), aliases
+
+
+OMNI_SUPPORTED_LANGUAGES, _CANONICAL_LANG_ALIASES = _derive_canonical_supported_languages()
+_OMNI_SUPPORTED_LANGUAGE_SET: frozenset[str] = frozenset(OMNI_SUPPORTED_LANGUAGES)
 
 _OMNI_UUID_RE = re.compile(r"[0-9a-f]{32}")
 _OMNI_LANG_RE = re.compile(r"[a-z]{2,8}(?:-[a-z0-9]{1,8})*")
@@ -117,6 +153,7 @@ class OmniSample:
     base_voice_id: str = ""
     emotion: str = ""
     audio_revision: str = ""
+    supported_languages: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -184,6 +221,67 @@ def _normalize_language(language: object) -> str:
     if not _OMNI_LANG_RE.fullmatch(norm):
         raise ValueError(f"Mã ngôn ngữ không hợp lệ: {language!r}")
     return norm
+
+
+def normalize_supported_languages(raw: object) -> tuple[str, ...]:
+    """Validate and normalize explicit OmniVoice ``supported_languages`` tags.
+
+    Accepts a JSON array string or a Python ``list``/``tuple`` of known edition
+    language tags, normalizes each to its canonical 14-edition code, and
+    deduplicates in stable input order. Raises ``ValueError`` on invalid,
+    non-array/non-sequence, empty, or unknown inputs.
+    """
+    items: list[object]
+    if isinstance(raw, str):
+        try:
+            parsed: object = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError("Danh sách ngôn ngữ hỗ trợ phải là JSON array hợp lệ.") from exc
+        if not isinstance(parsed, list):
+            raise ValueError("Danh sách ngôn ngữ hỗ trợ phải là mảng JSON các mã ngôn ngữ.")
+        items = cast(list[object], parsed)
+    elif isinstance(raw, (list, tuple)):
+        items = list(cast(Sequence[object], raw))
+    else:
+        raise ValueError("Danh sách ngôn ngữ hỗ trợ phải là mảng JSON, list hoặc tuple.")
+
+    if not items:
+        raise ValueError("Phải chọn ít nhất một ngôn ngữ hỗ trợ cho giọng OmniVoice.")
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError("Mỗi mã ngôn ngữ hỗ trợ phải là chuỗi hợp lệ.")
+        if _has_control_chars(item):
+            raise ValueError(f"Mã ngôn ngữ hỗ trợ không hợp lệ: {item!r}")
+        cleaned = item.strip().replace("_", "-").lower()
+        if not cleaned or not _OMNI_LANG_RE.fullmatch(cleaned):
+            raise ValueError(f"Mã ngôn ngữ hỗ trợ không hợp lệ: {item!r}")
+        canonical = _CANONICAL_LANG_ALIASES.get(cleaned)
+        if canonical is None or canonical not in _OMNI_SUPPORTED_LANGUAGE_SET:
+            raise ValueError(f"Ngôn ngữ hỗ trợ không nằm trong 14 bản hợp lệ: {item!r}")
+        if canonical not in seen:
+            seen.add(canonical)
+            result.append(canonical)
+    return tuple(result)
+
+
+def _parse_supported_languages_from_manifest(
+    data: Mapping[str, Any],
+    fallback_language: str,
+) -> tuple[tuple[str, ...], tuple[str, ...] | None] | None:
+    """Resolve effective and explicit supported_languages from persisted voice.json."""
+    if "supported_languages" not in data:
+        return (fallback_language,), None
+    raw_supported: object = data["supported_languages"]
+    if not isinstance(raw_supported, list):
+        return None
+    try:
+        normalized = normalize_supported_languages(cast(list[object], raw_supported))
+    except ValueError:
+        return None
+    return normalized, normalized
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
@@ -415,6 +513,7 @@ class _ParsedGroupedFolder:
     has_manifest: bool = True
     base_audio_name: str = "neutral.wav"
     neutral_clips: tuple[_NeutralClip, ...] = ()
+    explicit_supported_languages: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -422,6 +521,7 @@ class _ParsedLegacyBase:
     mtime_ns: int
     folder: Path
     sample: OmniSample
+    explicit_supported_languages: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -536,6 +636,11 @@ def _parse_grouped_manifest(
     if raw_samples is not None and not _is_str_dict(raw_samples):
         return None
 
+    parsed_supported = _parse_supported_languages_from_manifest(data, language)
+    if parsed_supported is None:
+        return None
+    effective_supported, explicit_supported = parsed_supported
+
     clean_label = label.strip()
     clean_desc = description.strip()
     clean_text = sample_text.strip()
@@ -547,6 +652,7 @@ def _parse_grouped_manifest(
         sample_text=clean_text,
         preview=base_wav,
         audio_revision=base_audio_rev,
+        supported_languages=effective_supported,
     )
 
     discovered_files = _find_canonical_emotion_files(folder, resolved_folder)
@@ -613,6 +719,7 @@ def _parse_grouped_manifest(
                     base_voice_id=base_id,
                     emotion=emotion,
                     audio_revision=raw_vaudio_rev,
+                    supported_languages=effective_supported,
                 )
             )
             if emotion == "neutral":
@@ -638,6 +745,7 @@ def _parse_grouped_manifest(
                     preview=wav_path,
                     base_voice_id=base_id,
                     emotion=emotion,
+                    supported_languages=effective_supported,
                 )
             )
             if emotion == "neutral":
@@ -658,6 +766,7 @@ def _parse_grouped_manifest(
         has_manifest=True,
         base_audio_name=base_wav.name,
         neutral_clips=tuple(neutral_clips),
+        explicit_supported_languages=explicit_supported,
     )
 
 
@@ -671,6 +780,7 @@ def _parse_manual_folder(folder: Path, resolved_folder: Path) -> _ParsedGroupedF
         return None
 
     base_id = _manual_base_id(folder.name)
+    manual_supported = (_DEFAULT_MANUAL_LANGUAGE,)
     base_sample = OmniSample(
         id=base_id,
         label=clean_label,
@@ -678,6 +788,7 @@ def _parse_manual_folder(folder: Path, resolved_folder: Path) -> _ParsedGroupedF
         description="",
         sample_text="",
         preview=neutral_wav,
+        supported_languages=manual_supported,
     )
     variants: list[OmniSample] = []
     for emotion in OMNI_EMOTIONS:
@@ -694,6 +805,7 @@ def _parse_manual_folder(folder: Path, resolved_folder: Path) -> _ParsedGroupedF
                 preview=wav_path,
                 base_voice_id=base_id,
                 emotion=emotion,
+                supported_languages=manual_supported,
             )
         )
     seen_neutral: set[Path] = {neutral_wav.resolve()}
@@ -750,6 +862,11 @@ def _parse_legacy_folder(
     ):
         return None
 
+    parsed_supported = _parse_supported_languages_from_manifest(data, lang)
+    if parsed_supported is None:
+        return None
+    effective_supported, explicit_supported = parsed_supported
+
     if not base_voice_id and not emotion:
         return _ParsedLegacyBase(
             mtime_ns=mtime_ns,
@@ -761,7 +878,9 @@ def _parse_legacy_folder(
                 description=description.strip(),
                 sample_text=text.strip(),
                 preview=wav,
+                supported_languages=effective_supported,
             ),
+            explicit_supported_languages=explicit_supported,
         )
     if not base_voice_id or emotion not in _OMNI_EMOTION_SET or base_voice_id == folder.name:
         return None
@@ -900,6 +1019,7 @@ def read_omni_samples(voice_dir: Path | None) -> list[OmniSample]:
     bases: list[OmniSample] = []
     variants: list[OmniSample] = []
     base_langs: dict[str, str] = {}
+    base_supported_langs: dict[str, tuple[str, ...]] = {}
     seen_ids: set[str] = set()
     seen_variants: set[tuple[str, str]] = set()
 
@@ -912,6 +1032,7 @@ def read_omni_samples(voice_dir: Path | None) -> list[OmniSample]:
             continue
         seen_ids.add(item.base.id)
         base_langs[item.base.id] = item.base.language
+        base_supported_langs[item.base.id] = item.base.supported_languages
         grouped_winners.append(item)
 
     grouped_winners.sort(key=lambda g: g.folder.name)
@@ -931,6 +1052,7 @@ def read_omni_samples(voice_dir: Path | None) -> list[OmniSample]:
             continue
         seen_ids.add(legacy_base.sample.id)
         base_langs[legacy_base.sample.id] = legacy_base.sample.language
+        base_supported_langs[legacy_base.sample.id] = legacy_base.sample.supported_languages
         bases.append(legacy_base.sample)
 
     # Phase 3: Legacy UUID variant folders (oldest wins per (base_voice_id, emotion)).
@@ -955,6 +1077,7 @@ def read_omni_samples(voice_dir: Path | None) -> list[OmniSample]:
                 preview=legacy_var.preview,
                 base_voice_id=legacy_var.base_voice_id,
                 emotion=legacy_var.emotion,
+                supported_languages=base_supported_langs[legacy_var.base_voice_id],
             )
         )
 
@@ -1374,26 +1497,35 @@ def create_omni_preset(
     samples: Mapping[str, Path | Sequence[Path]],
     *,
     language: str = "vi",
+    supported_languages: Sequence[str] | str | None = None,
 ) -> str:
     """Atomically create a grouped OmniVoice preset folder and return its stable base ID.
 
-    Validates *name* (Windows-safe human folder name), *language*, at least one
-    ``neutral`` WAV clip (single :class:`Path` or non-empty ``Sequence[Path]``),
-    and any optional emotion WAV sources (``happy``, ``sad``, ``angry``) before
-    touching *root*. Only provided emotions are written and produce variants;
-    no synthetic optional files are created. Stages into a hidden sibling
-    directory and publishes atomically under a per-root write lock so concurrent
-    callers cannot race or overwrite an existing preset.
+    Validates *name* (Windows-safe human folder name), *language*, optional
+    explicit *supported_languages* tags (normalized canonical 14-edition codes),
+    at least one ``neutral`` WAV clip (single :class:`Path` or non-empty
+    ``Sequence[Path]``), and any optional emotion WAV sources (``happy``,
+    ``sad``, ``angry``) before touching *root*. Only provided emotions are
+    written and produce variants; no synthetic optional files are created.
+    Stages into a hidden sibling directory and publishes atomically under a
+    per-root write lock so concurrent callers cannot race or overwrite an
+    existing preset.
 
     Raises:
-        ValueError: On invalid *root*, *name*, *language*, missing ``neutral``,
-            extra keys, or invalid/unreadable/symlinked source WAV files.
+        ValueError: On invalid *root*, *name*, *language*, *supported_languages*,
+            missing ``neutral``, extra keys, or invalid/unreadable/symlinked
+            source WAV files.
         FileExistsError: When a folder or preset with a conflicting name
             (including case-insensitive Windows collisions) already exists.
     """
     root = _ensure_path(root, "Thư mục gốc giọng OmniVoice phải là Path.")
     clean_name = validate_omni_preset_name(name)
     norm_lang = _normalize_language(language)
+    norm_supported = (
+        normalize_supported_languages(supported_languages)
+        if supported_languages is not None
+        else None
+    )
     validated_sources = _normalize_sample_inputs(samples, require_neutral=True)
 
     if root.exists():
@@ -1439,6 +1571,8 @@ def create_omni_preset(
         "base_audio": "neutral.wav",
         "samples": samples_manifest,
     }
+    if norm_supported is not None:
+        manifest["supported_languages"] = list(norm_supported)
 
     staged = root / f".creating-{uuid4().hex}"
     try:
@@ -1481,6 +1615,7 @@ class _ResolvedPreset:
     grouped_folder: _ParsedGroupedFolder | None = None
     legacy_variants: tuple[_ParsedLegacyVariant, ...] = ()
     all_legacy_folders: tuple[Path, ...] = ()
+    explicit_supported_languages: tuple[str, ...] | None = None
 
 
 def _resolve_preset(root: Path, voice_id: str) -> _ResolvedPreset | None:
@@ -1531,6 +1666,7 @@ def _resolve_preset(root: Path, voice_id: str) -> _ResolvedPreset | None:
                         preview=lv.preview,
                         base_voice_id=lv.base_voice_id,
                         emotion=lv.emotion,
+                        supported_languages=item.base.supported_languages,
                     )
         neutral_clips = item.neutral_clips
         if not neutral_clips and "neutral" in variants_map:
@@ -1544,6 +1680,7 @@ def _resolve_preset(root: Path, voice_id: str) -> _ResolvedPreset | None:
             primary_folder=item.folder,
             grouped_folder=item,
             all_legacy_folders=tuple(stray_legacy),
+            explicit_supported_languages=item.explicit_supported_languages,
         )
 
     # Check if voice_id is a winning legacy UUID base preset.
@@ -1581,6 +1718,7 @@ def _resolve_preset(root: Path, voice_id: str) -> _ResolvedPreset | None:
             preview=lv.preview,
             base_voice_id=lv.base_voice_id,
             emotion=lv.emotion,
+            supported_languages=legacy_base.sample.supported_languages,
         )
 
     neutral_clips_legacy: tuple[_NeutralClip, ...] = ()
@@ -1596,16 +1734,20 @@ def _resolve_preset(root: Path, voice_id: str) -> _ResolvedPreset | None:
         primary_folder=legacy_base.folder,
         legacy_variants=tuple(matching_legacy_vars),
         all_legacy_folders=(legacy_base.folder, *(lv.folder for lv in matching_legacy_vars)),
+        explicit_supported_languages=legacy_base.explicit_supported_languages,
     )
 
 
 def _compute_preset_revision(preset: _ResolvedPreset) -> str:
     hasher = hashlib.sha256()
     hasher.update(b"omni-preset-rev-v1\0")
+    explicit_flag = "1" if preset.explicit_supported_languages is not None else "0"
+    supported_sig = ",".join(preset.base.supported_languages)
     hasher.update(
         (
             f"{preset.kind}\0{preset.primary_folder.name}\0"
             f"{preset.base.id}\0{preset.base.label}\0{preset.base.language}\0"
+            f"supported:{explicit_flag}:{supported_sig}\0"
             f"{preset.base.description}\0{preset.base.sample_text}\0"
         ).encode("utf-8")
     )
@@ -1637,6 +1779,7 @@ def _preset_detail_dict(preset: _ResolvedPreset) -> dict[str, Any]:
         "id": preset.base.id,
         "label": preset.base.label,
         "language": preset.base.language,
+        "supported_languages": list(preset.base.supported_languages),
         "revision": _compute_preset_revision(preset),
         "samples": {
             "neutral": neutral_count,
@@ -1738,21 +1881,23 @@ def update_omni_preset(
     remove: Iterable[str] = (),
     primary_neutral: int | None = None,
     expected_revision: str | None = None,
+    supported_languages: Sequence[str] | str | None = None,
 ) -> dict[str, Any]:
     """Atomically update an existing OmniVoice base preset and return its updated detail dict.
 
     Supports renaming (including case-only rename on Windows), selecting a retained
     neutral clip as primary (1-based *primary_neutral*), replacing the whole neutral
-    set in input order, and adding/replacing/removing optional emotions (``happy``,
-    ``sad``, ``angry``). Preserves stable base and pre-existing internal variant IDs,
-    metadata, distinct legacy ``base.wav``, transcripts for unchanged audio, and
-    unrelated files inside the preset folder without touching unrelated presets or
-    ``.legacy-backup``.
+    set in input order, adding/replacing/removing optional emotions (``happy``,
+    ``sad``, ``angry``), and updating speaker-level *supported_languages* tags
+    (including tag-only edits). Preserves stable base and pre-existing internal
+    variant IDs, metadata, distinct legacy ``base.wav``, transcripts for unchanged
+    audio, and unrelated files inside the preset folder without touching unrelated
+    presets or ``.legacy-backup``.
 
     Raises:
         ValueError: On invalid arguments, removing ``neutral``, combining
             ``samples['neutral']`` with *primary_neutral*, out-of-range
-            *primary_neutral*, or invalid WAV files.
+            *primary_neutral*, invalid *supported_languages*, or invalid WAV files.
         FileNotFoundError: When *voice_id* is unknown or refers to a non-base variant.
         OmniPresetConflictError: When *expected_revision* does not match current state.
         FileExistsError: When renaming collides with another preset or folder name.
@@ -1761,6 +1906,11 @@ def update_omni_preset(
     clean_id = _validate_voice_id_arg(voice_id)
     clean_expected_rev = _validate_expected_revision_arg(expected_revision)
     clean_new_name = validate_omni_preset_name(name) if name is not None else None
+    norm_supported = (
+        normalize_supported_languages(supported_languages)
+        if supported_languages is not None
+        else None
+    )
     normalized_samples = _normalize_sample_inputs(samples, require_neutral=False) if samples is not None else {}
     remove_set = _normalize_remove_emotions(remove)
 
@@ -1800,8 +1950,21 @@ def update_omni_preset(
             or preset.kind == "legacy"
         )
         primary_changed = clean_primary_neutral is not None and clean_primary_neutral > 1
-        if not name_changed and not normalized_samples and not effective_remove and not primary_changed:
+        tags_changed = (
+            norm_supported is not None
+            and preset.explicit_supported_languages != norm_supported
+        )
+        if (
+            not name_changed
+            and not normalized_samples
+            and not effective_remove
+            and not primary_changed
+            and not tags_changed
+        ):
             return _preset_detail_dict(preset)
+        result_explicit_supported = (
+            norm_supported if norm_supported is not None else preset.explicit_supported_languages
+        )
 
         own_folders: frozenset[Path] = (
             frozenset(preset.all_legacy_folders)
@@ -2098,6 +2261,8 @@ def update_omni_preset(
             "base_audio": base_audio_name,
             "samples": samples_manifest,
         }
+        if result_explicit_supported is not None:
+            new_manifest["supported_languages"] = list(result_explicit_supported)
         if new_base_audio_rev:
             new_manifest["audio_revision"] = new_base_audio_rev
 
@@ -2426,6 +2591,7 @@ def _verify_published_grouped_speaker(
         actual_base.id != expected_base.id
         or actual_base.label != expected_base.label
         or actual_base.language != expected_base.language
+        or actual_base.supported_languages != expected_base.supported_languages
         or actual_base.description != expected_base.description
         or actual_base.sample_text != expected_base.sample_text
     ):
@@ -2445,6 +2611,7 @@ def _verify_published_grouped_speaker(
             act_var.id != exp_var.id
             or act_var.label != exp_var.label
             or act_var.language != exp_var.language
+            or act_var.supported_languages != exp_var.supported_languages
             or act_var.description != exp_var.description
             or act_var.sample_text != exp_var.sample_text
             or act_var.base_voice_id != exp_var.base_voice_id
@@ -2638,6 +2805,7 @@ def migrate_legacy_omni_presets(
                         preview=var.preview,
                         base_voice_id=base_id,
                         emotion=emotion,
+                        supported_languages=legacy_base.sample.supported_languages,
                     ),
                     variant_hashes[emotion],
                 )
@@ -2708,6 +2876,8 @@ def migrate_legacy_omni_presets(
                     if emotion in variants_map
                 },
             }
+            if legacy_base.explicit_supported_languages is not None:
+                manifest["supported_languages"] = list(legacy_base.explicit_supported_languages)
 
             target_name = _sanitize_folder_name_for_migration(legacy_base.sample.label, base_id, used_keys)
             target_folder = root / target_name
@@ -2800,6 +2970,7 @@ __all__ = [
     "OMNI_EMOTIONS",
     "OMNI_PRESET_FORMAT",
     "OMNI_PRESET_VERSION",
+    "OMNI_SUPPORTED_LANGUAGES",
     "OmniMigrationReport",
     "OmniPresetConflictError",
     "OmniSample",
@@ -2807,6 +2978,7 @@ __all__ = [
     "delete_omni_preset",
     "get_omni_preset",
     "migrate_legacy_omni_presets",
+    "normalize_supported_languages",
     "omni_voice_dir_digest",
     "read_omni_samples",
     "update_omni_preset",

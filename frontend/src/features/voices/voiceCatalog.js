@@ -1,4 +1,10 @@
 import { TTS_ENGINE_LABELS } from "../studio/constants.js";
+import {
+  formatSourceLanguageLabel,
+  formatVoiceLanguageTagBadges,
+  languageMatchesVoice,
+  normalizeReadSupportedLanguages,
+} from "../../i18n/languages.js";
 
 import { EMPTY_FEEDBACK, createFeedbackDescriptor } from "../settings/presentation/feedback.js";
 import {
@@ -76,14 +82,13 @@ export function createVoiceCatalogModule(ctx) {
       seen.add(id);
       const label = String(item.label || "").trim() || id;
       const language = String(item.language || "").trim();
-      const entry = { id, label, language };
-      if (typeof item.commercial_eligible === "boolean") {
-        entry.commercial_eligible = item.commercial_eligible;
-      }
-      if (typeof item.rights_status === "string" && item.rights_status.trim()) {
-        entry.rights_status = item.rights_status.trim();
-      }
-      out.push(entry);
+      const supportedLanguages = normalizeReadSupportedLanguages(item.supported_languages);
+      out.push({
+        id,
+        label,
+        language,
+        ...(supportedLanguages ? { supported_languages: supportedLanguages } : {}),
+      });
     }
     return out;
   }
@@ -143,6 +148,9 @@ export function createVoiceCatalogModule(ctx) {
     const createdId = createdVoice && createdVoice.id ? String(createdVoice.id).trim() : "";
     const createdLabel = (createdVoice && createdVoice.label ? String(createdVoice.label).trim() : "") || createdId;
     const createdLang = (createdVoice && createdVoice.language ? String(createdVoice.language).trim() : "") || "";
+    const createdSupportedLangs = createdVoice
+      ? normalizeReadSupportedLanguages(createdVoice.supported_languages || createdVoice.supportedLanguages)
+      : null;
 
     const existingList = Array.isArray(entry.voices) ? entry.voices.slice() : [];
     let replacedExisting = false;
@@ -151,10 +159,14 @@ export function createVoiceCatalogModule(ctx) {
       if (!item || !item.id) continue;
       if (createdId && item.id === createdId) {
         if (!replacedExisting) {
+          const mergedLangs = createdSupportedLangs !== null
+            ? createdSupportedLangs
+            : normalizeReadSupportedLanguages(item.supported_languages);
           nextVoices.push({
             id: createdId,
             label: createdLabel,
             language: createdLang || item.language || "",
+            ...(mergedLangs ? { supported_languages: mergedLangs } : {}),
           });
           replacedExisting = true;
         }
@@ -167,6 +179,7 @@ export function createVoiceCatalogModule(ctx) {
         id: createdId,
         label: createdLabel,
         language: createdLang,
+        ...(createdSupportedLangs ? { supported_languages: createdSupportedLangs } : {}),
       });
     }
     entry.status = "ready";
@@ -622,11 +635,19 @@ export function createVoiceCatalogModule(ctx) {
     );
 
     let payload = null;
+    const previewBody = { engine: snapEngine, voice_id: snapVoiceId };
+    if (snapEngine === "omnivoice" && Array.isArray(selectedVoice.supported_languages) && selectedVoice.supported_languages.length > 0) {
+      previewBody.language = selectedVoice.supported_languages.some((tag) => languageMatchesVoice(tag, selectedVoice.language))
+        ? selectedVoice.language
+        : selectedVoice.supported_languages[0];
+    } else if (selectedVoice.language) {
+      previewBody.language = selectedVoice.language;
+    }
     try {
       payload = await actions.apiRequest("/api/tts/voices/preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ engine: snapEngine, voice_id: snapVoiceId }),
+        body: JSON.stringify(previewBody),
         signal: ctrl ? ctrl.signal : undefined,
       });
     } catch (err) {
@@ -784,6 +805,20 @@ export function createVoiceCatalogModule(ctx) {
     }
 
     const voices = entry.status === "ready" && Array.isArray(entry.voices) ? entry.voices : [];
+    const uiLoc = core.uiLocale();
+    const localizedVoices = voices.map((v) => {
+      const languageTags = formatVoiceLanguageTagBadges(v, { t: core.t, locale: uiLoc });
+      const languageLabel = languageTags.length > 0
+        ? languageTags.map((tag) => tag.label).join(", ")
+        : (v && v.language
+          ? formatSourceLanguageLabel(v.language, { t: core.t, locale: uiLoc })
+          : "");
+      return {
+        ...v,
+        languageTags,
+        languageLabel,
+      };
+    });
     const selectedId = voices.length > 0 ? reconcileSelectedVoiceForEngine(engine) : "";
 
     let stateMessage = "";
@@ -809,9 +844,9 @@ export function createVoiceCatalogModule(ctx) {
       countHidden: readyCount === null,
       isOmni,
       omniActionsDisabled: omniLibraryBusy,
-      listVisible: voices.length > 0,
-      listAriaLabel: voices.length > 0 ? core.t("Danh sách giọng đọc {engine}", { engine: engineLabel }) : "",
-      voices: Object.freeze([...voices]),
+      listVisible: localizedVoices.length > 0,
+      listAriaLabel: localizedVoices.length > 0 ? core.t("Danh sách giọng đọc {engine}", { engine: engineLabel }) : "",
+      voices: Object.freeze(localizedVoices),
       selectedVoiceId: selectedId,
       stateVisible: voices.length === 0,
       stateClassName: entry.status === "error"

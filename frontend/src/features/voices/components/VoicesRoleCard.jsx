@@ -76,7 +76,6 @@ export function VoicesRoleCard({
   narratorBadge,
   lockedBadge,
   lockedBadgeTitle,
-  rightsBadge,
   voiceText,
   voiceTone,
   traitsText,
@@ -171,17 +170,6 @@ export function VoicesRoleCard({
               {lockedBadge ? (
                 <span className="pv-chip pv-chip-locked" title={lockedBadgeTitle}>
                   {lockedBadge}
-                </span>
-              ) : null}
-              {rightsBadge ? (
-                <span
-                  className={
-                    rightsBadge.eligible
-                      ? 'pv-chip pv-chip-rights-ok'
-                      : 'pv-chip pv-chip-rights-warn'
-                  }
-                >
-                  {rightsBadge.label}
                 </span>
               ) : null}
             </span>

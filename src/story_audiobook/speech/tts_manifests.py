@@ -7,6 +7,7 @@ from pathlib import PurePosixPath
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from .espeak_spec import ESPEAK_SUPPORTED_LANGUAGES
 from .supertonic_spec import (
     SUPERTONIC_ALL_PINNED_FILES,
     SUPERTONIC_ALLOWED_LANGUAGES,
@@ -676,7 +677,7 @@ ENGINE_SPECS: dict[str, EngineSpec] = {
             "Bộ đọc đa ngôn ngữ hỗ trợ tiếng Việt qua giọng mẫu preset; "
             "cài đặt giữ nguyên toàn bộ thư mục giọng omnivoice-voices/."
         ),
-        languages=("vi", "en", "zh", "ja", "ko", "fr", "de", "es"),
+        languages=("vi", "en", "zh", "ja", "ko", "fr", "de", "es", "it", "pt", "ru", "hi", "th", "id"),
         supports_any_language=True,
         requires_hf_cache=False,
         requires_voice_presets=True,
@@ -745,11 +746,11 @@ ENGINE_SPECS: dict[str, EngineSpec] = {
         label="eSpeak NG (Formant)",
         summary=(
             "Bộ đọc tổng hợp formant xác định không dùng diễn viên lồng tiếng "
-            "(tiếng Anh Mỹ en-US và tiếng Trung phổ thông cmn/zh), chạy thuần CPU. "
+            "(en-US, zh, ja, ko, fr, de, es, it, pt, ru, hi, th, id), chạy thuần CPU. "
             "Chất lượng âm thanh mang tính tổng hợp/máy móc; mã nguồn eSpeak NG phát hành theo "
             "GPL-3.0-or-later và chưa có miễn trừ bản quyền đầu ra rõ ràng từ thượng nguồn."
         ),
-        languages=("en-US", "zh"),
+        languages=ESPEAK_SUPPORTED_LANGUAGES,
         supports_any_language=False,
         requires_hf_cache=False,
         requires_voice_presets=False,

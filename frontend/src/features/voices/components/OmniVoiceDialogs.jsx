@@ -1,6 +1,7 @@
 import React from "react";
 import { bindStudioControlProps, useVoiceAndOmniEvents } from "../../studio/StudioEvents.jsx";
 import { DialogPrimaryNeutralOptions } from "./DialogVoice.jsx";
+import { OmniLanguageTagPicker } from "./OmniLanguageTagPicker.jsx";
 import {
   composeRefs,
   useFeedbackText,
@@ -115,7 +116,7 @@ function OmniOptionalEmotionField({ emotion, label }) {
 }
 
 export function OmniAddVoiceDialog() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const voiceEvents = useVoiceAndOmniEvents();
   const session = useSettingsSession();
   const omni = useSettingsPresentation((snap) => snap.omniAddVoiceDialog);
@@ -199,6 +200,20 @@ export function OmniAddVoiceDialog() {
               ref={composeRefs(nameProps.ref, nameSyncRef)}
             />
           </div>
+
+          <OmniLanguageTagPicker
+            id="omni-supported-languages"
+            label={t("Ngôn ngữ hỗ trợ")}
+            badgeText={t("Bắt buộc")}
+            badgeRequired={true}
+            hint={t("Chọn ít nhất 1 ngôn ngữ mà giọng này sẽ đọc.")}
+            selectedLanguages={hasSession ? omni.supportedLanguages : []}
+            disabled={busy}
+            annotateI18n={!hasSession}
+            t={t}
+            locale={locale}
+            onToggleLanguage={voiceEvents && voiceEvents.onToggleOmniLanguage}
+          />
 
           <div className="omni-emotion-list" role="group" aria-labelledby="omni-add-voice-help">
             <p

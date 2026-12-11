@@ -24,6 +24,7 @@ from ..pipeline.readiness import (
     ReadinessReport,
     detect_voice_bundle,
 )
+from ..projects.editions import primary_language_code
 from ..speech.local_tts import TtsConfig, TtsSession, save_cached_voices
 from .config import (
     MachineDefaults,
@@ -49,6 +50,22 @@ FFMPEG_PROBE_TIMEOUT_SECONDS = 10.0
 _MAX_API_KEY_UTF16_BYTES = 2560
 _SAMPLE_TEXT_VI = "Xin chào, đây là câu mẫu để kiểm tra giọng đọc."
 _SAMPLE_TEXT_EN = "Hello, this is a sample sentence for the voice."
+_PROBE_SAMPLE_TEXT_BY_LANG: dict[str, str] = {
+    "vi": _SAMPLE_TEXT_VI,
+    "en": _SAMPLE_TEXT_EN,
+    "zh": "你好，这是用来测试朗读声音的示例句子。",
+    "ja": "こんにちは、これは朗読音声を確認するためのサンプル文です。",
+    "ko": "안녕하세요, 이 낭독 목소리를 확인하기 위한 샘플 문장입니다.",
+    "fr": "Bonjour, ceci est une phrase d'essai pour vérifier cette voix.",
+    "de": "Hallo, dies ist ein Beispielsatz zum Prüfen dieser Stimme.",
+    "es": "Hola, esta es una frase de prueba para comprobar esta voz.",
+    "it": "Ciao, questa è una frase di prova per verificare questa voce.",
+    "pt": "Olá, esta é uma frase de teste para verificar esta voz.",
+    "ru": "Здравствуйте, это тестовая фраза для проверки этого голоса.",
+    "hi": "नमस्ते, यह इस आवाज़ को जांचने के लिए एक नमूना वाक्य है।",
+    "th": "สวัสดี นี่คือประโยคตัวอย่างสำหรับทดสอบเสียงอ่านนี้",
+    "id": "Halo, ini adalah kalimat contoh untuk memeriksa suara ini.",
+}
 
 
 class SettingsValidationError(ValueError):
@@ -814,8 +831,11 @@ def probe_tts_local(
                 }
             raise ValueError(t("Mô hình TTS không trả về giọng đọc phù hợp."))
         voice = candidates[0]
-        base_lang = voice.language.strip().lower().replace("_", "-").split("-")[0]
-        sample = _SAMPLE_TEXT_VI if base_lang == "vi" else _SAMPLE_TEXT_EN
+        base_lang = (
+            primary_language_code(voice.language)
+            or voice.language.strip().lower().replace("_", "-").split("-")[0]
+        )
+        sample = _PROBE_SAMPLE_TEXT_BY_LANG.get(base_lang, _SAMPLE_TEXT_EN)
         with tempfile.TemporaryDirectory(prefix="story-web-tts-probe-") as tmp_dir:
             output = Path(tmp_dir) / "probe.wav"
             session.synthesize(sample, voice.id, voice.language, output)

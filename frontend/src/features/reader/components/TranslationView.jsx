@@ -28,6 +28,23 @@ export function TranslationMessageView({ text, tone, retry, retryLabel, onRetry 
   );
 }
 
+function renderCandidateLabel(candidateLabel, candidate) {
+  if (typeof candidateLabel !== "string" || typeof candidate !== "string" || !candidate) {
+    return candidateLabel;
+  }
+  const idx = candidateLabel.indexOf(candidate);
+  if (idx === -1 || (idx === 0 && candidateLabel.length === candidate.length)) {
+    return candidateLabel;
+  }
+  return (
+    <>
+      {candidateLabel.slice(0, idx)}
+      <bdi dir="auto">{candidate}</bdi>
+      {candidateLabel.slice(idx + candidate.length)}
+    </>
+  );
+}
+
 const TranslationRow = React.memo(function TranslationRow({
   row,
   rowKey,
@@ -109,7 +126,7 @@ const TranslationRow = React.memo(function TranslationRow({
       <div className="pt-row-grid">
         <div className="pt-cell pt-cell-source">
           <span className="sr-only">{labels.sourcePrefix}</span>
-          <p className="pt-text pt-source" lang={srcLang}>
+          <p className="pt-text pt-source" lang={srcLang} dir="auto">
             {(row && row.source_text) || ""}
           </p>
         </div>
@@ -126,6 +143,7 @@ const TranslationRow = React.memo(function TranslationRow({
                 defaultValue={editingDraft}
                 disabled={isSaving}
                 lang={tgtLang}
+                dir="auto"
                 aria-label={labels.editAriaLabel}
               />
               <div className="pt-edit-actions">
@@ -161,7 +179,7 @@ const TranslationRow = React.memo(function TranslationRow({
               </div>
             </div>
           ) : hasFresh ? (
-            <p className="pt-text pt-target" lang={tgtLang}>
+            <p className="pt-text pt-target" lang={tgtLang} dir="auto">
               {targetText}
             </p>
           ) : (
@@ -174,8 +192,8 @@ const TranslationRow = React.memo(function TranslationRow({
             <div className="pt-review-box" role="status">
               <p className="pt-review-note">{labels.reviewNote}</p>
               {candidate ? (
-                <p className="pt-review-candidate" lang={tgtLang}>
-                  {candidateLabel}
+                <p className="pt-review-candidate" lang={tgtLang} dir="auto">
+                  {renderCandidateLabel(candidateLabel, candidate)}
                 </p>
               ) : null}
               <div className="pt-review-actions">

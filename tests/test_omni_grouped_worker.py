@@ -103,6 +103,7 @@ class _RecordingOmniModel:
         self._supported = set(supported)
         self.clone_calls: list[dict[str, Any]] = []
         self.generate_calls: list[tuple[list[str], list[_FakePrompt]]] = []
+        self.generate_languages: list[str | list[str] | None] = []
         self.asr_loaded = False
 
     def supported_language_ids(self) -> set[str]:
@@ -165,6 +166,7 @@ class _RecordingOmniModel:
             assert prompt.ref_audio_tokens is not None
             assert isinstance(prompt.ref_text, str)
         self.generate_calls.append((texts, prompts))
+        self.generate_languages.append(language)
         return [[0.01, -0.01, 0.02, -0.02] for _ in texts]
 
 
@@ -913,3 +915,393 @@ def test_sparse_and_multi_neutral_fallback_and_worker_cache_invalidation(
             }
         )
     assert worker.voices() == []
+
+
+def test_voice_supports_language_semantics_and_metadata_validation() -> None:
+    multi = local_tts.Voice(
+        id="v1",
+        label="Bilingual",
+        language="vi",
+        supported_languages=("vi", "fr"),
+    )
+    assert multi.supports_language("vi")
+    assert multi.supports_language("fr")
+    assert multi.supports_language("fr-FR")
+    assert not multi.supports_language("de")
+    assert not multi.supports_language("")
+
+    # Removing primary from explicit tags makes it ineligible for primary while keeping reference language separate.
+    retagged_fr_only = local_tts.Voice(
+        id="v1",
+        label="Bilingual",
+        language="vi",
+        supported_languages=("fr",),
+    )
+    assert retagged_fr_only.language == "vi"
+    assert not retagged_fr_only.supports_language("vi")
+    assert retagged_fr_only.supports_language("fr")
+    assert not retagged_fr_only.supports_language("de")
+
+    # Legacy/non-Omni voices with no explicit array keep previous primary + region semantics.
+    legacy_us = local_tts.Voice(id="af_maple", label="Maple", language="en-US")
+    assert legacy_us.supported_languages == ()
+    assert legacy_us.supports_language("en")
+    assert legacy_us.supports_language("en-US")
+    assert not legacy_us.supports_language("en-GB")
+
+    parsed = local_tts.parse_voice_metadata(
+        {
+            "id": "v1",
+            "label": "Bilingual",
+            "language": "vi",
+            "supported_languages": ["vi", "FR", "fr"],
+        }
+    )
+    assert parsed.supported_languages == ("vi", "fr")
+    assert local_tts.parse_voice_metadata({"id": "k1", "label": "K1", "language": "en-US"}).supported_languages == ()
+
+    for bad_tags in ([], "fr", None, ["", "vi"], ["vi\n"]):
+        with pytest.raises(RuntimeError, match="language metadata"):
+            local_tts.parse_voice_metadata(
+                {"id": "v1", "label": "B", "language": "vi", "supported_languages": bad_tags}
+            )
+
+
+def test_omni_multilang_vi_fr_variant_retag_warm_worker_cache_and_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from story_audiobook.pipeline import workflow
+    from story_audiobook.pipeline.voice_selection import propose_voices
+
+    model_dir = _make_omni_model_dir(tmp_path)
+    voice_dir = tmp_path / "omnivoice-voices"
+    cache_path = tmp_path / "voice-catalog-cache.json"
+    sources = _make_four_wav_sources(tmp_path / "uploads", "claire")
+
+    base_id = omni_presets.create_omni_preset(
+        voice_dir,
+        "Claire",
+        {"neutral": sources["neutral"], "happy": sources["happy"]},
+        language="vi",
+        supported_languages=["vi", "fr"],
+    )
+
+    omni_cfg = local_tts.TtsConfig(
+        engine="omnivoice",
+        python=Path(sys.executable),
+        model=model_dir,
+        voice_dir=voice_dir,
+    )
+    identity = local_tts.model_identity(omni_cfg)
+
+    # 1) Fast live catalog & global vs target reads: vi+fr usable for vi & fr, never de.
+    global_voices = local_tts.list_omnivoice_voices(voice_dir, None)
+    fr_voices = local_tts.fast_voice_catalog(omni_cfg, "fr", cache_path=cache_path)
+    vi_voices = local_tts.fast_voice_catalog(omni_cfg, "vi", cache_path=cache_path)
+    de_voices = local_tts.fast_voice_catalog(omni_cfg, "de", cache_path=cache_path)
+    assert fr_voices is not None and vi_voices is not None and de_voices is not None
+    assert len(global_voices) == 3  # base + neutral + happy
+    assert all(v.supported_languages == ("vi", "fr") for v in global_voices)
+    assert {v.id for v in fr_voices} == {v.id for v in global_voices}
+    assert {v.id for v in vi_voices} == {v.id for v in global_voices}
+    assert de_voices == []
+
+    # Cache round-trip preserves supported_languages and filters per language.
+    local_tts.save_cached_voices(cache_path, omni_cfg, "fr", global_voices)
+    local_tts.save_cached_voices(cache_path, omni_cfg, "vi", global_voices)
+    cached_fr = local_tts.load_cached_voices(cache_path, omni_cfg, "fr")
+    assert cached_fr is not None and {v.id for v in cached_fr} == {v.id for v in global_voices}
+    assert local_tts.load_cached_voices(cache_path, omni_cfg, "de") is None
+
+    # 2) Warm Worker + TtsSession single & batch synthesis for fr (never de) with emotion variants.
+    fake_model = _RecordingOmniModel(supported=("vi", "fr", "de"))
+
+    def _from_pretrained_multi(*_args: object, **_kwargs: object) -> _RecordingOmniModel:
+        return fake_model
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(float16="float16", float32="float32"))
+    monkeypatch.setitem(
+        sys.modules,
+        "omnivoice",
+        SimpleNamespace(OmniVoice=SimpleNamespace(from_pretrained=_from_pretrained_multi)),
+    )
+
+    worker = tts_worker.Worker()
+    load_res = worker.load(
+        {"engine": "omnivoice", "model_path": str(model_dir), "device": "cpu", "voice_dir": str(voice_dir)}
+    )
+    emotions = Runner.emotion_voices([local_tts.parse_voice_metadata(v) for v in load_res["voices"]])
+    happy_vid = emotions[(base_id, "happy")]
+
+    session = local_tts.TtsSession.__new__(local_tts.TtsSession)
+    session.config = omni_cfg
+    session.timeout = 30.0
+    session._pause = None  # pyright: ignore[reportPrivateUsage]
+    session._process = SimpleNamespace(poll=lambda: None)  # type: ignore[assignment]  # pyright: ignore[reportPrivateUsage]
+    parsed_voices = [local_tts.parse_voice_metadata(v) for v in load_res["voices"]]
+    session._voices = parsed_voices  # pyright: ignore[reportPrivateUsage]
+    session._voice_map = {v.id: v for v in parsed_voices}  # pyright: ignore[reportPrivateUsage]
+    session._supports_voices_refresh = bool(load_res.get("supports_voices_refresh"))  # pyright: ignore[reportPrivateUsage]
+
+    worker_cmds: list[str] = []
+
+    def _dispatch_request(cmd: str, **kw: Any) -> Any:
+        worker_cmds.append(cmd)
+        return worker.dispatch({"command": cmd, **kw})
+
+    def _dispatch_send(cmd: str, args: dict[str, Any], **_kw: Any) -> Any:
+        worker_cmds.append(cmd)
+        return worker.dispatch({"command": cmd, **args})
+
+    digest_calls = 0
+    real_digest = local_tts.omni_presets.omni_voice_dir_digest
+
+    def _count_digest(path: Path | None) -> str:
+        nonlocal digest_calls
+        digest_calls += 1
+        return real_digest(path)
+
+    monkeypatch.setattr(local_tts.omni_presets, "omni_voice_dir_digest", _count_digest)
+    monkeypatch.setattr(session, "_request", _dispatch_request)
+    monkeypatch.setattr(session, "_send_request", _dispatch_send)
+
+    assert {v.id for v in session.voices("fr")} == {base_id, emotions[(base_id, "neutral")], happy_vid}
+    assert session.voices("de") == []
+    assert worker_cmds == ["voices", "voices"]
+    assert digest_calls == 0
+    worker_cmds.clear()
+
+    # Single & batch synth for 'fr' must pass language='fr' (NOT reference language 'vi') to model.generate!
+    single_fr_out = tmp_path / "single-fr.wav"
+    session.synthesize("Bonjour Claire.", happy_vid, "fr", single_fr_out)
+    assert single_fr_out.is_file()
+    assert fake_model.generate_languages[-1] == "fr"
+    assert fake_model.generate_calls[-1][1][0].ref_audio_tokens == (200, "happy.wav")
+    assert worker_cmds == ["synthesize"]
+    assert digest_calls == 0
+    worker_cmds.clear()
+
+    batch_out_0 = tmp_path / "batch-fr-0.wav"
+    batch_out_1 = tmp_path / "batch-fr-1.wav"
+    session.synthesize_batch(
+        [
+            ("Ligne neutre.", base_id, "fr", batch_out_0),
+            ("Ligne joyeuse!", happy_vid, "fr", batch_out_1),
+        ]
+    )
+    assert batch_out_0.is_file() and batch_out_1.is_file()
+    assert fake_model.generate_languages[-1] == ["fr", "fr"]
+    assert [p.ref_audio_tokens for p in fake_model.generate_calls[-1][1]] == [
+        (100, "neutral.wav"),
+        (200, "happy.wav"),
+    ]
+    assert worker_cmds == ["synthesize_batch"]
+    assert digest_calls == 0
+    worker_cmds.clear()
+
+    # Unsupported 'de' must fail BEFORE calling model.generate (both session and direct worker).
+    gen_count_before = len(fake_model.generate_calls)
+    with pytest.raises(ValueError, match="incompatible|requires language"):
+        session.synthesize("Hallo.", base_id, "de", tmp_path / "bad-de.wav")
+    with pytest.raises(ValueError, match="incompatible|requires language"):
+        session.synthesize_batch([("Hallo.", base_id, "de", tmp_path / "bad-de-batch.wav")])
+    with pytest.raises(ValueError, match="requires language"):
+        worker.synthesize(
+            {"text": "Hallo.", "voice_id": happy_vid, "language": "de", "output_path": str(tmp_path / "w-de.wav")}
+        )
+    assert len(fake_model.generate_calls) == gen_count_before
+
+    # 3) Retag vi+fr -> fr ONLY (removing primary 'vi') while worker + session are warm!
+    detail = omni_presets.get_omni_preset(voice_dir, base_id)
+    d_fr_only = omni_presets.update_omni_preset(
+        voice_dir,
+        base_id,
+        supported_languages=["fr"],
+        expected_revision=detail["revision"],
+    )
+    # Disk cache key changed -> stale 'vi' cache is no longer valid and fast live catalog returns [] for 'vi'.
+    assert local_tts.load_cached_voices(cache_path, omni_cfg, "vi") is None
+    assert local_tts.fast_voice_catalog(omni_cfg, "vi", cache_path=cache_path) == []
+    # Warm session & warm worker immediately reject 'vi' (primary removed!) on both single & batch, while 'fr' works.
+    assert session.voices("vi") == []
+    assert {v.id for v in session.voices("fr")} == {base_id, emotions[(base_id, "neutral")], happy_vid}
+    gen_count_before = len(fake_model.generate_calls)
+    with pytest.raises(ValueError, match="incompatible|requires language"):
+        session.synthesize("Xin chào.", base_id, "vi", tmp_path / "revoked-vi.wav")
+    with pytest.raises(ValueError, match="requires language"):
+        worker.synthesize(
+            {"text": "Xin chào.", "voice_id": happy_vid, "language": "vi", "output_path": str(tmp_path / "w-vi.wav")}
+        )
+    with pytest.raises(ValueError, match="requires language"):
+        worker.synthesize_batch(
+            {
+                "clips": [
+                    {"text": "Xin chào.", "voice_id": base_id, "language": "vi", "output_path": str(tmp_path / "wb-vi.wav")}
+                ]
+            }
+        )
+    assert len(fake_model.generate_calls) == gen_count_before
+
+    still_fr_out = tmp_path / "still-fr.wav"
+    worker.synthesize(
+        {"text": "Toujours français.", "voice_id": base_id, "language": "fr", "output_path": str(still_fr_out)}
+    )
+    assert still_fr_out.is_file()
+    assert fake_model.generate_languages[-1] == "fr"
+
+    # 4) Workflow: assign + synthesize French chapter (single & batch, with variants), then revoke 'fr'.
+    def _open_session(*_args: object, **_kwargs: object) -> _NullExitSession:
+        return _NullExitSession(session)
+
+    def _fake_encode(_clips: list[Path], out: Path, **_kwargs: object) -> None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"MP3")
+
+    monkeypatch.setattr(workflow, "TtsSession", _open_session)
+    monkeypatch.setattr("story_audiobook.pipeline.backend.encode_chapter", _fake_encode)
+
+    with Project(tmp_path / "fr-book", create=True) as project:
+        src_text = "Đêm xuống.\nVui quá!"
+        project.edit_chapters([DraftChapter("Ch 1", src_text)])
+        lines = src_text.splitlines(keepends=True)
+        with project.db:
+            project.apply_analysis(
+                1,
+                0,
+                len(src_text),
+                [
+                    AnalysisSpan(0, len(lines[0]), "narrator", ""),
+                    AnalysisSpan(len(lines[0]), len(src_text), "character", "Claire"),
+                ],
+                [],
+                {},
+            )
+            sp0, sp1 = project.spans(1)
+            project.db.execute("UPDATE spans SET segment_type=?, emotion=? WHERE id=?", ("narration", "neutral", sp0.id))
+            project.db.execute("UPDATE spans SET segment_type=?, emotion=? WHERE id=?", ("dialogue", "happy", sp1.id))
+            project.save_generated(1, "fr", {sp0.id: "La nuit tombe.", sp1.id: "Quelle joie !"})
+
+        # Direct propose_voices with unfiltered global catalog filters out non-matching languages.
+        with pytest.raises(ValueError, match="Không có giọng phù hợp"):
+            propose_voices(project, "de", identity, global_voices, {"narrator": "Narrator"})
+
+        from story_audiobook.pipeline.voice_policy import save_voice_policy
+
+        save_voice_policy(project, "omnivoice", "fr", [base_id], True)
+        assigned = workflow.assign_book_voices(
+            project, omni_cfg, lambda _: None, lambda: False, voice_strategy="local", version="fr", voice_cache_path=cache_path
+        )
+        assert {v.id for v in assigned} == {base_id, emotions[(base_id, "neutral")], happy_vid}
+        assert project.voice_assignments("fr", "omnivoice") == {
+            "narrator": (identity, base_id, False),
+            "character:1": (identity, base_id, False),
+        }
+
+        fake_model.generate_calls.clear()
+        fake_model.generate_languages.clear()
+        done_ids = workflow.synthesize_chapters(
+            project, omni_cfg, lambda _: None, lambda: False, version="fr"
+        )
+        assert done_ids == [1]
+        assert fake_model.generate_languages == [["fr", "fr"]]
+        assert sorted(p.ref_audio_tokens for p in fake_model.generate_calls[0][1]) == [
+            (100, "neutral.wav"),
+            (200, "happy.wav"),
+        ]
+
+        # Lock assignments to base_id, then retag Claire -> ['vi'] ONLY (removing 'fr')!
+        project.set_voice("fr", "narrator", identity, base_id, True)
+        project.set_voice("fr", "character:1", identity, base_id, True)
+        omni_presets.update_omni_preset(
+            voice_dir,
+            base_id,
+            supported_languages=["vi"],
+            expected_revision=d_fr_only["revision"],
+        )
+
+        # Warm worker refuses stale 'fr' even if someone bypasses workflow validation!
+        gen_before = len(fake_model.generate_calls)
+        with pytest.raises(ValueError, match="requires language"):
+            worker.synthesize(
+                {"text": "Refusé.", "voice_id": base_id, "language": "fr", "output_path": str(tmp_path / "stale-fr.wav")}
+            )
+        assert len(fake_model.generate_calls) == gen_before
+
+        # Workflow refuses before generating (no eligible voice, no fallback to 'vi').
+        with pytest.raises(ValueError, match="Chưa có giọng OmniVoice cho ngôn ngữ fr"):
+            workflow.synthesize_chapters(
+                project, omni_cfg, lambda _: None, lambda: False, version="fr", rerun=True
+            )
+        with pytest.raises(ValueError, match="Chưa có giọng đọc cho ngôn ngữ này"):
+            workflow.assign_book_voices(
+                project, omni_cfg, lambda _: None, lambda: False, voice_strategy="local", version="fr", voice_cache_path=cache_path
+            )
+        assert len(fake_model.generate_calls) == gen_before
+
+        # With a second 'fr'-eligible speaker present, locked assignment to revoked 'Claire' is still refused!
+        other_fr_id = omni_presets.create_omni_preset(
+            voice_dir,
+            "Luc",
+            {"neutral": sources["sad"]},
+            language="fr",
+            supported_languages=["fr"],
+        )
+        assert other_fr_id != base_id
+        with pytest.raises(ValueError, match="khóa giọng"):
+            workflow.assign_book_voices(
+                project, omni_cfg, lambda _: None, lambda: False, voice_strategy="local", version="fr", voice_cache_path=cache_path
+            )
+        with pytest.raises(ValueError, match="chưa có giọng hợp lệ"):
+            workflow.synthesize_chapters(
+                project, omni_cfg, lambda _: None, lambda: False, version="fr", rerun=True
+            )
+        assert len(fake_model.generate_calls) == gen_before
+
+        # Re-adding 'fr' to Claire while session/worker stay warm immediately re-enables synthesis.
+        d_vi_only = omni_presets.get_omni_preset(voice_dir, base_id)
+        omni_presets.update_omni_preset(
+            voice_dir,
+            base_id,
+            supported_languages=["vi", "fr"],
+            expected_revision=d_vi_only["revision"],
+        )
+        re_added_out = tmp_path / "readded-fr.wav"
+        session.synthesize("Rebonjour Claire.", base_id, "fr", re_added_out)
+        assert re_added_out.is_file()
+        assert fake_model.generate_languages[-1] == "fr"
+
+        # Stale formerly-valid speaker (without calling session.voices() first) is rejected directly by worker!
+        d_readded = omni_presets.get_omni_preset(voice_dir, base_id)
+        omni_presets.update_omni_preset(
+            voice_dir,
+            base_id,
+            supported_languages=["vi"],
+            expected_revision=d_readded["revision"],
+        )
+        worker_cmds.clear()
+        gen_before = len(fake_model.generate_calls)
+        with pytest.raises(ValueError, match="requires language"):
+            session.synthesize("Rejeté sans listing.", base_id, "fr", tmp_path / "stale-direct.wav")
+        assert worker_cmds == ["synthesize"]
+        assert len(fake_model.generate_calls) == gen_before
+
+        # Legacy worker without supports_voices_refresh uses load snapshot and never receives 'voices' command.
+        expected_snapshot_ids = {v.id for v in session._voices if v.supports_language("fr")}  # pyright: ignore[reportPrivateUsage]
+        assert other_fr_id in expected_snapshot_ids
+        session._supports_voices_refresh = False  # pyright: ignore[reportPrivateUsage]
+        worker_cmds.clear()
+        assert {v.id for v in session.voices("fr")} == expected_snapshot_ids
+        assert worker_cmds == []
+
+
+class _NullExitSession:
+    """Context-manager adapter keeping a warm TtsSession open across workflow calls in tests."""
+
+    def __init__(self, inner: local_tts.TtsSession) -> None:
+        self._inner = inner
+
+    def __enter__(self) -> local_tts.TtsSession:
+        return self._inner
+
+    def __exit__(self, *_args: object) -> None:
+        return None

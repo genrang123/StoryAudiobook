@@ -23,6 +23,7 @@ from ..chat.chat_client import (
 from ..chat.diagnostics import record_failure
 from ..json_types import is_dict, is_list
 from ..speech.local_tts import Voice
+from ..projects.editions import source_language_for_volume
 from ..projects.store import (
     Project,
     active_chapters_source,
@@ -284,12 +285,19 @@ def propose_voices(
 ) -> None:
     """Propose voices for unmapped/unlocked relevant roles using a loaded catalog."""
     version = _normalize_version(version)
+    orig_source = source_language_for_volume(project, volume_id) if version == 'original' else ''
+    if orig_source == 'other':
+        orig_source = ''
     reading_language = language_code(
         language if language is not None else (
-            project.setting('source_language', 'en') if version == 'original' else version
+            (orig_source or project.setting('source_language', 'en')) if version == 'original' else version
         )
     )
-    voices = {voice.id: voice.label for voice in catalog if not voice.base_voice_id}
+    voices = {
+        voice.id: voice.label
+        for voice in catalog
+        if not voice.base_voice_id and voice.supports_language(reading_language)
+    }
     if not voices:
         raise ValueError('Không có giọng phù hợp với ngôn ngữ đọc.')
 
@@ -394,8 +402,15 @@ def propose_voices(
             'characters': {f'character:{cid}': {'gender': gender, 'traits': traits}
                            for cid, gender, traits in project.db.execute('SELECT id,gender,traits FROM characters')
                            if f'character:{cid}' in missing},
-            'voices': {voice.id: {'label': voice.label, 'language': voice.language, 'description': voice.description}
-                       for voice in catalog if voice.id in voices},
+            'voices': {
+                voice.id: {
+                    'label': voice.label,
+                    'language': voice.language,
+                    **({'supported_languages': list(voice.supported_languages)} if voice.supported_languages else {}),
+                    'description': voice.description,
+                }
+                for voice in catalog if voice.id in voices
+            },
             'already_used': sorted(used),
             'usage_counts': {voice_id: usage[voice_id] for voice_id in voices},
             'allow_sharing': allow_sharing,

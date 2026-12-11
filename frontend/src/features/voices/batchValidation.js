@@ -1,3 +1,5 @@
+import { normalizeCanonicalSupportedLanguages } from "../../i18n/languages.js";
+
 export const MAX_VOICE_NAME_CHARS = 80;
 export const MAX_NEUTRAL_SAMPLES = 8;
 export const MAX_AUDIO_PART_BYTES = 16 * 1024 * 1024;
@@ -227,6 +229,7 @@ export function createRow({
     nestedAudio: nestedAudio.slice().sort(naturalCompare),
     unsupportedFiles: unsupportedFiles.slice().sort(naturalCompare),
     misplacedRootEmotion: Boolean(misplacedRootEmotion),
+    supportedLanguages: [],
     saveState: "pending",
     savedVoice: null,
     serverError: "",
@@ -449,6 +452,11 @@ export function revalidateRows(rows, existingKeys) {
     const issues = [];
     const warnings = [];
 
+    const selectedLangs = normalizeCanonicalSupportedLanguages(row.supportedLanguages) || [];
+    if (selectedLangs.length === 0) {
+      issues.push({ kind: "missing_languages", params: {} });
+    }
+
     if (row.misplacedRootEmotion) {
       issues.push({
         kind: "misplaced_root_emotion",
@@ -604,6 +612,8 @@ export function getEmotionLabel(key, t) {
 export function formatIssueMessage(issue, t) {
   const p = issue.params || {};
   switch (issue.kind) {
+    case "missing_languages":
+      return t("Chọn ít nhất 1 ngôn ngữ hỗ trợ.");
     case "empty_name":
       return t("Tên giọng không được để trống.");
     case "name_too_long":
@@ -776,6 +786,10 @@ export function buildRowViewModel(row, busy, t) {
     removeLabel: t("Xóa"),
     removeAriaLabel: t("Xóa dòng {name}", { name: row.name || row.sourceLabel }),
     sourceText: t("Nguồn: {source}", { source: row.sourceLabel }),
+    supportedLanguages: Array.isArray(row.supportedLanguages) ? row.supportedLanguages : [],
+    languageGroupLabel: t("Ngôn ngữ hỗ trợ"),
+    languageBadgeText: t("Bắt buộc"),
+    languageGroupAriaLabel: t("Ngôn ngữ hỗ trợ cho {name}", { name: row.name || row.sourceLabel }),
     emotionChips,
     messages,
   };

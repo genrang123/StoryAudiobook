@@ -1,4 +1,5 @@
 import { PHASE_ORDER } from "./constants.js";
+import { voiceSupportsLanguage } from "../../i18n/languages.js";
 import {
   deriveAudioFolderViewModel,
   deriveJobStatusViewModel,
@@ -379,7 +380,6 @@ export function createOutputModule(ctx) {
         detail,
         prevDesc,
         needsRebuild: detail ? actions.detailNeedsRebuild(detail) : false,
-        edition: detail ? actions.getDetailEdition(detail) : null,
       },
       core,
     );
@@ -499,9 +499,8 @@ export function createOutputModule(ctx) {
 
       const nextBlockerInfo = inspectNextPhaseBlocker(detail);
       const mergedDesc = resolveMergedAudioDescriptor(detail);
-      const editionObj = actions.getDetailEdition(detail);
       const merged = deriveMergedActionsViewModel(
-        { detail, mergedDesc, edition: editionObj },
+        { detail, mergedDesc },
         core,
       );
       if (workspacePresentation) {
@@ -543,6 +542,24 @@ export function createOutputModule(ctx) {
         tone: "warning",
         assignedValid: false,
       };
+    }
+    if (voicesData && String(voicesData.engine || "").trim().toLowerCase() === "omnivoice") {
+      const targetLang = actions.getEditionLanguage(state.projectDetail)
+        || (typeof voicesData.reading_language === "string" ? voicesData.reading_language.trim().toLowerCase() : "")
+        || (typeof voicesData.language === "string" ? voicesData.language.trim().toLowerCase() : "");
+      const matchedVoice = Array.isArray(voicesData.catalog_voices)
+        ? voicesData.catalog_voices.find((v) => v && v.id === roleItem.voice_id)
+        : null;
+      if (
+        roleItem.language_matches === false ||
+        (matchedVoice && targetLang && !voiceSupportsLanguage(matchedVoice, targetLang, { engine: "omnivoice" }))
+      ) {
+        return {
+          text: core.t("Chưa hỗ trợ ngôn ngữ này ({label})", { label }),
+          tone: "warning",
+          assignedValid: false,
+        };
+      }
     }
     if (voicesData && voicesData.catalog_loaded && !roleItem.valid_in_catalog) {
       return {

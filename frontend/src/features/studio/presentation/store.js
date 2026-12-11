@@ -1,4 +1,8 @@
 import { runSyncCommit } from "../../../shared/react/syncCommit.js";
+import {
+  CANONICAL_EDITION_LANGUAGES,
+  EDITION_LANGUAGE_KEYS,
+} from "../../../i18n/languages.js";
 
 export const PHASE_ORDER = Object.freeze([
   "analyze",
@@ -8,11 +12,15 @@ export const PHASE_ORDER = Object.freeze([
   "merge_export",
 ]);
 
-export const DEFAULT_EDITION_LANGUAGE_OPTIONS = Object.freeze([
-  Object.freeze({ value: "vi", label: "Tiếng Việt", isStaticDefault: true }),
-  Object.freeze({ value: "en", label: "Tiếng Anh (Mỹ)", isStaticDefault: true }),
-  Object.freeze({ value: "zh", label: "Quan thoại (Giản thể)", isStaticDefault: true }),
-]);
+export const DEFAULT_EDITION_LANGUAGE_OPTIONS = Object.freeze(
+  CANONICAL_EDITION_LANGUAGES.map((code) =>
+    Object.freeze({
+      value: code,
+      label: EDITION_LANGUAGE_KEYS[code] || code,
+      isStaticDefault: true,
+    }),
+  ),
+);
 
 export const DEFAULT_PHASE_TABS = Object.freeze([
   Object.freeze({
@@ -171,19 +179,11 @@ export const DEFAULT_WORKSPACE_SNAPSHOT = Object.freeze({
     languageOptions: DEFAULT_EDITION_LANGUAGE_OPTIONS,
     languageValue: "vi",
     languageDisabled: false,
-    purposeValue: "personal",
-    purposeDisabled: false,
     modeBadge: Object.freeze({
       hidden: true,
       text: "",
       title: undefined,
       className: "edition-chip is-mode",
-    }),
-    rightsPill: Object.freeze({
-      hidden: true,
-      text: "",
-      className: "edition-chip is-rights",
-      rightsState: undefined,
     }),
     rebuildPill: Object.freeze({
       hidden: true,
@@ -202,6 +202,7 @@ export const DEFAULT_WORKSPACE_SNAPSHOT = Object.freeze({
       selectValue: "",
       selectDisabled: false,
       serverSource: "",
+      serverScopeKey: "",
       serverSourceVersion: 0,
       customInputHidden: true,
       customInputDisabled: false,
@@ -209,14 +210,6 @@ export const DEFAULT_WORKSPACE_SNAPSHOT = Object.freeze({
       confirmVariant: "primary",
       confirmText: "Xác nhận ngôn ngữ gốc",
       confirmDisabled: false,
-    }),
-    rightsNote: Object.freeze({
-      hidden: true,
-      className: "edition-rights-note",
-      noteText: "",
-      disclosureText: "",
-      licenseUrl: "",
-      licenseLabel: "",
     }),
   }),
   phases: Object.freeze({

@@ -218,10 +218,24 @@ export function SettingsVoiceLibrarySection({ sessionOverride = null }) {
             </h4>
             <span
               id="settings-omni-detail-lang"
-              className="settings-voice-item-lang"
+              className="settings-omni-detail-langs"
+              title={hasSession && !omniDetail.langHidden && omniDetail.langTitle ? omniDetail.langTitle : undefined}
               hidden={!hasSession || omniDetail.langHidden}
             >
-              {hasSession && !omniDetail.langHidden ? omniDetail.lang : ""}
+              {hasSession && !omniDetail.langHidden
+                ? (Array.isArray(omniDetail.langTags) && omniDetail.langTags.length > 0
+                  ? omniDetail.langTags.map((tag) => (
+                      <span
+                        key={tag.code}
+                        className="settings-omni-detail-lang-chip"
+                        data-lang={tag.code}
+                        title={tag.code}
+                      >
+                        {tag.label}
+                      </span>
+                    ))
+                  : omniDetail.lang)
+                : null}
             </span>
           </div>
           <div className="settings-omni-detail-actions">

@@ -1,4 +1,4 @@
-"""Focused tests for multilingual production execution core (vi, en, zh, original, mixed volumes)."""
+"""Multilingual translation and narration across target editions and original-language volumes."""
 from __future__ import annotations
 
 import sys
@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-from story_audiobook.chat.chat_client import ChatConfig, ChatError
-from story_audiobook.pipeline import backend, script_pipeline, workflow
+from story_audiobook.chat.chat_client import ChatClient, ChatConfig, ChatError
+from story_audiobook.pipeline import backend, script_pipeline, sentences, workflow
 from story_audiobook.pipeline.backend import (
     Runner,
     UncertainError,
@@ -16,8 +16,11 @@ from story_audiobook.pipeline.backend import (
     expected_chapter_audio_fingerprint,
 )
 from story_audiobook.pipeline.script_pipeline import (
-    _TRANSLATION_INSTRUCTION,
-    _translated_result,
+    _SCRIPT_WIRE_INSTRUCTION,  # pyright: ignore[reportPrivateUsage]
+    _TRANSLATION_INSTRUCTION,  # pyright: ignore[reportPrivateUsage]
+    _script_wire_instruction,  # pyright: ignore[reportPrivateUsage]
+    _translated_result,  # pyright: ignore[reportPrivateUsage]
+    _translation_instruction,  # pyright: ignore[reportPrivateUsage]
     analyze_chapter,
     prepare_chapter,
     translate_chapter,
@@ -36,15 +39,29 @@ from story_audiobook.pipeline.workflow import (
     uncertain_work,
 )
 from story_audiobook.projects import edition_exports, volume_delete, volume_state
-from story_audiobook.projects.editions import record_volume_source_language
+from story_audiobook.projects.editions import (
+    CANONICAL_EDITION_LANGUAGES,
+    edition_tts_engine_override,
+    engine_supports_language,
+    is_original_language,
+    is_supported_edition,
+    normalize_edition_language,
+    normalize_source_language,
+    preferred_engines_for_language,
+    primary_language_code,
+    record_volume_source_language,
+    selected_edition_language,
+    set_edition_tts_engine_override,
+    set_selected_edition_language,
+)
 from story_audiobook.projects.importers import DraftChapter
 from story_audiobook.projects.store import AnalysisSpan, Project
-from story_audiobook.speech import local_tts
+from story_audiobook.speech import espeak_spec, local_tts, tts_manifests
 
 
-class _FakeChat:
+class _FakeChat(ChatClient):
     def __init__(self, *, fail_kind: str | None = None, fail_uncertain: bool = False) -> None:
-        self.config = ChatConfig('http://127.0.0.1:8765/v1', 'multi-fixture')
+        super().__init__(ChatConfig('http://127.0.0.1:8765/v1', 'multi-fixture'))
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
         self.fail_kind = fail_kind
         self.fail_uncertain = fail_uncertain
@@ -54,7 +71,7 @@ class _FakeChat:
         self,
         instruction: str,
         payload: dict[str, Any],
-        schema: dict[str, Any],
+        schema: dict[str, Any] | None = None,
         *,
         kind: str,
     ) -> dict[str, Any]:
@@ -1003,3 +1020,564 @@ def test_source_language_correction_preserves_edited_original_as_stale_and_clear
         with pytest.raises(ValueError):
             project.accept_generated_translation(en_spans[0].id, 'en')
         assert edition_exports.resolve_previous_export(project, 'en', None) is not None
+
+
+def test_extended_canonical_editions_normalization_validation_and_engine_preferences(
+    tmp_path: Path,
+) -> None:
+    expected = (
+        'vi', 'en', 'zh',
+        'ja', 'ko', 'fr', 'de', 'es', 'it', 'pt', 'ru', 'hi', 'th', 'id',
+    )
+    assert CANONICAL_EDITION_LANGUAGES == expected
+    # Non-vi canonical editions are derived from the authoritative eSpeak NG spec.
+    espeak_primaries = tuple(primary_language_code(tag) for tag in espeak_spec.ESPEAK_SUPPORTED_LANGUAGES)
+    assert CANONICAL_EDITION_LANGUAGES == ('vi', *espeak_primaries)
+
+    # Primary codes, existing aliases, and validated region/script variants normalize cleanly.
+    valid_cases: dict[str, str] = {
+        'vi': 'vi', 'vi-VN': 'vi', 'vi_VN': 'vi', 'vie': 'vi',
+        'en': 'en', 'en-US': 'en', 'en-GB': 'en', 'en-AU': 'en', 'en_CA': 'en', 'eng': 'en',
+        'zh': 'zh', 'zh-CN': 'zh', 'zh-Hans': 'zh', 'zh-Hant': 'zh', 'zh-Hant-TW': 'zh',
+        'zh-SG': 'zh', 'zh-TW': 'zh', 'zh-HK': 'zh', 'cmn': 'zh', 'zho': 'zh', 'chi': 'zh',
+        'ja': 'ja', 'ja-JP': 'ja', 'ja_JP': 'ja', 'ja-Jpan': 'ja', 'ja-Jpan-JP': 'ja', 'jpn': 'ja',
+        'ko': 'ko', 'ko-KR': 'ko', 'ko-Kore': 'ko', 'ko-Kore-KR': 'ko', 'kor': 'ko',
+        'fr': 'fr', 'fr-FR': 'fr', 'fr_CA': 'fr', 'fr-BE': 'fr', 'fr-CH': 'fr', 'fra': 'fr', 'fre': 'fr',
+        'de': 'de', 'de-DE': 'de', 'de-AT': 'de', 'de-CH': 'de', 'deu': 'de', 'ger': 'de',
+        'es': 'es', 'es-ES': 'es', 'es-419': 'es', 'es-MX': 'es', 'es-AR': 'es', 'spa': 'es',
+        'it': 'it', 'it-IT': 'it', 'it-CH': 'it', 'ita': 'it',
+        'pt': 'pt', 'pt-PT': 'pt', 'pt-BR': 'pt', 'pt_BR': 'pt', 'por': 'pt',
+        'ru': 'ru', 'ru-RU': 'ru', 'ru-Cyrl': 'ru', 'ru-Cyrl-RU': 'ru', 'rus': 'ru',
+        'hi': 'hi', 'hi-IN': 'hi', 'hi-Deva': 'hi', 'hi-Deva-IN': 'hi', 'hin': 'hi',
+        'th': 'th', 'th-TH': 'th', 'th-Thai': 'th', 'th-Thai-TH': 'th', 'tha': 'th',
+        'id': 'id', 'id-ID': 'id', 'ind': 'id',
+    }
+    for raw, want in valid_cases.items():
+        assert normalize_edition_language(raw) == want
+        assert is_supported_edition(raw) is True
+        assert primary_language_code(raw) == want
+        assert normalize_source_language(raw) == want
+        assert is_original_language(raw, want) is True
+
+    # Malformed, path-traversal, control-char, unknown, and invalid-subtag inputs are rejected.
+    invalid_cases: list[object] = [
+        None, 123, '', '   ', 'original', 'other', 'und', 'unknown',
+        'nl', 'ar', 'pl', 'sv', 'xx', 'zz', 'in', 'jp',
+        '../vi', '../ja', 'ja/../en', 'fr/FR', 'fr\\FR', '/etc/passwd',
+        'fr--FR', '-fr', 'fr-', 'fr-###', 'ja_bad!', 'vi\x00', 'fr\n', 'fr\r\n', '\tja',
+        'fr-bogus', 'ja-999', 'en-foo', 'pt-zz', 'hi-extra-subtag',
+    ]
+    for bad in invalid_cases:
+        with pytest.raises(ValueError):
+            normalize_edition_language(bad)
+        assert is_supported_edition(bad if isinstance(bad, str) else None) is False
+
+    # Valid non-canonical source languages remain accepted by normalize_source_language.
+    assert normalize_source_language('nl-NL') == 'nl'
+    assert normalize_source_language('ar-SA') == 'ar'
+
+    # Existing vi/en/zh engine preferences stay preserved; new 11 targets prefer eSpeak then OmniVoice
+    # backed directly by tts_manifests.ENGINE_SPECS['espeak'].
+    assert preferred_engines_for_language('vi') == ('vieneu', 'omnivoice')
+    assert preferred_engines_for_language('en') == ('kokoro', 'espeak', 'omnivoice', 'supertonic')
+    assert preferred_engines_for_language('zh') == ('kokoro', 'espeak', 'omnivoice')
+    assert preferred_engines_for_language('nl') == ('omnivoice',)
+
+    new_eleven = ('ja', 'ko', 'fr', 'de', 'es', 'it', 'pt', 'ru', 'hi', 'th', 'id')
+    espeak_manifest_primaries = {
+        primary_language_code(tag) for tag in tts_manifests.ENGINE_SPECS['espeak'].languages
+    }
+    assert set(new_eleven) <= espeak_manifest_primaries
+    for lang in new_eleven:
+        assert preferred_engines_for_language(lang) == ('espeak', 'omnivoice')
+        assert engine_supports_language('espeak', lang) is True
+        assert engine_supports_language('omnivoice', lang) is True
+        assert engine_supports_language('vieneu', lang) is False
+        assert engine_supports_language('kokoro', lang) is False
+        assert engine_supports_language('supertonic', lang) is False
+    assert preferred_engines_for_language('fr-FR') == ('espeak', 'omnivoice')
+    assert preferred_engines_for_language('pt-BR') == ('espeak', 'omnivoice')
+    assert engine_supports_language('espeak', 'vi') is False
+    assert engine_supports_language('espeak', '../ja') is False
+
+    with _new_project(tmp_path, [('Ch 1', 'Hello world.')], name='ed-prefs') as project:
+        assert selected_edition_language(project) == 'vi'
+        assert set_selected_edition_language(project, 'fr-FR') == 'fr'
+        assert selected_edition_language(project) == 'fr'
+        assert set_edition_tts_engine_override(project, 'fr-FR', 'espeak') == 'espeak'
+        assert edition_tts_engine_override(project, 'fr') == 'espeak'
+        assert edition_tts_engine_override(project, 'fr-FR') == 'espeak'
+        assert set_edition_tts_engine_override(project, 'ja-JP', 'omnivoice') == 'omnivoice'
+        assert edition_tts_engine_override(project, 'ja') == 'omnivoice'
+        for bad_engine in ('vieneu', 'kokoro', 'supertonic'):
+            with pytest.raises(ValueError):
+                set_edition_tts_engine_override(project, 'ja', bad_engine)
+        with pytest.raises(ValueError):
+            set_selected_edition_language(project, '../ja')
+
+
+def test_both_ai_translation_paths_direct_latin_and_non_latin_targets_and_keep_vi_specifics_scoped(
+    tmp_path: Path,
+) -> None:
+    expected_markers: dict[str, tuple[str, ...]] = {
+        'ja': ('Japanese', '日本語', '(ja)', 'text_vi'),
+        'ko': ('Korean', '한국어', '(ko)', 'text_vi'),
+        'fr': ('French', 'français', '(fr)', 'text_vi'),
+        'de': ('German', 'Deutsch', '(de)', 'text_vi'),
+        'es': ('Spanish', 'español', '(es)', 'text_vi'),
+        'it': ('Italian', 'italiano', '(it)', 'text_vi'),
+        'pt': ('Portuguese', 'português', '(pt)', 'text_vi'),
+        'ru': ('Russian', 'русский', '(ru)', 'text_vi'),
+        'hi': ('Hindi', 'हिन्दी', '(hi)', 'text_vi'),
+        'th': ('Thai', 'ภาษาไทย', '(th)', 'text_vi'),
+        'id': ('Indonesian', 'Bahasa Indonesia', '(id)', 'text_vi'),
+    }
+
+    # Check both prompt builders directly across all 14 canonical editions.
+    assert _translation_instruction('vi') == _TRANSLATION_INSTRUCTION
+    assert _script_wire_instruction('vi') == _SCRIPT_WIRE_INSTRUCTION
+    assert 'When translating to Vietnamese (vi):' in _translation_instruction('vi')
+    assert 'Vietnamese xưng hô' in _script_wire_instruction('vi')
+
+    for lang in ('en', 'zh', *expected_markers):
+        trans_instr = _translation_instruction(lang)
+        script_instr = _script_wire_instruction(lang)
+        for instr in (trans_instr, script_instr):
+            assert 'When translating to Vietnamese' not in instr
+            assert 'anh ấy' not in instr
+            assert 'không khỏi' not in instr
+            assert 'Vietnamese xưng hô' not in instr
+            assert 'text_vi' in instr
+        if lang in expected_markers:
+            for marker in expected_markers[lang]:
+                assert marker in trans_instr
+                assert marker in script_instr
+
+    # End-to-end Path 1 (Phase-2 script_translation) for Latin ('fr', 'pt') and non-Latin ('ja', 'hi', 'th').
+    chat = _FakeChat()
+    with _new_project(tmp_path, [('Ch 1', 'The rain fell quietly over the harbor.')], name='prompts-p1') as project:
+        record_volume_source_language(project, 1, 'en', origin='manual')
+        project.allow_endpoint(chat.config.base_url)
+
+        analyze_book(project, chat, lambda _: None, lambda: False, version='en')
+        for target in ('vi', 'en', 'zh', 'fr', 'pt', 'ja', 'hi', 'th'):
+            if target == 'en':
+                continue
+            translate_book(project, chat, lambda _: None, lambda: False, version=target)
+
+        trans_calls = {
+            payload['target_language']: (instruction, payload)
+            for kind, instruction, payload in chat.calls
+            if kind == 'script_translation'
+        }
+        assert set(trans_calls) == {'vi', 'zh', 'fr', 'pt', 'ja', 'hi', 'th'}
+        assert trans_calls['vi'][0] == _TRANSLATION_INSTRUCTION
+        assert trans_calls['vi'][1]['source_language'] == 'en'
+        assert 'target_locale' not in trans_calls['vi'][1]
+        assert trans_calls['zh'][1]['target_locale'] == 'zh-Hans'
+        assert trans_calls['zh'][1]['source_language'] == 'en'
+        for target in ('fr', 'pt', 'ja', 'hi', 'th'):
+            instr, payload = trans_calls[target]
+            assert payload['target_language'] == target
+            assert payload['source_language'] == 'en'
+            assert 'target_locale' not in payload
+            assert 'When translating to Vietnamese' not in instr
+            assert 'pivoting through English' in instr
+            for marker in expected_markers[target]:
+                assert marker in instr
+
+    # Japanese sentence join omits spurious ASCII spaces; Latin/Korean/Hindi/Thai join with a space.
+    ja_merged = _translated_result(
+        {'translations': [{'id': 1, 'text_vi': '雨が降っていた'}, {'id': 2, 'text_vi': 'のです。'}]},
+        {'segments': [{'first': 1, 'last': 2}]},
+    )
+    assert ja_merged['segments'][0]['text_vi'] == '雨が降っていたのです。'
+
+    fr_merged = _translated_result(
+        {'translations': [{'id': 1, 'text_vi': 'Il pleuvait.'}, {'id': 2, 'text_vi': 'Doucement.'}]},
+        {'segments': [{'first': 1, 'last': 2}]},
+    )
+    assert fr_merged['segments'][0]['text_vi'] == 'Il pleuvait. Doucement.'
+
+    hi_merged = _translated_result(
+        {'translations': [{'id': 1, 'text_vi': 'बारिश हो रही थी।'}, {'id': 2, 'text_vi': 'हवा शांत थी।'}]},
+        {'segments': [{'first': 1, 'last': 2}]},
+    )
+    assert hi_merged['segments'][0]['text_vi'] == 'बारिश हो रही थी। हवा शांत थी।'
+
+
+def test_combined_script_request_path_captures_target_instruction_and_locale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Path 2 (combined script request in analyze_chapter) passes target-specific instruction and locale."""
+    import json
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_request(
+        _project: Any,
+        _chapter: Any,
+        _chat: Any,
+        kind: str,
+        _version: str,
+        _unit: int,
+        _end: int,
+        _fp: str,
+        payload: dict[str, Any],
+        _schema: dict[str, Any],
+        instruction: str,
+        _parse: Any,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        if kind == 'script':
+            captured.append((instruction, payload))
+            return {
+                'pov_type': 'third_person',
+                'pov_character_id': None,
+                'segments': [
+                    {
+                        'first': 1,
+                        'last': 1,
+                        'type': 'narration',
+                        'speaker_id': 'SYS_NARRATOR',
+                        'emotion': 'neutral',
+                        'text_vi': 'Translated combined line.',
+                        'pov_type': 'third_person',
+                        'pov_character_id': None,
+                        'addressee_kind': 'unknown',
+                        'addressee_id': None,
+                    }
+                ],
+                'temp_entities': [],
+                'facts': [],
+                'aliases': [],
+                'pauses': [],
+            }
+        return {'mappings': []}
+
+    monkeypatch.setattr(script_pipeline, '_request', fake_request)
+
+    for target, expected_name, expected_locale in (
+        ('fr', 'French', None),
+        ('ja', 'Japanese', None),
+        ('hi', 'Hindi', None),
+        ('en', 'American English', 'en-US'),
+        ('zh', 'Mandarin Chinese', 'zh-Hans'),
+        ('vi', 'Vietnamese', None),
+    ):
+        captured.clear()
+        chat = _FakeChat()
+        with _new_project(tmp_path, [('Ch 1', 'Eine ursprüngliche Zeile.')], name=f'comb-{target}') as project:
+            record_volume_source_language(project, 1, 'de', origin='manual')
+            project.allow_endpoint(chat.config.base_url)
+            ch = project.chapters()[0]
+            with project.db:
+                project.db.execute(
+                    "INSERT OR REPLACE INTO script_chunks(chapter,version,unit,end_offset,fingerprint,state,result) "
+                    "VALUES (?,?,?,?,?,'pending',?)",
+                    (
+                        ch.id,
+                        target,
+                        0,
+                        len(ch.text),
+                        'any-fp',
+                        json.dumps({'_repair_candidate': {'segments': [{'text_vi': 'draft'}]}, '_repair_attempt': 0}),
+                    ),
+                )
+            assert analyze_chapter(project, ch, chat, version=target) is True
+            assert len(captured) == 1
+            instr, payload = captured[0]
+            assert payload['target_language'] == target
+            assert payload['source_language'] == 'de'
+            if expected_locale is None:
+                assert 'target_locale' not in payload
+            else:
+                assert payload['target_locale'] == expected_locale
+            assert expected_name in instr
+            assert 'text_vi' in instr
+            if target != 'en':
+                assert 'pivoting through English' in instr
+            if target == 'vi':
+                assert 'Vietnamese xưng hô' in instr
+            else:
+                assert 'Vietnamese xưng hô' not in instr
+
+
+def test_new_editions_original_source_copy_zero_ai_and_version_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tts, synth_calls = _install_tts(tmp_path, monkeypatch)
+    chat = _FakeChat()
+    ja_source = '「雨が降っていた。」静かな夜だった。'
+    with _new_project(tmp_path, [('第一章', ja_source)], name='ja-orig-iso') as project:
+        record_volume_source_language(project, 1, 'ja-JP', origin='manual')
+        project.allow_endpoint(chat.config.base_url)
+
+        analyze_book(project, chat, lambda _: None, lambda: False, version='ja')
+        assert [k for k, _, _ in chat.calls] == ['script']
+
+        # Original 'ja' materializes locally with zero AI and zero consent.
+        with project.db:
+            project.db.execute('DELETE FROM consent')
+        translate_book(project, None, lambda _: None, lambda: False, version='ja')
+        assert [k for k, _, _ in chat.calls] == ['script']
+
+        ch = project.chapters()[0]
+        assert ''.join(s.translation or '' for s in project.spans(ch.id, 'ja')) == ja_source
+        assert all(s.source_copy for s in project.spans(ch.id, 'ja'))
+        validate_chapter(project, ch.id, 'ja')
+
+        # Build isolated 'ja' (original), 'fr' (Latin translation), 'hi' (non-Latin translation), and 'vi' editions.
+        project.allow_endpoint(chat.config.base_url)
+        for lang in ('ja', 'fr', 'hi', 'vi'):
+            translate_book(project, None if lang == 'ja' else chat, lambda _: None, lambda: False, version=lang)
+            assign_book_voices(project, tts, lambda _: None, lambda: False, voice_strategy='local', version=lang)
+            synthesize_chapters(project, tts, lambda _: None, lambda: False, version=lang)
+            merge_export(project, lambda _: None, lambda: False, version=lang)
+
+        assert quick_export_name(project, 'ja') == 'ban-dich.ja.txt'
+        assert quick_export_name(project, 'fr') == 'ban-dich.fr.txt'
+        assert quick_export_name(project, 'hi') == 'ban-dich.hi.txt'
+        assert (project.output_root / 'ban-dich.ja.txt').is_file()
+        assert (project.output_root / 'ban-dich.fr.txt').is_file()
+        assert (project.output_root / 'ban-dich.hi.txt').is_file()
+        assert (project.output_root / 'ban-dich.vi.txt').is_file()
+
+        fr_mp3_before = project.audio_path(ch.id, 'fr').read_bytes()
+        hi_mp3_before = project.audio_path(ch.id, 'hi').read_bytes()
+        vi_mp3_before = project.audio_path(ch.id, 'vi').read_bytes()
+        fr_txt_before = (project.output_root / 'ban-dich.fr.txt').read_text(encoding='utf-8')
+        hi_txt_before = (project.output_root / 'ban-dich.hi.txt').read_text(encoding='utf-8')
+
+        # Edit one 'hi' span and regenerate ONLY 'hi': 'ja', 'fr', and 'vi' stay completely untouched.
+        hi_span_id = project.spans(ch.id, 'hi')[0].id
+        project.set_translation(hi_span_id, 'hi', 'बाहर हल्की बारिश हो रही थी।')
+        assert project.audio_current(ch.id, 'ja')
+        assert project.audio_current(ch.id, 'fr')
+        assert project.audio_current(ch.id, 'vi')
+        assert not project.audio_current(ch.id, 'hi')
+
+        synth_calls.clear()
+        synthesize_chapters(project, tts, lambda _: None, lambda: False, version='hi')
+        hi_merged = merge_export(project, lambda _: None, lambda: False, version='hi')
+        assert all(lang == 'hi' for lang, _, _ in synth_calls)
+        assert 'बाहर हल्की बारिश हो रही थी।'.encode('utf-8') in hi_merged.read_bytes()
+        assert project.audio_path(ch.id, 'fr').read_bytes() == fr_mp3_before
+        assert project.audio_path(ch.id, 'vi').read_bytes() == vi_mp3_before
+        assert (project.output_root / 'ban-dich.fr.txt').read_text(encoding='utf-8') == fr_txt_before
+        assert project.audio_path(ch.id, 'hi').read_bytes() != hi_mp3_before
+        assert (project.output_root / 'ban-dich.hi.txt').read_text(encoding='utf-8') != hi_txt_before
+
+        # Source-language correction from 'ja' -> 'fr' purges 'ja' local source copies, archives 'ja' & 'fr'
+        # exports as previous, transitions 'fr' to canonical original, and leaves 'vi' & 'hi' untouched.
+        record_volume_source_language(project, 1, 'fr-FR', origin='manual')
+        assert all(s.translation is None for s in project.spans(ch.id, 'ja'))
+        assert not chapter_has_complete_translation(project, ch, 'ja')
+        assert not project.audio_current(ch.id, 'ja')
+        assert not project.audio_current(ch.id, 'fr')
+        assert edition_exports.resolve_previous_export(project, 'ja', None) is not None
+        assert edition_exports.resolve_previous_export(project, 'fr', None) is not None
+        assert project.audio_current(ch.id, 'vi')
+        assert project.audio_current(ch.id, 'hi')
+
+        # Invalid/traversal language codes are rejected across pipeline entrypoints.
+        for bad_ver in ('../ja', 'fr/FR', 'hi\\IN', 'ja--jp', ''):
+            with pytest.raises(ValueError):
+                translate_book(project, chat, lambda _: None, lambda: False, version=bad_ver)
+            with pytest.raises(ValueError):
+                validate_chapter(project, ch.id, bad_ver)
+            with pytest.raises(ValueError):
+                quick_export_name(project, bad_ver)
+
+
+def test_empty_voice_catalog_for_new_language_refuses_cross_language_substitution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tts, _ = _install_tts(tmp_path, monkeypatch)
+
+    class _NoThaiSession:
+        def __init__(self, config: local_tts.TtsConfig) -> None:
+            self.config = config
+
+        def __enter__(self) -> _NoThaiSession:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def voices(self, language: str) -> list[local_tts.Voice]:
+            if language == 'th':
+                return []
+            return [local_tts.Voice(f'{language}_v1', f'{language.upper()} One', language)]
+
+    monkeypatch.setattr(workflow, 'TtsSession', _NoThaiSession)
+    monkeypatch.setattr(backend, 'TtsSession', _NoThaiSession)
+
+    chat = _FakeChat()
+    with _new_project(tmp_path, [('Ch 1', 'ฝนตกเบาๆ ในยามค่ำคืน')], name='no-sub-th') as project:
+        record_volume_source_language(project, 1, 'th-TH', origin='manual')
+        project.allow_endpoint(chat.config.base_url)
+        analyze_book(project, chat, lambda _: None, lambda: False, version='th')
+        translate_book(project, None, lambda _: None, lambda: False, version='th')
+
+        with pytest.raises(ValueError):
+            assign_book_voices(project, tts, lambda _: None, lambda: False, voice_strategy='local', version='th')
+        with pytest.raises(ValueError):
+            synthesize_chapters(project, tts, lambda _: None, lambda: False, version='th')
+
+
+def test_direct_non_english_source_to_target_translations_preserve_originals_and_custom_bcp47(
+    tmp_path: Path,
+) -> None:
+    """Books in JA, FR, TH, and custom BCP-47 sources (AR, PL, UK) translate directly into any
+    supported output without pivoting through English, carrying confirmed per-volume source_language."""
+    pairs = (
+        ('ja-fr', 'ja', 'fr', '雨が降っていた。「待って！」彼は叫んだ。静かな夜だった。', 'French'),
+        ('fr-ko', 'fr', 'ko', '« Il pleut ! » dit-elle. La nuit était calme.', 'Korean'),
+        ('th-id', 'th', 'id', 'ฝนตกเบาๆ ในยามค่ำคืน ถนนทั้งสายเงียบสงบ', 'Indonesian'),
+        ('ar-vi', 'ar', 'vi', 'هل تمطر السماء؟ كانت الليلة هادئة.', 'Vietnamese'),
+        ('pl-de', 'pl', 'de', 'Deszcz padał cicho. Noc była spokojna.', 'German'),
+        ('uk-ja', 'uk', 'ja', 'Тихо йшов дощ. Ніч була спокійною.', 'Japanese'),
+    )
+    for name, src_lang, tgt_lang, original_text, expected_target_name in pairs:
+        chat = _FakeChat()
+        with _new_project(tmp_path, [('Ch 1', original_text)], name=name) as project:
+            record_volume_source_language(project, 1, src_lang, origin='manual')
+            project.allow_endpoint(chat.config.base_url)
+
+            analyze_book(project, chat, lambda _: None, lambda: False, version=tgt_lang)
+            translate_book(project, chat, lambda _: None, lambda: False, version=tgt_lang)
+
+            script_calls = [(instr, payload) for kind, instr, payload in chat.calls if kind == 'script']
+            trans_calls = [(instr, payload) for kind, instr, payload in chat.calls if kind == 'script_translation']
+            assert len(script_calls) == 1
+            assert len(trans_calls) == 1
+
+            _script_instr, script_payload = script_calls[0]
+            assert script_payload['source_language'] == src_lang
+            assert ''.join(s['text'] for s in script_payload['sentences']) == original_text
+
+            trans_instr, trans_payload = trans_calls[0]
+            assert trans_payload['source_language'] == src_lang
+            assert trans_payload['target_language'] == tgt_lang
+            assert ''.join(s['text'] for s in trans_payload['sentences']) == original_text
+            assert 'pivoting through English' in trans_instr
+            assert expected_target_name in trans_instr
+
+            # Rerunning analyze & translate reuses receipts with 0 extra AI calls.
+            calls_before = len(chat.calls)
+            analyze_book(project, chat, lambda _: None, lambda: False, version=tgt_lang)
+            translate_book(project, chat, lambda _: None, lambda: False, version=tgt_lang)
+            assert len(chat.calls) == calls_before
+
+
+def test_mixed_source_volumes_and_unknown_source_never_invent_english_or_break_receipts(
+    tmp_path: Path,
+) -> None:
+    """Each volume's payload carries its own confirmed source (or omits it when unknown),
+    same source==target uses 0 AI calls, and historical paid/manual receipts stay valid."""
+    chat = _FakeChat()
+    with _new_project(tmp_path, [('Vol 1 Ch 1', '雨が降っていた。')], name='mixed-multi-src') as project:
+        for idx, (title, text) in enumerate(
+            (
+                ('Vol 2 Ch 1', 'هل تمطر السماء؟ كانت الليلة هادئة.'),
+                ('Vol 3 Ch 1', 'Il pleuvait doucement sur le port.'),
+                ('Vol 4 Ch 1', 'Unlabeled volume text.'),
+            ),
+            start=2,
+        ):
+            src = tmp_path / f'mixed-multi-v{idx}.txt'
+            src.write_text(text, encoding='utf-8')
+            project.append_volume(src, [DraftChapter(title, text)])
+
+        record_volume_source_language(project, 1, 'ja', origin='manual')
+        record_volume_source_language(project, 2, 'ar', origin='manual')
+        record_volume_source_language(project, 3, 'fr', origin='manual')
+        record_volume_source_language(project, 4, None, origin='unknown')
+        project.allow_endpoint(chat.config.base_url)
+
+        analyze_book(project, chat, lambda _: None, lambda: False, version='fr')
+        script_by_ch = {
+            payload['chapter']: payload
+            for kind, _, payload in chat.calls
+            if kind == 'script'
+        }
+        assert script_by_ch['Vol 1 Ch 1']['source_language'] == 'ja'
+        assert script_by_ch['Vol 2 Ch 1']['source_language'] == 'ar'
+        assert script_by_ch['Vol 3 Ch 1']['source_language'] == 'fr'
+        assert 'source_language' not in script_by_ch['Vol 4 Ch 1']
+
+        chat.calls.clear()
+        translate_book(project, chat, lambda _: None, lambda: False, version='fr')
+        trans_by_ch = {
+            payload['chapter']: payload
+            for kind, _, payload in chat.calls
+            if kind == 'script_translation'
+        }
+        # Vol 3 is fr->fr so 0 AI translation calls; Vol 1, 2, 4 translate via AI with exact per-volume source.
+        assert set(trans_by_ch) == {'Vol 1 Ch 1', 'Vol 2 Ch 1', 'Vol 4 Ch 1'}
+        assert trans_by_ch['Vol 1 Ch 1']['source_language'] == 'ja'
+        assert trans_by_ch['Vol 2 Ch 1']['source_language'] == 'ar'
+        assert 'source_language' not in trans_by_ch['Vol 4 Ch 1']
+
+        # Vol 3 materialized exact original French text; Vol 1 & 2 translated cleanly.
+        ch1, ch2, ch3, ch4 = project.chapters()
+        assert project.spans(ch3.id, 'fr')[0].translation == ch3.text
+        assert project.spans(ch3.id, 'fr')[0].source_copy is True
+        assert (project.spans(ch1.id, 'fr')[0].translation or '').startswith('FR[T1]:')
+        assert (project.spans(ch2.id, 'fr')[0].translation or '').startswith('FR[T1]:')
+
+        # Manual edit + historical paid receipts on Vol 4 survive even after later confirming Vol 4 source='pl'.
+        span4_id = project.spans(ch4.id, 'fr')[0].id
+        project.set_translation(span4_id, 'fr', 'Édition manuelle conservée.')
+        record_volume_source_language(project, 4, 'pl', origin='manual')
+        chat.calls.clear()
+        translate_book(project, chat, lambda _: None, lambda: False, version='fr')
+        assert chat.calls == []
+        assert project.spans(ch4.id, 'fr')[0].translation == 'Édition manuelle conservée.'
+
+        # Without endpoint consent, foreign translation fails cleanly while same-language source-copy still works.
+        with project.db:
+            project.db.execute('DELETE FROM consent')
+        with pytest.raises(ValueError):
+            translate_book(project, chat, lambda _: None, lambda: False, version='ko')
+        translate_book(project, None, lambda _: None, lambda: False, version='fr', volume_id=3)
+
+
+def test_unicode_sentence_segmentation_and_combining_mark_chunking() -> None:
+    """No-space Japanese, Arabic/Hindi Unicode punctuation, German quotes, and Thai combining marks."""
+    ja = '雨が降っていた。「待って！」彼は叫んだ。静かな夜だった。'
+    ja_sents = [row['text'] for row in sentences.numbered_sentences(ja)]
+    assert ''.join(ja_sents) == ja
+    assert ja_sents == ['雨が降っていた。', '「待って！」', '彼は叫んだ。', '静かな夜だった。']
+
+    ar = 'هل تمطر السماء؟ كانت الليلة هادئة.'
+    ar_sents = [row['text'] for row in sentences.numbered_sentences(ar)]
+    assert ''.join(ar_sents) == ar
+    assert len(ar_sents) == 2
+    assert ar_sents[0].rstrip().endswith('؟')
+
+    hi = 'बारिश हो रही थी। हवा शांत थी।'
+    hi_sents = [row['text'] for row in sentences.numbered_sentences(hi)]
+    assert ''.join(hi_sents) == hi
+    assert len(hi_sents) == 2
+    assert hi_sents[0].rstrip().endswith('।')
+
+    de = '„Guten Tag!“ sagte er. Es regnete.'
+    de_sents = [row['text'] for row in sentences.numbered_sentences(de)]
+    assert ''.join(de_sents) == de
+    assert any(s.startswith('„Guten Tag!“') for s in de_sents)
+
+    th = 'ฝนตกเบาๆ ในยามค่ำคืน\n\n"สวัสดีครับ" เขาพูดเบาๆ'
+    th_sents = [row['text'] for row in sentences.numbered_sentences(th)]
+    assert ''.join(th_sents) == th
+    assert len(th_sents) >= 3
+
+    # Long unspaced Thai string with combining marks is never split between a base char and combining mark.
+    import unicodedata
+    long_thai = 'กั่' * 150
+    chunks = [part for _, part in backend._chunks(long_thai, 280)]  # pyright: ignore[reportPrivateUsage]
+    assert ''.join(chunks) == long_thai
+    assert len(chunks) > 1
+    assert all(not unicodedata.category(chunk[0]).startswith('M') for chunk in chunks)

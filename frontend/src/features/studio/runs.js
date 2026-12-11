@@ -148,9 +148,6 @@ export function createRunsModule(ctx) {
     const editionLanguage = opts.language !== undefined
       ? opts.language
       : (detailEdition ? actions.getEditionLanguage(detail) : "");
-    const editionPurpose = opts.purpose !== undefined
-      ? opts.purpose
-      : (detailEdition && detailEdition.purpose ? String(detailEdition.purpose) : "");
     const editionMode = opts.editionMode !== undefined
       ? opts.editionMode
       : (detailEdition && detailEdition.mode ? String(detailEdition.mode) : "");
@@ -208,7 +205,6 @@ export function createRunsModule(ctx) {
         rerun,
         fromPrimaryAction,
         language: editionLanguage,
-        purpose: editionPurpose,
         editionMode,
         dataNotice: detail.consent.data_notice || "",
         costNotice: detail.consent.cost_notice || "",
@@ -224,10 +220,6 @@ export function createRunsModule(ctx) {
     if (editionLanguage) {
       body.language = editionLanguage;
       body.expected_language = editionLanguage;
-    }
-    if (editionPurpose) {
-      body.purpose = editionPurpose;
-      body.expected_purpose = editionPurpose;
     }
     if (phase) body.phase = phase;
     if (chapterId !== null) body.chapter_id = chapterId;
@@ -326,7 +318,6 @@ export function createRunsModule(ctx) {
           rerun,
           fromPrimaryAction,
           language: d.language || editionLanguage,
-          purpose: d.purpose || editionPurpose,
           editionMode: d.edition_mode || editionMode,
           dataNotice: d.data_notice || "",
           costNotice: d.cost_notice || "",
@@ -353,7 +344,6 @@ export function createRunsModule(ctx) {
           rerun,
           fromPrimaryAction,
           language: d.language || editionLanguage,
-          purpose: d.purpose || editionPurpose,
           editionMode: d.edition_mode || editionMode,
           retryToken: d.retry_token || "",
           items: d.items || [],

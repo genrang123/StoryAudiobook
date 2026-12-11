@@ -186,14 +186,29 @@ def test_known_alias_does_not_allow_temp_merge_without_matching_identity_evidenc
                 _entity('TEMP_BOY', 'red-haired boy', source, gender='male')])
 
         endpoint = Endpoint(respond)
-        with pytest.raises(ValueError) as failure:
-            prepare_chapter(project, project.chapters()[0], endpoint)
-        assert failure.value.code == ('evidence' if fault == 'missing_descriptor' else
-                                      'identity' if fault == 'rename' else 'alias')
-        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'reconcile']
-        assert resolve_id(project, 'red-haired boy') is None
-        assert len(registry(project)) == 2
-        assert project.status(1, 'reconcile', 'vi') == 'failed'
+        if fault == 'missing_descriptor':
+            assert prepare_chapter(project, project.chapters()[0], endpoint)
+            assert [kind for kind, _, _ in endpoint.calls] == ['script', 'reconcile', 'script_translation']
+            assert resolve_id(project, 'red-haired boy') is None
+            assert len(registry(project)) == 2
+            assert all('red-haired boy' not in row['aliases'] for row in registry(project))
+            span, = project.spans(1, 'vi')
+            assert span.speaker_id == 'SYS_EXTRA_MALE' and span.role == 'extra_male' and span.character_id is None
+            assert voice_role_for_span(project, span) == 'extra_male'
+            warnings = project.db.execute(
+                "SELECT code, message FROM script_warnings WHERE chapter=1 AND code='unresolved_temp'"
+            ).fetchall()
+            assert len(warnings) == 1
+            assert 'gộp' in warnings[0][1]
+            assert project.status(1, 'reconcile', 'vi') == 'done'
+        else:
+            with pytest.raises(ValueError) as failure:
+                prepare_chapter(project, project.chapters()[0], endpoint)
+            assert failure.value.code == ('identity' if fault == 'rename' else 'alias')
+            assert [kind for kind, _, _ in endpoint.calls] == ['script', 'reconcile']
+            assert resolve_id(project, 'red-haired boy') is None
+            assert len(registry(project)) == 2
+            assert project.status(1, 'reconcile', 'vi') == 'failed'
 
 
 @pytest.mark.parametrize('fault', [None, 'shared_name', 'stale_scan', 'invalid_quote', 'wrong_target', 'missing_descriptor'])
@@ -238,20 +253,26 @@ def test_temp_short_name_uses_verified_chapter_two_prescan_without_guessing(tmp_
                            [_entity('TEMP_HIRATA', 'Hirata', 'Hirata spoke.', gender='male', name='Hirata')])
 
         endpoint = Endpoint(respond)
+        assert prepare_chapter(project, project.chapters()[1], endpoint)
         if fault:
-            with pytest.raises(ValueError):
-                prepare_chapter(project, project.chapters()[1], endpoint)
             assert resolve_id(project, 'Hirata') is None
+            assert all('Hirata' not in row['aliases'] for row in registry(project))
+            span = project.spans(project.chapters()[1].id, 'vi')[0]
+            assert span.speaker_id == 'SYS_EXTRA_MALE' and span.role == 'extra_male' and span.character_id is None
+            assert voice_role_for_span(project, span) == 'extra_male'
+            warnings = project.db.execute(
+                "SELECT code, message FROM script_warnings WHERE chapter=? AND code='unresolved_temp'",
+                (project.chapters()[1].id,),
+            ).fetchall()
+            assert len(warnings) == 1
+            assert 'gộp' in warnings[0][1]
         else:
-            assert prepare_chapter(project, project.chapters()[1], endpoint)
             assert resolve_id(project, 'Hirata') == hirata
             assert project.spans(project.chapters()[1].id, 'vi')[0].speaker_id == hirata
             blocked = Endpoint(lambda *_: pytest.fail('Must reuse paid output'))
             assert prepare_chapter(project, project.chapters()[1], blocked)
             assert not blocked.calls
-        assert [kind for kind, _, _ in endpoint.calls] == (
-            ['script', 'reconcile'] if fault else ['script', 'reconcile', 'script_translation']
-        )
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'reconcile', 'script_translation']
 
 
 def test_temp_promotion_and_gendered_fallback_never_create_descriptor_rows(tmp_path):
@@ -1700,3 +1721,393 @@ def test_uncertain_script_chunks_without_work_block_correct_phase_and_allow_expl
         assert project.db.execute(
             "SELECT state FROM script_chunks WHERE chapter=? AND version='vi' AND unit=0", (chapter.id,)
         ).fetchone() == ('done',)
+
+
+@pytest.mark.parametrize('descriptor,name,quotes,confirmed', [
+    ('the scout', 'Emi', ['I met the scout.', 'Several days later Emi arrived.'], False),
+    ('the scout', 'Ann', ['I met the scout Anna.'], False),
+    ('the scout', 'Emi', ['I met the scout Emi.'], True),
+    ('会長', '田中', ['会長の田中が話した。'], True),
+])
+def test_temp_merge_checks_a_complete_name_in_the_supporting_quote(tmp_path, descriptor, name, quotes, confirmed):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, '\n'.join(quotes))
+        with project.db:
+            target = register_character(project, name, gender='female')
+
+        def respond(kind, payload):
+            if kind == 'reconcile':
+                return {'mappings': [_mapping('TEMP_1', 'merge', target, gender='female', evidence=quotes)]}
+            return _script(payload, [_segment(last=len(payload['sentences']), speaker='TEMP_1', kind='dialogue')],
+                           [_entity('TEMP_1', descriptor, quotes[0], gender='female')])
+
+        assert analyze_chapter(project, project.chapters()[0], Endpoint(respond))
+        assert project.spans(1)[0].speaker_id == (target if confirmed else 'SYS_EXTRA_FEMALE')
+        assert resolve_id(project, descriptor) == (target if confirmed else None)
+
+
+def test_unproven_temp_merge_declines_to_gendered_extra_while_preserving_valid_mappings(tmp_path):
+    from story_audiobook.pipeline.script_pipeline import _UNPROVEN_MERGE_REVIEW
+
+    source = (
+        'The student council president stepped forward.\n'
+        'He was Horikita\u2019s brother.\n'
+        'A quiet bystander whispered.\n'
+        'The red-haired boy was Sudou.\n'
+        'The mysterious upperclassman smiled.'
+    )
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, source)
+        with project.db:
+            horikita = register_character(project, 'Horikita Manabu', gender='male')
+            sudou = register_character(project, 'Sudou', gender='male')
+            kushida = register_character(project, 'Kushida', gender='female')
+
+        def respond(kind, payload):
+            codes = {row['canonical_name']: row['id'] for row in payload['registry']}
+            if kind == 'reconcile':
+                return {'mappings': [
+                    _mapping(
+                        'TEMP_1', 'merge', codes['Horikita Manabu'], gender='male',
+                        aliases=['student council president'],
+                        evidence=[
+                            'The student council president stepped forward.',
+                            'He was Horikita\u2019s brother.',
+                        ],
+                    ),
+                    _mapping('TEMP_2', 'fallback', 'f', gender='female'),
+                    _mapping(
+                        'TEMP_3', 'merge', codes['Sudou'], gender='male',
+                        aliases=['red-haired boy'],
+                        evidence=['The red-haired boy was Sudou.'],
+                    ),
+                    _mapping(
+                        'TEMP_4', 'merge', codes['Kushida'], gender='female',
+                        aliases=['mysterious upperclassman'],
+                        evidence=['The mysterious upperclassman smiled.'],
+                    ),
+                ]}
+            return _script(
+                payload,
+                [
+                    _segment(1, 2, speaker='TEMP_1', kind='dialogue'),
+                    _segment(3, 3, speaker='TEMP_2', kind='dialogue'),
+                    _segment(4, 4, speaker='TEMP_3', kind='dialogue'),
+                    _segment(5, 5, speaker='TEMP_4', kind='dialogue'),
+                ],
+                [
+                    _entity('TEMP_1', 'student council president', 'The student council president stepped forward.',
+                            gender='male', name=''),
+                    _entity('TEMP_2', 'quiet bystander', 'A quiet bystander whispered.', gender='female', name=''),
+                    _entity('TEMP_3', 'red-haired boy', 'The red-haired boy was Sudou.', gender='male', name=''),
+                    _entity('TEMP_4', 'mysterious upperclassman', 'The mysterious upperclassman smiled.',
+                            gender='female', name=''),
+                ],
+            )
+
+        def translate(payload):
+            assert all(not row['speaker_id'].startswith('TEMP_') for row in payload['segments'])
+            return {'translations': [
+                {'id': row['id'], 'text_vi': f'Đoạn dịch {row["id"]}.'}
+                for row in payload['segments']
+            ]}
+
+        endpoint = Endpoint(respond, translate=translate)
+        chapter = project.chapters()[0]
+        assert analyze_chapter(project, chapter, endpoint)
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'reconcile']
+        reconcile_instruction = endpoint.calls[1][2]
+        assert 'action="fallback"' in reconcile_instruction and 'family relationships' in reconcile_instruction
+
+        roster = {row['id']: row for row in registry(project)}
+        assert len(roster) == 3
+        assert roster[horikita]['aliases'] == []
+        assert roster[kushida]['aliases'] == []
+        assert 'red-haired boy' in roster[sudou]['aliases']
+        assert resolve_id(project, 'student council president') is None
+        assert resolve_id(project, 'mysterious upperclassman') is None
+        assert resolve_id(project, 'red-haired boy') == sudou
+
+        spans = project.spans(chapter.id)
+        assert [span.speaker_id for span in spans] == ['SYS_EXTRA_MALE', 'SYS_EXTRA_FEMALE', sudou, 'SYS_EXTRA_FEMALE']
+        assert [span.role for span in spans] == ['extra_male', 'extra_female', 'character', 'extra_female']
+        assert [voice_role_for_span(project, span) for span in spans] == [
+            'extra_male', 'extra_female', f'character:{internal_id(project, sudou)}', 'extra_female',
+        ]
+        warnings = {
+            (start, end): message
+            for start, end, message in project.db.execute(
+                "SELECT start, end, message FROM script_warnings WHERE chapter=? AND code='unresolved_temp'",
+                (chapter.id,),
+            ).fetchall()
+        }
+        assert warnings[(spans[0].start, spans[0].end)] == _UNPROVEN_MERGE_REVIEW
+        assert warnings[(spans[3].start, spans[3].end)] == _UNPROVEN_MERGE_REVIEW
+        assert warnings[(spans[1].start, spans[1].end)] != _UNPROVEN_MERGE_REVIEW
+        assert (spans[2].start, spans[2].end) not in warnings
+
+        assert translate_chapter(project, chapter, endpoint)
+        assert [kind for kind, _, _ in endpoint.calls] == ['script', 'reconcile', 'script_translation']
+        validate_chapter(project, chapter.id, 'vi')
+        blocked = Endpoint(lambda *_: pytest.fail('Must reuse completed Phase 1 + Phase 2 receipts'))
+        assert prepare_chapter(project, chapter, blocked)
+        assert not blocked.calls
+
+
+@pytest.mark.parametrize('attempt,switch_model', [
+    (1, False),
+    (MAX_SCHEMA_ATTEMPTS, False),
+    (MAX_SCHEMA_ATTEMPTS + 1, True),
+])
+def test_persisted_failed_or_exhausted_unproven_merge_candidate_recovers_without_repaying(
+    tmp_path, monkeypatch, attempt, switch_model,
+):
+    from story_audiobook.pipeline import script_pipeline
+    from story_audiobook.pipeline.script_wire import ScriptValidationError
+
+    root = tmp_path / 'book'
+    quote = 'The student council president stepped forward.'
+    with Project(root, create=True) as project:
+        _create(project, quote)
+        with project.db:
+            horikita = register_character(project, 'Horikita Manabu', gender='male')
+
+        def respond(kind, payload):
+            if kind == 'reconcile':
+                target = next(row['id'] for row in payload['registry'] if row['canonical_name'] == 'Horikita Manabu')
+                return {'mappings': [_mapping('TEMP_1', 'merge', target, gender='male', evidence=[quote])]}
+            return _script(payload, [_segment(speaker='TEMP_1', kind='dialogue')],
+                           [_entity('TEMP_1', 'student council president', quote, gender='male')])
+
+        def reject_unproven_merge(*args, **kwargs):
+            raise ScriptValidationError('Gộp TEMP cần ID nhân vật và bằng chứng xác nhận cả hai danh tính.', 'evidence')
+
+        # Generate a legacy failed receipt through the normal request and persistence path.
+        with monkeypatch.context() as legacy:
+            legacy.setattr(script_pipeline, '_RECONCILE_MERGE_INSTRUCTION', '')
+            legacy.setattr(script_pipeline, '_reconciliation', reject_unproven_merge)
+            endpoint = Endpoint(respond)
+            with pytest.raises(ScriptValidationError, match='Gộp TEMP'):
+                analyze_chapter(project, project.chapters()[0], endpoint)
+            assert [kind for kind, _, _ in endpoint.calls] == ['script', 'reconcile']
+        saved, = project.db.execute("SELECT result FROM script_chunks WHERE unit=-1 AND state='failed'").fetchone()
+        receipt = json.loads(saved)
+        assert receipt['_repair_attempt'] == 1 and receipt['_repair_fingerprint']
+        receipt['_repair_attempt'] = attempt
+        with project.db:
+            project.db.execute('UPDATE script_chunks SET result=? WHERE unit=-1', (json.dumps(receipt),))
+
+    with Project(root) as project:
+        chapter = project.chapters()[0]
+        blocked = Endpoint(lambda *_: pytest.fail('Must reuse the saved analysis and reconcile candidate'))
+        if switch_model:
+            blocked.config = ChatConfig(Endpoint.config.base_url, 'replacement-model')
+        assert analyze_chapter(project, chapter, blocked)
+        assert not blocked.calls
+        assert project.status(chapter.id, 'reconcile', 'vi') == 'done'
+        span, = project.spans(chapter.id)
+        assert span.speaker_id == 'SYS_EXTRA_MALE' and span.character_id is None
+        assert resolve_id(project, 'student council president') is None
+        assert [(row['id'], row['aliases']) for row in registry(project)] == [(horikita, [])]
+        assert project.db.execute("SELECT message FROM script_warnings WHERE code='unresolved_temp'").fetchall() == [
+            (script_pipeline._UNPROVEN_MERGE_REVIEW,)]
+        assert prepare_chapter(project, chapter, blocked)
+        assert [kind for kind, _, _ in blocked.calls] == ['script_translation']
+        validate_chapter(project, chapter.id, 'vi')
+
+
+def test_reconciliation_receipt_resume_and_revalidation_keep_declined_fallback_and_review_reason(tmp_path):
+    from story_audiobook.pipeline.script_pipeline import _UNPROVEN_MERGE_REVIEW
+    from story_audiobook.projects.registry import add_alias
+
+    root = tmp_path / 'book'
+    source = (
+        'The student council president addressed the quiet girl.\n'
+        'He was Horikita\u2019s brother.'
+    )
+    with Project(root, create=True) as project:
+        _create(project, source)
+        with project.db:
+            horikita = register_character(project, 'Horikita Manabu', gender='male')
+
+        def respond(kind, payload):
+            if kind == 'reconcile':
+                code = next(row['id'] for row in payload['registry'] if row['canonical_name'] == 'Horikita Manabu')
+                return {'mappings': [
+                    _mapping(
+                        'TEMP_1', 'merge', code, gender='male',
+                        aliases=['student council president'],
+                        evidence=[
+                            'The student council president addressed the quiet girl.',
+                            'He was Horikita\u2019s brother.',
+                        ],
+                    ),
+                    _mapping('TEMP_2', 'fallback', 'f', gender='female'),
+                ]}
+            return _script(
+                payload,
+                [_segment(1, 2, speaker='TEMP_1', kind='dialogue', listener='TEMP_2')],
+                [
+                    _entity('TEMP_1', 'student council president',
+                            'The student council president addressed the quiet girl.', gender='male', name=''),
+                    _entity('TEMP_2', 'quiet girl',
+                            'The student council president addressed the quiet girl.', gender='female', name=''),
+                ],
+            )
+
+        chapter = project.chapters()[0]
+        first = Endpoint(respond)
+        assert analyze_chapter(project, chapter, first)
+        assert [kind for kind, _, _ in first.calls] == ['script', 'reconcile']
+        span, = project.spans(chapter.id)
+        assert span.speaker_id == 'SYS_EXTRA_MALE'
+        assert (span.addressee_kind, span.addressee_id) == ('unknown', None)
+        warning_row = project.db.execute(
+            "SELECT message FROM script_warnings WHERE chapter=? AND code='unresolved_temp'",
+            (chapter.id,),
+        ).fetchone()
+        assert warning_row == (_UNPROVEN_MERGE_REVIEW,)
+
+        # Simulate later alias addition + pending chapter_runs so receipt resume revalidates raw_rec.
+        with project.script_transaction():
+            add_alias(project, horikita, 'student council president')
+            confirmed_listener = register_character(project, 'Kei', aliases=['quiet girl'], gender='female')
+            project.db.execute("UPDATE chapter_runs SET state='pending' WHERE chapter=? AND kind='analyze'", (chapter.id,))
+            project.db.execute("DELETE FROM script_warnings WHERE chapter=?", (chapter.id,))
+
+    with Project(root) as project:
+        chapter = project.chapters()[0]
+        blocked = Endpoint(lambda *_: pytest.fail('Receipt resume must not make any LLM calls'))
+        assert analyze_chapter(project, chapter, blocked)
+        assert not blocked.calls
+        span, = project.spans(chapter.id)
+        assert span.speaker_id == 'SYS_EXTRA_MALE' and span.role == 'extra_male' and span.character_id is None
+        assert (span.addressee_kind, span.addressee_id) == ('character', internal_id(project, confirmed_listener))
+        warning_row = project.db.execute(
+            "SELECT message FROM script_warnings WHERE chapter=? AND code='unresolved_temp'",
+            (chapter.id,),
+        ).fetchone()
+        assert warning_row == (_UNPROVEN_MERGE_REVIEW,)
+        saved_rec = json.loads(project.db.execute(
+            "SELECT result FROM script_chunks WHERE chapter=? AND version='vi' AND unit=-1",
+            (chapter.id,),
+        ).fetchone()[0])
+        temp1_row = next(item for item in saved_rec['mappings'] if item['temp_id'] == 'TEMP_1')
+        assert temp1_row['action'] == 'fallback'
+        assert temp1_row['speaker_id'] == 'SYS_EXTRA_MALE'
+        assert temp1_row['aliases'] == []
+        assert temp1_row['review'] == _UNPROVEN_MERGE_REVIEW
+
+
+@pytest.mark.parametrize('fault,expected_code', [
+    ('fabricated_quote', 'evidence'),
+    ('blank_quote', 'evidence'),
+    ('alias_not_in_evidence', 'evidence'),
+    ('invalid_speaker_branch2', 'identity'),
+    ('invalid_speaker_branch1', 'identity'),
+    ('explicit_rename_branch2', 'identity'),
+    ('explicit_rename_branch1', 'identity'),
+    ('gender_contradiction_branch2', 'temp_identity'),
+    ('gender_contradiction_branch1', 'temp_identity'),
+    ('alias_ownership_conflict', 'alias'),
+    ('missing_temp_coverage', 'temp_identity'),
+    ('duplicate_temp', 'temp_identity'),
+    ('unknown_temp', 'temp_identity'),
+])
+def test_strict_reconciliation_rejections_remain_enforced_with_unproven_merge_fallback(tmp_path, fault, expected_code):
+    from story_audiobook.pipeline.script_pipeline import _reconciliation
+
+    source = (
+        'The student council president stepped forward.\n'
+        'He was Horikita\u2019s brother.\n'
+        'Horikita Manabu waited.\n'
+        'Other Char waited.\n'
+        'A bystander watched.'
+    )
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, source)
+        with project.db:
+            horikita = register_character(project, 'Horikita Manabu', gender='male')
+            other = register_character(project, 'Other Char', gender='male')
+
+        temp1_gender = 'female' if fault.startswith('gender_contradiction') else 'male'
+        temps = {
+            'TEMP_1': _entity('TEMP_1', 'student council president', 'The student council president stepped forward.',
+                              gender=temp1_gender, name=''),
+            'TEMP_2': _entity('TEMP_2', 'bystander', 'A bystander watched.', gender='unknown', name=''),
+        }
+
+        def build_mappings(horikita_id):
+            base = _mapping(
+                'TEMP_1', 'merge', horikita_id, gender=temp1_gender,
+                aliases=['student council president'],
+                evidence=['The student council president stepped forward.', 'He was Horikita\u2019s brother.'],
+            )
+            valid_fallback = _mapping('TEMP_2', 'fallback', 'SYS_EXTRA_MALE', gender='unknown')
+            if fault == 'fabricated_quote':
+                base['evidence'] = [{'quote': 'Invented quote not in source.'}]
+                base['aliases'] = []
+            elif fault == 'blank_quote':
+                base['evidence'] = [{'quote': '   '}]
+                base['aliases'] = []
+            elif fault == 'alias_not_in_evidence':
+                base['aliases'] = ['Other Char']
+            elif fault == 'invalid_speaker_branch2':
+                base['speaker_id'] = None
+            elif fault == 'invalid_speaker_branch1':
+                base['speaker_id'] = None
+                base['aliases'] = ['Horikita Manabu']
+                base['evidence'] = [{'quote': 'Horikita Manabu waited.'}]
+            elif fault == 'explicit_rename_branch2':
+                base['canonical_name'] = 'Renamed Person'
+            elif fault == 'explicit_rename_branch1':
+                base['canonical_name'] = 'Renamed Person'
+                base['aliases'] = ['Horikita Manabu']
+                base['evidence'] = [{'quote': 'Horikita Manabu waited.'}]
+            elif fault == 'gender_contradiction_branch2':
+                pass
+            elif fault == 'gender_contradiction_branch1':
+                base['aliases'] = ['Horikita Manabu']
+                base['evidence'] = [{'quote': 'Horikita Manabu waited.'}]
+            elif fault == 'alias_ownership_conflict':
+                base['aliases'] = ['Other Char']
+                base['evidence'] = [{'quote': 'Other Char waited.'}]
+            elif fault == 'missing_temp_coverage':
+                return {'mappings': [base]}
+            elif fault == 'duplicate_temp':
+                return {'mappings': [base, dict(base), valid_fallback]}
+            elif fault == 'unknown_temp':
+                extra = _mapping('TEMP_EXTRA', 'fallback', 'SYS_EXTRA_MALE', gender='unknown')
+                return {'mappings': [base, valid_fallback, extra]}
+            return {'mappings': [base, valid_fallback]}
+
+        def respond(kind, payload):
+            if kind == 'reconcile':
+                codes = {row['canonical_name']: row['id'] for row in payload['registry']}
+                raw = build_mappings(codes['Horikita Manabu'])
+                for row in raw['mappings']:
+                    if row['action'] == 'fallback' and row['speaker_id'] == 'SYS_EXTRA_MALE':
+                        row['speaker_id'] = 'm'
+                return raw
+            return _script(
+                payload,
+                [
+                    _segment(1, 4, speaker='TEMP_1', kind='dialogue'),
+                    _segment(5, 5, speaker='TEMP_2', kind='dialogue'),
+                ],
+                list(temps.values()),
+            )
+
+        # Direct _reconciliation validation check as well as full analyze_chapter seam.
+        with pytest.raises(ValueError) as direct_err:
+            _reconciliation(project, build_mappings(horikita), temps, source, 1)
+        assert direct_err.value.code == expected_code
+
+        endpoint = Endpoint(respond)
+        with pytest.raises(ValueError) as analyze_err:
+            analyze_chapter(project, project.chapters()[0], endpoint)
+        assert analyze_err.value.code == expected_code
+        assert resolve_id(project, 'student council president') is None
+        assert len(registry(project)) == 2
+        assert {row['id']: row['aliases'] for row in registry(project)} == {horikita: [], other: []}
+        assert project.status(1, 'reconcile', 'vi') == 'failed'

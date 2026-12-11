@@ -1,4 +1,4 @@
-"""Per-edition sentence editing, commercial voice filtering, and single-voice helpers for Web Studio."""
+"""Per-edition sentence editing, edition context, and single-voice helpers for Web Studio."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
-from typing import Any, Literal
+from typing import Any
 
 from ..json_types import is_dict
 from ..pipeline.voice_policy import voice_policy
@@ -18,33 +18,26 @@ from ..projects.store import (
     Span,
     is_legacy_schema,
     language_code,
-    table_columns,
     table_exists,
 )
-from ..speech import commercial_voices
-from ..speech.local_tts import TtsConfig, Voice, discover_config_voices, load_cached_voices
-from .config import TTS_ENGINES, resolve_tts_config
+from ..speech.local_tts import TtsConfig
 from .i18n import t
 from .service import WebService, WebServiceError
 
 __all__ = [
     "ALLOWED_ROLE_SYSTEM",
-    "CommercialVoiceCheck",
     "EditionContext",
     "archive_chapter_exports_best_effort",
     "chapter_source_language",
     "chapter_spans_cover_text",
-    "check_voice_commercial_eligibility",
     "clear_single_voice_setting",
     "collect_all_book_voice_roles",
     "compute_edition_voice_revision",
     "compute_sentence_edit_revision",
-    "filter_voices_for_edition",
     "is_chapter_original_edition",
     "language_matches_voice",
     "normalize_edition_language",
     "read_chapter_translation_rows",
-    "read_edition_purpose",
     "read_single_voice_setting",
     "resolve_edition_context",
     "resolve_edition_tts_config",
@@ -65,23 +58,12 @@ def _canonical_if_supported(code: str) -> str:
 
 @dataclass(frozen=True)
 class EditionContext:
-    """Validated per-edition language and usage-purpose context."""
+    """Validated per-edition language context."""
 
     version: str
     reading_language: str
-    purpose: Literal["personal", "commercial"]
     is_original: bool
     registered_editions: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class CommercialVoiceCheck:
-    """Normalized commercial-rights eligibility result for a single catalog voice."""
-
-    eligible: bool
-    reason: str = ""
-    license_status: str = "personal"
-    details: dict[str, Any] | None = None
 
 
 def language_matches_voice(voice_lang: str, requested_lang: str) -> bool:
@@ -175,39 +157,43 @@ def _discover_known_editions(project: Project) -> set[str]:
             "SELECT DISTINCT version FROM chapter_runs WHERE version <> ''"
         ):
             _add(ver)
+    if table_exists(project.db, "work"):
+        for (ver,) in project.db.execute(
+            "SELECT DISTINCT version FROM work WHERE version <> ''"
+        ):
+            _add(ver)
+    if table_exists(project.db, "reading_pauses"):
+        for (ver,) in project.db.execute(
+            "SELECT DISTINCT version FROM reading_pauses WHERE version <> ''"
+        ):
+            _add(ver)
     if table_exists(project.db, "settings"):
         for (name,) in project.db.execute(
             "SELECT name FROM settings "
-            "WHERE name LIKE 'edition_purpose:%' "
-            "OR name LIKE 'edition_tts_engine:%' "
-            "OR name LIKE 'single_voice:%'"
+            "WHERE name LIKE 'edition_tts_engine:%' "
+            "OR name LIKE 'single_voice:%' "
+            "OR name LIKE 'audio_export:%' "
+            "OR name LIKE 'voice_whitelist:%' "
+            "OR name LIKE 'voice_share:%'"
         ):
             key = str(name)
-            if key.startswith("edition_purpose:"):
-                _add(key.split(":", 1)[1])
-            elif key.startswith("edition_tts_engine:"):
+            if key.startswith("edition_tts_engine:"):
                 _add(key.split(":", 1)[1])
             elif key.startswith("single_voice:"):
                 parts = key.split(":")
                 if len(parts) >= 2:
                     _add(parts[1])
+            elif key.startswith("audio_export:"):
+                parts = key.split(":")
+                if len(parts) >= 3 and parts[1] == "__previous__":
+                    _add(parts[2])
+                elif len(parts) >= 2 and parts[1] != "__previous__":
+                    _add(parts[1])
+            elif key.startswith(("voice_whitelist:", "voice_share:")):
+                parts = key.split(":")
+                if len(parts) >= 3:
+                    _add(parts[2])
     return known
-
-
-def read_edition_purpose(project: Project, version: str) -> Literal["personal", "commercial"]:
-    """Read persisted usage purpose ('personal' | 'commercial') via `projects.editions.edition_purpose`."""
-    cleaned = version.strip().lower().replace("_", "-")
-    if not cleaned or cleaned == "original":
-        target = (
-            project_editions.source_language_for_volume(project, None)
-            or project_editions.selected_edition_language(project)
-        )
-    else:
-        target = _canonical_if_supported(cleaned)
-    purpose = project_editions.edition_purpose(project, target)
-    if purpose not in project_editions.SUPPORTED_PURPOSES:
-        raise ValueError(f"Mục đích sử dụng bản sách không hợp lệ: {purpose!r}")
-    return purpose
 
 
 def chapter_source_language(project: Project, chapter: Chapter) -> str:
@@ -252,7 +238,7 @@ def resolve_edition_context(
     chapter: Chapter | None = None,
     volume_id: int | None = None,
 ) -> EditionContext:
-    """Resolve and validate the target edition version, spoken reading language, and purpose."""
+    """Resolve and validate the target edition version and spoken reading language."""
     known = _discover_known_editions(project)
 
     if requested_language is None:
@@ -337,38 +323,12 @@ def resolve_edition_context(
     else:
         reading_language = _canonical_if_supported(version)
 
-    purpose = read_edition_purpose(project, reading_language if version == "original" else version)
     return EditionContext(
         version=version,
         reading_language=reading_language,
-        purpose=purpose,
         is_original=is_original,
         registered_editions=tuple(sorted(known)),
     )
-
-
-def _read_edition_engine_preference(project: Project, version: str) -> str | None:
-    cleaned = version.strip().lower().replace("_", "-")
-    if not cleaned or cleaned == "original":
-        return None
-    override = project_editions.edition_tts_engine_override(project, cleaned)
-    if override and override in TTS_ENGINES:
-        return override
-    return None
-
-
-def _has_catalog_voices(cfg: TtsConfig, language: str, *, cache_path: Any) -> bool:
-    try:
-        discovered = discover_config_voices(cfg, language)
-    except (OSError, ValueError):
-        discovered = None
-    if discovered:
-        return True
-    try:
-        cached = load_cached_voices(cache_path, cfg, language)
-    except (OSError, ValueError):
-        cached = None
-    return bool(cached)
 
 
 def resolve_edition_tts_config(
@@ -377,156 +337,16 @@ def resolve_edition_tts_config(
     ctx: EditionContext,
     *,
     installed_tts_fn: Callable[[str], dict[str, str]],
+    allow_custom_catalog_fallback: bool = False,
 ) -> TtsConfig:
     """Resolve the effective TtsConfig for one edition without mutating global machine settings."""
-    engine_pref_lang = ctx.reading_language if ctx.version == "original" else ctx.version
-    preferred_engine = _read_edition_engine_preference(project, engine_pref_lang)
-    if preferred_engine is not None:
-        return service.resolve_engine_tts_config(preferred_engine)
-
-    active_cfg: TtsConfig | None = None
-    active_error: Exception | None = None
-    try:
-        active_cfg = resolve_tts_config(
-            service.machine,
-            installed_tts_fn,
-            omni_voice_dir=service.omni_voice_dir,
-        )
-    except (ValueError, OSError) as exc:
-        active_error = exc
-
-    base_lang = ctx.reading_language.split("-", 1)[0]
-    if active_cfg is not None:
-        if active_cfg.engine != "vieneu" or base_lang == "vi":
-            return active_cfg
-        if _has_catalog_voices(active_cfg, ctx.reading_language, cache_path=service.voice_cache_path):
-            return active_cfg
-
-    # Active engine is unavailable or Vietnamese-only for a non-Vietnamese edition:
-    # check engines already assigned on this edition, then preferred configured engines.
-    assigned_engines: list[str] = []
-    if table_exists(project.db, "voices") and "engine" in table_columns(project.db, "voices"):
-        for (raw_eng,) in project.db.execute(
-            "SELECT DISTINCT engine FROM voices WHERE version=? ORDER BY engine",
-            (ctx.version,),
-        ):
-            eng = str(raw_eng or "").strip().lower()
-            if eng in TTS_ENGINES and eng not in assigned_engines:
-                assigned_engines.append(eng)
-
-    preferred_order = project_editions.preferred_engines_for_language(
-        ctx.reading_language, purpose=ctx.purpose
+    del installed_tts_fn
+    return service.resolve_edition_tts_config(
+        ctx.reading_language,
+        project=project,
+        voice_version=ctx.version,
+        allow_custom_catalog_fallback=allow_custom_catalog_fallback,
     )
-    candidate_order: list[str] = [*assigned_engines]
-    for eng in (*preferred_order, *TTS_ENGINES):
-        if eng in TTS_ENGINES and eng not in candidate_order and (active_cfg is None or eng != active_cfg.engine):
-            candidate_order.append(eng)
-
-    for eng in candidate_order:
-        try:
-            cand_cfg = service.resolve_engine_tts_config(eng)
-        except (WebServiceError, ValueError, OSError):
-            continue
-        if eng in assigned_engines or _has_catalog_voices(
-            cand_cfg, ctx.reading_language, cache_path=service.voice_cache_path
-        ):
-            return cand_cfg
-
-    if active_cfg is not None:
-        return active_cfg
-    assert active_error is not None
-    raise active_error
-
-
-# ----------------------------------------------------------------------
-# Commercial voice rights helper bridge (`speech.commercial_voices`)
-# ----------------------------------------------------------------------
-
-
-def check_voice_commercial_eligibility(
-    engine: str,
-    voice: Voice,
-    language: str,
-    *,
-    purpose: str,
-    tts_cfg: TtsConfig | None = None,
-    catalog: Sequence[Voice] | None = None,
-    engine_assessment: commercial_voices.CommercialEngineAssessment | None = None,
-    model_identity: str = "",
-) -> CommercialVoiceCheck:
-    """Validate whether a catalog voice is eligible for the edition's purpose via `speech.commercial_voices`."""
-    del language, model_identity
-    if purpose != "commercial":
-        return CommercialVoiceCheck(eligible=True, reason="", license_status="personal")
-
-    assessment = commercial_voices.assess_commercial_voice(
-        voice.id,
-        engine=engine,
-        config=tts_cfg,
-        assessment=engine_assessment,
-        catalog=catalog if catalog is not None else [voice],
-    )
-    return CommercialVoiceCheck(
-        eligible=bool(assessment.eligible),
-        reason="" if assessment.eligible else (assessment.reason or t(
-            "Giọng '{voice_id}' ({engine}) chưa được xác minh quyền sử dụng thương mại cho bản dùng để bán.",
-            voice_id=voice.id,
-            engine=engine,
-        )),
-        license_status=str(assessment.status),
-        details=assessment.to_dict(),
-    )
-
-
-def filter_voices_for_edition(
-    engine: str,
-    voices: Sequence[Voice],
-    language: str,
-    *,
-    purpose: str,
-    tts_cfg: TtsConfig | None = None,
-    model_identity: str = "",
-) -> tuple[list[Voice], dict[str, CommercialVoiceCheck]]:
-    """Return (eligible_voices, checks_by_voice_id) for the requested edition purpose."""
-    del model_identity
-    if purpose != "commercial":
-        return list(voices), {
-            v.id: CommercialVoiceCheck(eligible=True, reason="", license_status="personal")
-            for v in voices
-        }
-
-    filtered_voices, engine_assessment = commercial_voices.filter_commercial_voices(
-        list(voices),
-        engine=engine,
-        config=tts_cfg,
-    )
-    eligible_ids = {v.id for v in filtered_voices}
-    checks: dict[str, CommercialVoiceCheck] = {}
-    for voice in voices:
-        check = check_voice_commercial_eligibility(
-            engine,
-            voice,
-            language,
-            purpose=purpose,
-            tts_cfg=tts_cfg,
-            catalog=voices,
-            engine_assessment=engine_assessment,
-        )
-        if check.eligible and voice.id not in eligible_ids:
-            check = CommercialVoiceCheck(
-                eligible=False,
-                reason=engine_assessment.reason
-                or t(
-                    "Giọng '{voice_id}' ({engine}) không nằm trong danh sách giọng thương mại được phép.",
-                    voice_id=voice.id,
-                    engine=engine,
-                ),
-                license_status=str(engine_assessment.status),
-                details=engine_assessment.to_dict(),
-            )
-        checks[voice.id] = check
-    eligible_list = [v for v in voices if checks[v.id].eligible]
-    return eligible_list, checks
 
 
 # ----------------------------------------------------------------------
@@ -690,9 +510,8 @@ def compute_edition_voice_revision(
     engine: str,
     *,
     reading_language: str,
-    purpose: str,
 ) -> str:
-    """Compute a per-edition voice revision token covering assignments, locks, policy, purpose & single-voice."""
+    """Compute a per-edition voice revision token covering assignments, locks, policy & single-voice."""
     assignments = project.voice_assignments(version, engine)
     try:
         allowed, share = voice_policy(project, engine, reading_language)
@@ -705,7 +524,6 @@ def compute_edition_voice_revision(
             "lang": version,
             "reading_lang": reading_language,
             "engine": engine,
-            "purpose": purpose,
             "single_voice": single if single["enabled"] else None,
             "assignments": sorted(
                 (role, model, voice, locked)

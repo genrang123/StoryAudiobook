@@ -17,10 +17,11 @@ from ..json_types import is_dict
 from .i18n import t
 from .omni_upload import (
     MAX_MULTIPART_REQUEST_BYTES,
+    OmniCreatePayload,
     OmniPatchPayload,
     OmniUploadError,
+    parse_omni_create_multipart,
     parse_omni_patch_multipart,
-    parse_omni_upload_multipart,
 )
 from .service import (
     WebService,
@@ -400,10 +401,10 @@ async def _read_omni_multipart_raw(request: Request) -> tuple[str, bytes]:
     return content_type, raw_body
 
 
-async def read_omni_voice_upload(request: Request) -> tuple[str, dict[str, bytes | list[bytes]]]:
+async def read_omni_voice_upload(request: Request) -> OmniCreatePayload:
     content_type, raw_body = await _read_omni_multipart_raw(request)
     try:
-        return await anyio.to_thread.run_sync(parse_omni_upload_multipart, content_type, raw_body)
+        return await anyio.to_thread.run_sync(parse_omni_create_multipart, content_type, raw_body)
     except OmniUploadError as exc:
         raise WebServiceError(
             exc.message,

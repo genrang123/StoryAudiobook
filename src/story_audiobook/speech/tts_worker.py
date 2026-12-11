@@ -33,47 +33,6 @@ _KOKORO_PREFIXES: dict[str, tuple[str, str]] = {
     "z": ("zh", "Mandarin Chinese"),
 }
 
-_ESPEAK_REQUIRED_DATA_FILES: tuple[str, ...] = (
-    "phondata",
-    "phontab",
-    "phonindex",
-    "intonations",
-)
-
-# Strictly built-in deterministic formant variants in espeak-ng-data/voices/!v/
-# (excludes MBROLA mb/* and any third-party/actor voices).
-_ESPEAK_VARIANTS: tuple[tuple[str, str], ...] = (
-    ("m1", "Male 1"),
-    ("m2", "Male 2"),
-    ("m3", "Male 3"),
-    ("f1", "Female 1"),
-    ("f2", "Female 2"),
-    ("f3", "Female 3"),
-    ("klatt", "Klatt 1"),
-    ("klatt2", "Klatt 2"),
-)
-
-_ESPEAK_LANGUAGE_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str, str, str], ...] = (
-    (
-        "en_dict",
-        ("lang", "gmw", "en-US"),
-        "en-us",
-        "espeak_en_us",
-        "eSpeak US",
-        "en-US",
-        "Deterministic eSpeak NG formant voice (robotic/synthetic sound; GPL-3.0-or-later, no voice actor).",
-    ),
-    (
-        "cmn_dict",
-        ("lang", "sit", "cmn"),
-        "cmn",
-        "espeak_cmn",
-        "eSpeak Mandarin",
-        "zh",
-        "Deterministic eSpeak NG Mandarin (cmn) formant voice (robotic/synthetic sound; GPL-3.0-or-later, Unihan/CC-CEDICT dict provenance, no voice actor).",
-    ),
-)
-
 _ESPEAK_CLI_TIMEOUT_SECONDS = 120.0
 _ESPEAK_AUDIO_OUTPUT_SYNCHRONOUS = 2
 _ESPEAK_CHARS_UTF8 = 1
@@ -113,6 +72,31 @@ def _load_omni_presets() -> Any:
                 raise
             return module
     return importlib.import_module("omni_presets")
+
+
+def _load_espeak_spec() -> Any:
+    """Load sibling espeak_spec.py whether imported as a package or run as a standalone script."""
+    if __package__:
+        return importlib.import_module(".espeak_spec", __package__)
+    sibling = Path(__file__).resolve().with_name("espeak_spec.py")
+    mod_name = "espeak_spec"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", None)
+        if existing_file is None or Path(existing_file).resolve() == sibling:
+            return existing
+    if sibling.is_file():
+        spec = importlib.util.spec_from_file_location(mod_name, sibling)
+        if spec is not None and spec.loader is not None:
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(mod_name, None)
+                raise
+            return module
+    raise ModuleNotFoundError(f"espeak_spec.py helper not found next to {__file__}")
 
 
 def _load_supertonic_helpers() -> Any:
@@ -371,7 +355,8 @@ def discover_kokoro_voices(model_dir: Path) -> list[dict[str, str]]:
 def _espeak_data_complete(candidate: Path) -> bool:
     if not candidate.is_dir():
         return False
-    for name in _ESPEAK_REQUIRED_DATA_FILES:
+    espeak_spec = _load_espeak_spec()
+    for name in espeak_spec.ESPEAK_REQUIRED_DATA_FILES:
         file_path = candidate / name
         try:
             if not file_path.is_file() or file_path.stat().st_size <= 0:
@@ -432,7 +417,7 @@ def find_espeak_library(model_dir: Path) -> Path | None:
 
 
 def _discover_espeak_catalog(model_dir: Path) -> tuple[list[dict[str, str]], dict[str, str]]:
-    """Discover built-in non-actor formant US English and Mandarin voices from an eSpeak NG bundle."""
+    """Discover built-in non-actor formant voices backed by actual locale/dict files in an eSpeak NG bundle."""
     resolved = Path(model_dir).expanduser().resolve()
     if not resolved.is_dir():
         raise ValueError(f"eSpeak NG model directory does not exist: {resolved}")
@@ -446,13 +431,14 @@ def _discover_espeak_catalog(model_dir: Path) -> tuple[list[dict[str, str]], dic
             "Invalid eSpeak NG directory: missing complete espeak-ng-data (phondata, phontab, phonindex, intonations)"
         )
 
+    espeak_spec = _load_espeak_spec()
     voices: list[dict[str, str]] = []
     voice_specs: dict[str, str] = {}
     variant_dir = data_dir / "voices" / "!v"
 
-    for dict_name, lang_rel, espeak_lang, id_prefix, label_prefix, language, description in _ESPEAK_LANGUAGE_SPECS:
-        dict_path = data_dir / dict_name
-        lang_path = data_dir.joinpath(*lang_rel)
+    for lang_spec in espeak_spec.ESPEAK_LANGUAGE_SPECS:
+        dict_path = data_dir / lang_spec.dict_name
+        lang_path = data_dir.joinpath(*lang_spec.lang_rel)
         try:
             has_dict = dict_path.is_file() and dict_path.stat().st_size > 0
             has_lang = lang_path.is_file() and lang_path.stat().st_size > 0
@@ -463,41 +449,42 @@ def _discover_espeak_catalog(model_dir: Path) -> tuple[list[dict[str, str]], dic
             continue
 
         added_variant = False
-        for variant_code, variant_label in _ESPEAK_VARIANTS:
+        for variant_code, variant_label in espeak_spec.ESPEAK_VARIANTS:
             if not (variant_dir / variant_code).is_file():
                 continue
-            voice_id = f"{id_prefix}_{variant_code}"
+            voice_id = f"{lang_spec.id_prefix}_{variant_code}"
             voices.append(
                 {
                     "id": voice_id,
-                    "label": f"{label_prefix} {variant_label} (Formant)",
-                    "language": language,
-                    "description": description,
+                    "label": f"{lang_spec.label_prefix} {variant_label} (Formant)",
+                    "language": lang_spec.language,
+                    "description": lang_spec.description,
                 }
             )
-            voice_specs[voice_id] = f"{espeak_lang}+{variant_code}"
+            voice_specs[voice_id] = f"{lang_spec.espeak_lang}+{variant_code}"
             added_variant = True
 
         if not added_variant:
             voices.append(
                 {
-                    "id": id_prefix,
-                    "label": f"{label_prefix} Default (Formant)",
-                    "language": language,
-                    "description": description,
+                    "id": lang_spec.id_prefix,
+                    "label": f"{lang_spec.label_prefix} Default (Formant)",
+                    "language": lang_spec.language,
+                    "description": lang_spec.description,
                 }
             )
-            voice_specs[id_prefix] = espeak_lang
+            voice_specs[lang_spec.id_prefix] = lang_spec.espeak_lang
 
     if not voices:
         raise ValueError(
-            "eSpeak NG bundle is missing built-in US English (en_dict/en-US) and Mandarin (cmn_dict/cmn) language data"
+            "eSpeak NG bundle is missing supported built-in language data "
+            "(expected locale and *_dict files such as en_dict/en-US, cmn_dict/cmn, ja_dict/ja)"
         )
     return voices, voice_specs
 
 
 def discover_espeak_voices(model_dir: Path) -> list[dict[str, str]]:
-    """Discover built-in eSpeak NG US English and Mandarin formant voices without spawning processes."""
+    """Discover built-in eSpeak NG formant voices backed by actual locale/dict files without spawning processes."""
     voices, _ = _discover_espeak_catalog(model_dir)
     return voices
 
@@ -552,6 +539,28 @@ _MIN_AUDIBLE_PEAK_PCM = 32
 _MIN_LOW_PEAK_PCM = 64
 _MIN_LOW_PEAK_RMS_PCM = 8.0
 _OMNI_SILENT_MAX_RETRIES = 2
+_OMNI_LANG_RE = re.compile(r"[a-z]{2,8}(?:-[a-z0-9]{1,8})*")
+
+
+def _sample_supported_languages(sample: Any) -> tuple[str, ...]:
+    """Return effective supported language tags from an OmniSample (or legacy language fallback)."""
+    raw = getattr(sample, "supported_languages", ())
+    if raw:
+        return tuple(raw)
+    lang = getattr(sample, "language", "")
+    return (lang,) if isinstance(lang, str) and lang else ()
+
+
+def _omni_model_supports(language: str, supported: Any) -> bool:
+    norm = language.strip().lower().replace("_", "-")
+    if not norm:
+        return False
+    primary = norm.split("-", 1)[0]
+    if norm in supported or primary in supported:
+        return True
+    if primary == "cmn" and "zh" in supported:
+        return True
+    return False
 
 
 def _is_silent_audio_error(exc: ValueError) -> bool:
@@ -824,8 +833,10 @@ class Worker:
         self.device: str | None = None
         self.model: Any = None
         self.sample_rate: int = 0
-        self._voices: list[dict[str, str]] = []
+        self._voices: list[dict[str, Any]] = []
         self._voice_langs: dict[str, str] = {}
+        self._voice_supported_langs: dict[str, tuple[str, ...]] = {}
+        self._voice_explicit_langs: set[str] = set()
         self._kokoro_mode: str | None = None
         self._kokoro_sids: dict[str, int] = {}
         self._kokoro_pt_paths: dict[str, Path] = {}
@@ -880,7 +891,14 @@ class Worker:
 
         self.engine = engine
         self.device = device
-        return {"sample_rate": self.sample_rate, "device": self.device, "voices": list(self._voices)}
+        result: dict[str, Any] = {
+            "sample_rate": self.sample_rate,
+            "device": self.device,
+            "voices": list(self._voices),
+        }
+        if engine == "omnivoice":
+            result["supports_voices_refresh"] = True
+        return result
 
     def _load_vieneu(self, model_dir: Path, device: str) -> None:
         if device == "cuda":
@@ -1110,7 +1128,7 @@ class Worker:
             # Running official espeak-ng CLI via subprocess keeps GPL-3.0 binary out-of-process.
             # Using cwd=data_dir.parent with --path . avoids Windows ANSI argv issues on Unicode paths.
             # Probe via --voices rather than --version (espeak-ng 1.52.0 Windows CLI crashes on --version).
-            probe_lang = "en-us" if any(v["language"] == "en-US" for v in voices) else "cmn"
+            probe_lang = voice_specs[voices[0]["id"]].split("+", 1)[0]
             creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
             try:
                 probe = subprocess.run(
@@ -1234,6 +1252,12 @@ class Worker:
             self._omni_prompts.pop(oldest_id, None)
             self._omni_prompt_keys.pop(oldest_id, None)
 
+    def _voice_supports_language(self, voice_id: str, language: str) -> bool:
+        explicit = self._voice_supported_langs.get(voice_id, ())
+        if explicit:
+            return any(_language_matches(tag, language) for tag in explicit)
+        return _language_matches(self._voice_langs[voice_id], language)
+
     def _reload_omni_catalog(self) -> None:
         if self._omni_dir is None or self.model is None:
             return
@@ -1243,6 +1267,8 @@ class Worker:
         supported = self.model.supported_language_ids()
         self._voices = []
         self._voice_langs = {}
+        self._voice_supported_langs = {}
+        self._voice_explicit_langs = set()
         self._omni_refs = {}
         meta_fps: dict[Path, str] = {}
         pending_variants: list[tuple[Any, Path]] = []
@@ -1257,8 +1283,15 @@ class Worker:
 
         for sample in samples:
             lang = sample.language
-            if lang not in supported and lang.split("-", 1)[0] not in supported:
-                continue
+            sample_supported = _sample_supported_languages(sample)
+            if sample_supported:
+                effective_supported = tuple(t for t in sample_supported if _omni_model_supports(t, supported))
+                if not effective_supported:
+                    continue
+            else:
+                if not _omni_model_supports(lang, supported):
+                    continue
+                effective_supported = ()
             wav = Path(sample.preview)
             if not wav.is_file():
                 continue
@@ -1276,6 +1309,7 @@ class Worker:
                 audio_revision=str(getattr(sample, "audio_revision", "")),
                 meta_path=meta_path,
                 meta_fp=meta_fp,
+                supported_languages=effective_supported,
             )
         for sample, wav in pending_variants:
             base = next((voice for voice in self._voices if voice["id"] == sample.base_voice_id), None)
@@ -1283,8 +1317,21 @@ class Worker:
                 continue
             if sample.emotion not in ("neutral", "angry", "sad", "happy"):
                 continue
-            if not _language_matches(base["language"], sample.language):
-                continue
+            base_supported = self._voice_supported_langs.get(base["id"], ())
+            var_supported = _sample_supported_languages(sample)
+            if var_supported:
+                effective_var = tuple(t for t in var_supported if _omni_model_supports(t, supported))
+                if not effective_var:
+                    continue
+                if base_supported and not any(
+                    any(_language_matches(b, v) for b in base_supported)
+                    for v in effective_var
+                ):
+                    continue
+            else:
+                if not _language_matches(base["language"], sample.language):
+                    continue
+                effective_var = base_supported
             if any(
                 voice.get("base_voice_id") == sample.base_voice_id and voice.get("emotion") == sample.emotion
                 for voice in self._voices
@@ -1303,6 +1350,7 @@ class Worker:
                 audio_revision=str(getattr(sample, "audio_revision", "")),
                 meta_path=meta_path,
                 meta_fp=meta_fp,
+                supported_languages=effective_var,
             )
 
         for cached_id in list(self._omni_prompts):
@@ -1317,13 +1365,18 @@ class Worker:
                 self._omni_prompts.pop(cached_id, None)
                 self._omni_prompt_keys.pop(cached_id, None)
 
-    def _omni_variant_metadata(self, data: dict[str, Any], language: str) -> tuple[str, str]:
+    def _omni_variant_metadata(
+        self,
+        data: dict[str, Any],
+        language: str,
+        explicit_supported: tuple[str, ...] | None = None,
+    ) -> tuple[str, str, tuple[str, ...]]:
         base_voice_id, emotion = (data.get(key, "") for key in ("base_voice_id", "emotion"))
         if (not isinstance(base_voice_id, str) or not isinstance(emotion, str)
                 or base_voice_id != base_voice_id.strip()):
             raise ValueError("base_voice_id và emotion phải là văn bản hợp lệ.")
         if not base_voice_id and not emotion:
-            return "", ""
+            return "", "", explicit_supported if explicit_supported is not None else (language,)
         if not base_voice_id or emotion not in ("neutral", "angry", "sad", "happy"):
             raise ValueError("Chọn giọng gốc và cảm xúc neutral, angry, sad hoặc happy.")
         base = next((voice for voice in self._voices if voice["id"] == base_voice_id), None)
@@ -1331,23 +1384,49 @@ class Worker:
             raise ValueError(f"Không tìm thấy giọng gốc '{base_voice_id}'.")
         if base.get("base_voice_id"):
             raise ValueError("Không thể dùng giọng cảm xúc làm giọng gốc.")
-        if not _language_matches(base["language"], language):
+        base_supported = self._voice_supported_langs.get(base_voice_id)
+        use_explicit = False
+        if base_supported:
+            first_lang = next(iter(base_supported))
+            use_explicit = (
+                base_voice_id in self._voice_explicit_langs
+                or len(base_supported) > 1
+                or not _language_matches(first_lang, base["language"])
+            )
+        if base_supported and use_explicit:
+            if not any(_language_matches(tag, language) for tag in base_supported):
+                raise ValueError("Ngôn ngữ giọng cảm xúc phải khớp với giọng gốc.")
+        elif not _language_matches(base["language"], language):
             raise ValueError("Ngôn ngữ giọng cảm xúc phải khớp với giọng gốc.")
         existing = next((voice for voice in self._voices
                          if voice.get("base_voice_id") == base_voice_id and voice.get("emotion") == emotion), None)
         if existing is not None:
             raise ValueError(f"Giọng gốc đã có mẫu {emotion}: {existing['label']} ({existing['id']}). "
                              "Mẫu hiện có được giữ nguyên.")
-        return base_voice_id, emotion
+        effective_supported = (
+            explicit_supported if explicit_supported is not None else (base_supported or (language,))
+        )
+        return base_voice_id, emotion, effective_supported
+
+    def _omni_supported_languages(self, data: dict[str, Any]) -> tuple[str, ...] | None:
+        if "supported_languages" not in data or data["supported_languages"] is None:
+            return None
+        presets_mod = _load_omni_presets()
+        langs = tuple(presets_mod.normalize_supported_languages(data["supported_languages"]))
+        supported = self.model.supported_language_ids()
+        for lang in langs:
+            if not _omni_model_supports(lang, supported):
+                raise ValueError(f"OmniVoice không hỗ trợ mã ngôn ngữ '{lang}'.")
+        return langs
 
     def _omni_metadata(self, data: dict[str, Any]) -> tuple[str, str, str]:
         label, lang, text = (data.get(key) for key in ("label", "language", "text"))
         if not isinstance(label, str) or not 1 <= len(label.strip()) <= 80:
             raise ValueError("Tên giọng phải có từ 1 đến 80 ký tự.")
-        if not isinstance(lang, str) or not re.fullmatch(r"[a-z]{2,8}(?:-[a-z0-9]{1,8})*", lang):
+        if not isinstance(lang, str) or not _OMNI_LANG_RE.fullmatch(lang):
             raise ValueError("Mã ngôn ngữ không hợp lệ.")
         supported = self.model.supported_language_ids()
-        if lang not in supported and lang.split("-", 1)[0] not in supported:
+        if not _omni_model_supports(lang, supported):
             raise ValueError(f"OmniVoice không hỗ trợ mã ngôn ngữ '{lang}'.")
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 300:
             raise ValueError("Nội dung câu mẫu phải có từ 1 đến 300 ký tự.")
@@ -1367,11 +1446,12 @@ class Worker:
         audio_revision: str = "",
         meta_path: Path | None = None,
         meta_fp: str | None = None,
-    ) -> dict[str, str]:
+        supported_languages: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
         if not isinstance(description, str):
             raise ValueError("Mô tả giọng phải là văn bản.")
         clean_text = text.strip()
-        voice = {
+        voice: dict[str, Any] = {
             "id": voice_id,
             "label": label.strip(),
             "language": language,
@@ -1383,6 +1463,11 @@ class Worker:
         }
         if audio_revision:
             voice["audio_revision"] = audio_revision
+        if supported_languages:
+            voice["supported_languages"] = list(supported_languages)
+            self._voice_supported_langs[voice_id] = supported_languages
+        else:
+            self._voice_supported_langs.pop(voice_id, None)
         resolved_meta = meta_path if meta_path is not None else (wav.parent / "voice.json")
         resolved_fp = meta_fp if meta_fp is not None else _omni_meta_fingerprint(resolved_meta)
         self._voices.append(voice)
@@ -1391,21 +1476,32 @@ class Worker:
         return voice
 
     def _register_omni_voice(self, voice_id: str, label: str, language: str, wav: Path, text: str,
-                             description: object, base_voice_id: str = "", emotion: str = "") -> dict[str, str]:
+                             description: object, base_voice_id: str = "", emotion: str = "",
+                             *, supported_languages: tuple[str, ...] = ()) -> dict[str, Any]:
         display_label = f"{label.strip()} [{emotion}]" if emotion else label.strip()
         return self._register_omni_sample(
-            voice_id, display_label, language, wav, text, description, base_voice_id, emotion
+            voice_id, display_label, language, wav, text, description, base_voice_id, emotion,
+            supported_languages=supported_languages,
         )
 
     def _omni_language_id(self, language: str) -> str:
-        return language if language in self.model.supported_language_ids() else language.split("-", 1)[0]
+        supported = self.model.supported_language_ids()
+        if language in supported:
+            return language
+        primary = language.split("-", 1)[0]
+        if primary == "cmn" and "zh" in supported:
+            return "zh"
+        return primary
 
     def _create_omni_voice(self, request: dict[str, Any]) -> dict[str, Any]:
         root = self._omni_dir
         if self.engine != "omnivoice" or root is None:
             raise ValueError("Chọn OmniVoice trước khi thêm giọng.")
         label, language, text = self._omni_metadata(request)
-        base_voice_id, emotion = self._omni_variant_metadata(request, language)
+        explicit_supported = self._omni_supported_languages(request)
+        base_voice_id, emotion, effective_supported = self._omni_variant_metadata(
+            request, language, explicit_supported
+        )
         instruction, reference = request.get("instruct"), request.get("reference")
         if not isinstance(instruction, str) or not isinstance(reference, str) or bool(instruction.strip()) == bool(reference):
             raise ValueError("Nhập mô tả giọng hoặc chọn một tệp WAV mẫu.")
@@ -1436,18 +1532,30 @@ class Worker:
                                              instruct=instruction.strip(), postprocess_output=False, fade_duration=0)
                 _write_mono_wav(wav, audio, self.sample_rate)
             prompt = self.model.create_voice_clone_prompt(ref_audio=str(wav), ref_text=text, preprocess_prompt=False)
-            (folder / "voice.json").write_text(json.dumps({"label": label, "language": language, "text": text,
-                                                         "description": instruction.strip(),
-                                                         "base_voice_id": base_voice_id, "emotion": emotion},
-                                                        ensure_ascii=False), encoding="utf-8")
+            meta_payload: dict[str, Any] = {
+                "label": label,
+                "language": language,
+                "text": text,
+                "description": instruction.strip(),
+                "base_voice_id": base_voice_id,
+                "emotion": emotion,
+            }
+            if explicit_supported is not None:
+                meta_payload["supported_languages"] = list(explicit_supported)
+            (folder / "voice.json").write_text(json.dumps(meta_payload, ensure_ascii=False), encoding="utf-8")
             folder.rename(root / voice_id)
         wav = root / voice_id / "reference.wav"
         self._store_omni_prompt(voice_id, prompt, (str(wav), text.strip(), _omni_wav_fingerprint(wav)))
-        voice = self._register_omni_voice(voice_id, label, language, wav, text, instruction, base_voice_id, emotion)
+        if explicit_supported is not None:
+            self._voice_explicit_langs.add(voice_id)
+        voice = self._register_omni_voice(
+            voice_id, label, language, wav, text, instruction, base_voice_id, emotion,
+            supported_languages=effective_supported,
+        )
         self._omni_root_sig = _omni_root_stat_sig(root)
         return {"voice": voice, "preview": str(wav)}
 
-    def voices(self) -> list[dict[str, str]]:
+    def voices(self) -> list[dict[str, Any]]:
         if self.model is None:
             raise ValueError("No TTS model is loaded")
         if self.engine == "omnivoice" and self._omni_dir is not None:
@@ -1464,18 +1572,30 @@ class Worker:
         if not isinstance(voice_id, str) or not voice_id.strip():
             raise ValueError("voice_id must be a non-empty string")
         voice_id = voice_id.strip()
-        if voice_id not in self._voice_langs and self.engine == "omnivoice" and self._omni_dir is not None:
-            self._reload_omni_catalog()
+        if self.engine == "omnivoice" and self._omni_dir is not None:
+            reloaded = False
+            if _omni_root_stat_sig(self._omni_dir) != self._omni_root_sig:
+                self._reload_omni_catalog()
+                reloaded = True
+            if voice_id not in self._voice_langs and not reloaded:
+                self._reload_omni_catalog()
+                reloaded = True
+            ref = self._omni_refs.get(voice_id)
+            if ref is not None and not reloaded and _omni_meta_fingerprint(ref[2]) != ref[3]:
+                self._reload_omni_catalog()
         if voice_id not in self._voice_langs:
             raise ValueError(f"Unknown voice_id {voice_id!r} for loaded {self.engine} catalog")
         language = request.get("language")
         if not isinstance(language, str) or not language.strip():
             raise ValueError("language must be a non-empty string")
-        expected_lang = self._voice_langs[voice_id]
-        if not _language_matches(expected_lang, language):
+        if not self._voice_supports_language(voice_id, language):
+            expected_lang = self._voice_supported_langs.get(voice_id) or self._voice_langs[voice_id]
             raise ValueError(
                 f"Voice {voice_id!r} requires language compatible with {expected_lang!r}, got {language!r}"
             )
+        if self.engine == "omnivoice" and hasattr(self.model, "supported_language_ids"):
+            if not _omni_model_supports(language, self.model.supported_language_ids()):
+                raise ValueError(f"OmniVoice does not support requested language {language!r}")
         output_raw = request.get("output_path")
         if not isinstance(output_raw, str) or not output_raw.strip():
             raise ValueError("output_path must be a non-empty path")
@@ -1664,6 +1784,7 @@ class Worker:
             if self._espeak_mode == "cli":
                 assert self._espeak_cli is not None and self._espeak_data_parent is not None
                 creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
+                stdin_text = text if text.endswith("\n") else f"{text}\n"
                 try:
                     proc = subprocess.run(
                         [
@@ -1678,7 +1799,7 @@ class Worker:
                             "--stdin",
                         ],
                         cwd=str(self._espeak_data_parent),
-                        input=text.encode("utf-8"),
+                        input=stdin_text.encode("utf-8"),
                         capture_output=True,
                         shell=False,
                         timeout=_ESPEAK_CLI_TIMEOUT_SECONDS,

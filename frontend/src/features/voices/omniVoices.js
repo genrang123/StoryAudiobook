@@ -1,4 +1,12 @@
 import { OMNI_MAX_NEUTRAL_SAMPLES, OMNI_OPTIONAL_EMOTIONS } from "../studio/constants.js";
+import {
+  CANONICAL_EDITION_LANGUAGES,
+  formatVoiceLanguageTagBadges,
+  getEditableOmniLanguageTags,
+  normalizeCanonicalSupportedLanguages,
+  normalizeReadSupportedLanguages,
+  voiceSupportsLanguage,
+} from "../../i18n/languages.js";
 import { EMPTY_FEEDBACK, createFeedbackDescriptor } from "../settings/presentation/feedback.js";
 import {
   patchOmniAddVoiceDialogModel,
@@ -22,6 +30,7 @@ export function createOmniVoicesModule(ctx) {
     if (!id) return null;
     const label = String(raw.label || "").trim() || id;
     const language = String(raw.language || "").trim();
+    const supportedLanguages = normalizeReadSupportedLanguages(raw.supported_languages);
     const revision = raw.revision !== undefined && raw.revision !== null ? String(raw.revision) : "";
     const rawSamples = raw.samples && typeof raw.samples === "object" ? raw.samples : {};
     const toCount = (val) => {
@@ -42,6 +51,7 @@ export function createOmniVoicesModule(ctx) {
       id,
       label,
       language,
+      supportedLanguages,
       revision,
       samples,
       primaryNeutral,
@@ -146,9 +156,21 @@ export function createOmniVoicesModule(ctx) {
         const existingRow = Array.isArray(catalogEntry.voices)
           ? catalogEntry.voices.find((v) => v && v.id === detail.id)
           : null;
-        if (existingRow && (existingRow.label !== detail.label || (detail.language && existingRow.language !== detail.language))) {
+        const existingHasArr = Boolean(existingRow && Array.isArray(existingRow.supported_languages));
+        const detailHasArr = Array.isArray(detail.supportedLanguages);
+        const existingTagsSig = existingHasArr ? existingRow.supported_languages.join(",") : "";
+        const detailTagsSig = detailHasArr ? detail.supportedLanguages.join(",") : "";
+        if (
+          existingRow &&
+          (existingRow.label !== detail.label ||
+            (detail.language && existingRow.language !== detail.language) ||
+            (detailHasArr && (!existingHasArr || existingTagsSig !== detailTagsSig)))
+        ) {
           existingRow.label = detail.label;
           if (detail.language) existingRow.language = detail.language;
+          if (Array.isArray(detail.supportedLanguages)) {
+            existingRow.supported_languages = detail.supportedLanguages.slice();
+          }
           if (actions.isSettingsPageVisible() && actions.getSettingsDraftTtsEngine() === "omnivoice") {
             actions.renderSettingsVoiceLibrary();
           }
@@ -221,7 +243,12 @@ export function createOmniVoicesModule(ctx) {
     const detailEntry = getOmniVoiceDetailEntry(selectedVoice.id);
     const detail = detailEntry && detailEntry.status === "ready" ? detailEntry.detail : null;
     const displayLabel = (detail && detail.label) || selectedVoice.label || selectedVoice.id;
-    const displayLang = (detail && detail.language) || selectedVoice.language || "";
+    const tagSource = detail
+      ? { language: detail.language, supported_languages: detail.supportedLanguages }
+      : selectedVoice;
+    const langTags = formatVoiceLanguageTagBadges(tagSource, { t: core.t, locale: core.uiLocale() });
+    const displayLang = langTags.map((item) => item.label).join(", ");
+    const displayLangTitle = langTags.map((item) => `${item.label} (${item.code})`).join(", ");
 
     const mutationsBusy = Boolean(state.settingsBusy || state.omniAddVoiceBusy || state.omniDeleteVoiceBusy || actions.isOmniBatchBusy());
     const hasRevision = Boolean(detail && detail.revision);
@@ -286,7 +313,9 @@ export function createOmniVoicesModule(ctx) {
       voiceId: selectedVoice.id,
       heading: displayLabel,
       lang: displayLang,
-      langHidden: !displayLang,
+      langTags: Object.freeze(langTags),
+      langTitle: displayLangTitle,
+      langHidden: langTags.length === 0,
       canEdit,
       canDelete,
       editLabel: core.t("Sửa giọng"),
@@ -589,6 +618,10 @@ export function createOmniVoicesModule(ctx) {
     let descriptor = EMPTY_FEEDBACK;
     if (err.kind === "empty_name") {
       descriptor = createFeedbackDescriptor("", "error", { i18nKey: "Hãy nhập tên giọng đọc." });
+    } else if (err.kind === "missing_languages") {
+      descriptor = createFeedbackDescriptor("", "error", {
+        i18nKey: "Chọn ít nhất 1 ngôn ngữ hỗ trợ.",
+      });
     } else if (err.kind === "missing_neutral") {
       descriptor = createFeedbackDescriptor("", "error", {
         i18nKey: "Hãy chọn ít nhất 1 tệp âm thanh Trung tính.",
@@ -652,6 +685,55 @@ export function createOmniVoicesModule(ctx) {
     actions.syncVoiceDialogOmniRow(state.voicesData);
   }
 
+  function sameLanguageTagArrays(a, b) {
+    if (a === b) return true;
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  function setOmniAddVoiceLanguages(nextLanguages, { bumpSyncSeq = false } = {}) {
+    const canonical = normalizeCanonicalSupportedLanguages(nextLanguages) || [];
+    state.omniAddVoiceLanguages = canonical;
+    patchOmniAddVoiceDialogModel(ctx.settingsPresentation, (prev) => ({
+      supportedLanguages: Object.freeze(canonical.slice()),
+      ...(bumpSyncSeq ? { supportedLanguagesSyncSeq: prev.supportedLanguagesSyncSeq + 1 } : {}),
+    }));
+    if (
+      state.omniAddVoiceError &&
+      (state.omniAddVoiceError.kind === "missing_languages" || state.omniAddVoiceError.kind === "no_changes")
+    ) {
+      state.omniAddVoiceError = null;
+      renderOmniAddVoiceError();
+    }
+    return canonical;
+  }
+
+  function toggleOmniAddVoiceLanguage(code, checked) {
+    if (state.omniAddVoiceBusy) return;
+    const clean = String(code || "").trim().toLowerCase().replace(/_/g, "-");
+    if (!CANONICAL_EDITION_LANGUAGES.includes(clean)) return;
+    const current = new Set(normalizeCanonicalSupportedLanguages(state.omniAddVoiceLanguages) || []);
+    if (checked) {
+      current.add(clean);
+    } else {
+      current.delete(clean);
+    }
+    setOmniAddVoiceLanguages(CANONICAL_EDITION_LANGUAGES.filter((item) => current.has(item)));
+  }
+
+  function focusFirstOmniLanguageCheckbox() {
+    const doc = core.getDoc();
+    const container = els.omniAddVoiceDialog && typeof els.omniAddVoiceDialog.querySelector === "function"
+      ? els.omniAddVoiceDialog.querySelector("#omni-supported-languages input[type='checkbox']")
+      : (doc && typeof doc.querySelector === "function"
+        ? doc.querySelector("#omni-supported-languages input[type='checkbox']")
+        : null);
+    core.safeFocus(container || els.omniVoiceName);
+  }
+
   function resetOmniAddVoiceForm() {
     if (els.omniVoiceFiles) {
       for (const item of ctx.labels.OMNI_VOICE_EMOTIONS) {
@@ -659,11 +741,14 @@ export function createOmniVoicesModule(ctx) {
       }
     }
     state.omniAddVoiceMode = "create";
+    state.omniAddVoiceLanguages = [];
     state.omniAddVoiceEditTarget = null;
     state.omniAddVoiceError = null;
     patchOmniAddVoiceDialogModel(ctx.settingsPresentation, (prev) => ({
       nameInitial: "",
       nameSyncSeq: prev.nameSyncSeq + 1,
+      supportedLanguages: Object.freeze([]),
+      supportedLanguagesSyncSeq: prev.supportedLanguagesSyncSeq + 1,
       error: EMPTY_FEEDBACK,
     }));
     syncOmniDialogModePresentation();
@@ -724,6 +809,8 @@ export function createOmniVoicesModule(ctx) {
     resetOmniAddVoiceForm();
     state.omniAddVoiceMode = "edit";
     state.omniAddVoiceOrigin = { origin: "settings" };
+    const initialLanguages = getEditableOmniLanguageTags(detail);
+    state.omniAddVoiceLanguages = initialLanguages;
     state.omniAddVoiceEditTarget = {
       id: detail.id,
       detail: Object.assign({}, detail, { samples: Object.assign({}, detail.samples) }),
@@ -732,6 +819,8 @@ export function createOmniVoicesModule(ctx) {
       open: true,
       nameInitial: detail.label || "",
       nameSyncSeq: prev.nameSyncSeq + 1,
+      supportedLanguages: Object.freeze(initialLanguages.slice()),
+      supportedLanguagesSyncSeq: prev.supportedLanguagesSyncSeq + 1,
     }));
     syncOmniDialogModePresentation();
     if (detail.samples && detail.samples.neutral > 1) {
@@ -765,18 +854,28 @@ export function createOmniVoicesModule(ctx) {
     if (state.disposed) return { refreshedVoices: null, focusedVoiceSelect: false };
 
     let focusedVoiceSelect = false;
-    if (createdVoice && originCtx && matchesOriginVoiceDialog(originCtx, refreshedVoices || state.voicesData)) {
+    const baseVoices = refreshedVoices || state.voicesData || {};
+    const targetLang = actions.getEditionLanguage(state.projectDetail)
+      || (baseVoices && (baseVoices.reading_language || baseVoices.language))
+      || "";
+    const isCreatedCompatible = Boolean(
+      createdVoice &&
+      (!targetLang || voiceSupportsLanguage(createdVoice, targetLang, { engine: "omnivoice" })),
+    );
+
+    if (createdVoice && originCtx && matchesOriginVoiceDialog(originCtx, baseVoices)) {
       const createdId = createdVoice.id ? String(createdVoice.id) : "";
       const createdLabel = createdVoice.label ? String(createdVoice.label) : createdId;
-      const baseVoices = refreshedVoices || state.voicesData || {};
       const existingCatalog = Array.isArray(baseVoices.catalog_voices) ? baseVoices.catalog_voices : [];
       let effectiveVoices = baseVoices;
-      if (createdId && !existingCatalog.some((v) => v && v.id === createdId)) {
+      if (isCreatedCompatible && createdId && !existingCatalog.some((v) => v && v.id === createdId)) {
+        const createdLangs = normalizeReadSupportedLanguages(createdVoice.supported_languages);
         effectiveVoices = Object.assign({}, baseVoices, {
           catalog_voices: existingCatalog.concat([{
             id: createdId,
             label: createdLabel,
             language: createdVoice.language || "",
+            ...(createdLangs ? { supported_languages: createdLangs } : {}),
           }]),
           catalog_loaded: true,
           catalog_count: existingCatalog.length + 1,
@@ -794,11 +893,13 @@ export function createOmniVoicesModule(ctx) {
       actions.syncVoiceDialogContext(activeRole, effectiveVoices, { resetLock: false });
       actions.populateVoiceDialogSelect(
         effectiveVoices,
-        createdId || currentSelected || (activeRole ? activeRole.voice_id : ""),
+        isCreatedCompatible
+          ? (createdId || currentSelected || (activeRole ? activeRole.voice_id : ""))
+          : (currentSelected || (activeRole ? activeRole.voice_id : "")),
       );
       actions.renderVoiceDialogTtsInstall(effectiveVoices);
       actions.setVoiceDialogError("");
-      focusedVoiceSelect = true;
+      focusedVoiceSelect = isCreatedCompatible;
     } else if (els.voiceDialog && els.voiceDialog.open && state.pendingVoiceRole && refreshedVoices) {
       const roleKey = state.pendingVoiceRole.role;
       const refreshedRole = Array.isArray(refreshedVoices.roles)
@@ -810,7 +911,7 @@ export function createOmniVoicesModule(ctx) {
     }
 
     actions.refreshStatus().catch(() => {});
-    return { refreshedVoices, focusedVoiceSelect };
+    return { refreshedVoices, focusedVoiceSelect, isCreatedCompatible };
   }
 
   async function handleOmniAddVoiceSubmit(event) {
@@ -826,6 +927,16 @@ export function createOmniVoicesModule(ctx) {
       state.omniAddVoiceError = { kind: "empty_name" };
       renderOmniAddVoiceError();
       core.safeFocus(els.omniVoiceName);
+      return;
+    }
+
+    const selectedLanguages = normalizeCanonicalSupportedLanguages(state.omniAddVoiceLanguages) || [];
+    const initialEditLanguages = editMode ? getEditableOmniLanguageTags(editDetail) : [];
+    const languagesChanged = editMode ? !sameLanguageTagArrays(selectedLanguages, initialEditLanguages) : false;
+    if (selectedLanguages.length === 0 && (!editMode || languagesChanged)) {
+      state.omniAddVoiceError = { kind: "missing_languages" };
+      renderOmniAddVoiceError();
+      focusFirstOmniLanguageCheckbox();
       return;
     }
 
@@ -888,6 +999,7 @@ export function createOmniVoicesModule(ctx) {
 
     if (!editMode) {
       formData.append("name", voiceName);
+      formData.append("supported_languages", JSON.stringify(selectedLanguages));
       for (const file of neutralFiles) {
         formData.append("neutral", file);
       }
@@ -924,7 +1036,7 @@ export function createOmniVoicesModule(ctx) {
         .filter((emo) => Boolean(optionalPicked[emo]))
         .map((emo) => [emo, optionalPicked[emo]]);
 
-      if (!nameChanged && !hasNewNeutral && !primaryChanged && optionalUploadEntries.length === 0 && removedEmotions.length === 0) {
+      if (!nameChanged && !languagesChanged && !hasNewNeutral && !primaryChanged && optionalUploadEntries.length === 0 && removedEmotions.length === 0) {
         state.omniAddVoiceError = { kind: "no_changes" };
         renderOmniAddVoiceError();
         core.safeFocus(els.omniVoiceName);
@@ -933,6 +1045,7 @@ export function createOmniVoicesModule(ctx) {
 
       formData.append("revision", String(editDetail.revision || ""));
       if (nameChanged) formData.append("name", voiceName);
+      if (languagesChanged) formData.append("supported_languages", JSON.stringify(selectedLanguages));
       if (hasNewNeutral) {
         for (const file of neutralFiles) {
           formData.append("neutral", file);
@@ -981,9 +1094,19 @@ export function createOmniVoicesModule(ctx) {
         } else if (respId) {
           invalidateOmniVoiceDetail(respId);
         }
+        const editFallbackLangs = Array.isArray(editDetail && editDetail.supportedLanguages)
+          ? editDetail.supportedLanguages
+          : undefined;
         actions.upsertVoiceInCatalog(
           "omnivoice",
-          respVoice || { id: respId, label: respLabel, language: (editDetail && editDetail.language) || "" },
+          respVoice || {
+            id: respId,
+            label: respLabel,
+            language: (editDetail && editDetail.language) || "",
+            ...(languagesChanged
+              ? { supported_languages: selectedLanguages }
+              : (editFallbackLangs !== undefined ? { supported_languages: editFallbackLangs } : {})),
+          },
           respCount,
           { select: true },
         );
@@ -1005,7 +1128,12 @@ export function createOmniVoicesModule(ctx) {
         }
         actions.upsertVoiceInCatalog(
           "omnivoice",
-          respVoice || { id: respId || voiceName, label: respLabel, language: "" },
+          respVoice || {
+            id: respId || voiceName,
+            label: respLabel,
+            language: selectedLanguages[0] || "",
+            supported_languages: selectedLanguages,
+          },
           respCount,
           { select: originCtx.origin === "settings" },
         );
@@ -1018,9 +1146,15 @@ export function createOmniVoicesModule(ctx) {
           });
         }
 
-        const { focusedVoiceSelect } = await refreshActiveOmniProjectAfterMutation(
+        const effectiveCreatedVoice = respVoice || {
+          id: respId,
+          label: respLabel,
+          language: selectedLanguages[0] || "",
+          supported_languages: selectedLanguages,
+        };
+        const { focusedVoiceSelect, isCreatedCompatible } = await refreshActiveOmniProjectAfterMutation(
           originCtx,
-          respVoice || { id: respId, label: respLabel, language: "" },
+          effectiveCreatedVoice,
         );
         if (state.disposed) return;
 
@@ -1037,7 +1171,16 @@ export function createOmniVoicesModule(ctx) {
             core.safeFocus(els.voiceDialogOmniAddVoiceBtn || els.voiceDialogCancelBtn);
           }
         }
-        core.showToast(core.t("Đã thêm giọng «{label}» vào thư viện OmniVoice.", { label: respLabel }), "success");
+        if (originCtx.origin === "voice_dialog" && !isCreatedCompatible) {
+          core.showToast(
+            core.t("Đã thêm giọng «{label}» vào thư viện OmniVoice, nhưng giọng này chưa hỗ trợ ngôn ngữ hiện tại.", {
+              label: respLabel,
+            }),
+            "info",
+          );
+        } else {
+          core.showToast(core.t("Đã thêm giọng «{label}» vào thư viện OmniVoice.", { label: respLabel }), "success");
+        }
       }
     } catch (err) {
       if (state.disposed) return;
@@ -1050,6 +1193,9 @@ export function createOmniVoicesModule(ctx) {
             nameInitial: latest.label || "",
             nameSyncSeq: prev.nameSyncSeq + 1,
           }));
+        }
+        if (!languagesChanged) {
+          setOmniAddVoiceLanguages(getEditableOmniLanguageTags(latest), { bumpSyncSeq: true });
         }
         syncOmniDialogModePresentation();
         updateOmniPrimaryNeutralControls({ forceValue: "" });
@@ -1295,6 +1441,8 @@ export function createOmniVoicesModule(ctx) {
     syncOmniDialogModePresentation,
     renderOmniAddVoiceError,
     setOmniAddVoiceBusy,
+    setOmniAddVoiceLanguages,
+    toggleOmniAddVoiceLanguage,
     resetOmniAddVoiceForm,
     matchesOriginVoiceDialog,
     openOmniAddVoiceDialog,

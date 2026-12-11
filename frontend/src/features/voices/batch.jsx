@@ -3,6 +3,11 @@ import { BatchDialogView as DefaultBatchDialogView } from "./components/BatchDia
 import { BATCH_I18N_CATALOG, registerBatchI18n } from "./batchI18n.js";
 import { createBatchStore } from "./batchStore.js";
 import {
+  CANONICAL_EDITION_LANGUAGES,
+  normalizeCanonicalSupportedLanguages,
+  normalizeReadSupportedLanguages,
+} from "../../i18n/languages.js";
+import {
   createPresentationClient,
   resolveService,
   subscribeLocaleChanges,
@@ -70,6 +75,18 @@ export function createBatchFeature(services = {}) {
 
   function getI18n() {
     return resolveService(services, "i18n");
+  }
+
+  function getLocale() {
+    const i18n = getI18n();
+    if (i18n && typeof i18n.getLocale === "function") {
+      const loc = String(i18n.getLocale() || "").trim().toLowerCase();
+      if (loc) return loc;
+    }
+    if (i18n && typeof i18n.locale === "string" && i18n.locale.trim()) {
+      return i18n.locale.trim().toLowerCase();
+    }
+    return "vi";
   }
 
   function getBatchDialogViewComponent() {
@@ -220,6 +237,34 @@ export function createBatchFeature(services = {}) {
     });
   }
 
+  function handleToggleRowLanguage(rowId, langCode, checked) {
+    if (store.getSnapshot().busy) return;
+    const clean = String(langCode || "").trim().toLowerCase().replace(/_/g, "-");
+    if (!CANONICAL_EDITION_LANGUAGES.includes(clean)) return;
+    updateStoreSync((prev) => {
+      let touched = false;
+      const nextRows = prev.rows.map((r) => {
+        if (r.id !== rowId || r.saveState === "saved") return r;
+        touched = true;
+        const current = new Set(normalizeCanonicalSupportedLanguages(r.supportedLanguages) || []);
+        if (checked) {
+          current.add(clean);
+        } else {
+          current.delete(clean);
+        }
+        const nextLangs = CANONICAL_EDITION_LANGUAGES.filter((code) => current.has(code));
+        const resetFailed = r.saveState === "failed" || r.saveState === "uncertain";
+        return Object.assign({}, r, {
+          supportedLanguages: nextLangs,
+          serverError: resetFailed ? "" : r.serverError,
+          saveState: resetFailed ? "pending" : r.saveState,
+        });
+      });
+      if (!touched) return null;
+      return { rows: revalidateCurrentRows(nextRows) };
+    });
+  }
+
   function handleRemoveRow(rowId) {
     if (store.getSnapshot().busy) return;
     let remainingCount = 0;
@@ -305,8 +350,10 @@ export function createBatchFeature(services = {}) {
         )),
       }));
 
+      const rowLanguages = normalizeCanonicalSupportedLanguages(liveRow.supportedLanguages) || [];
       const formData = new FormData();
       formData.append("name", cleanName);
+      formData.append("supported_languages", JSON.stringify(rowLanguages));
       for (const item of liveRow.neutral) {
         formData.append("neutral", item.file, item.baseName);
       }
@@ -327,9 +374,15 @@ export function createBatchFeature(services = {}) {
         const respId = (respVoice && respVoice.id ? String(respVoice.id) : "") || cleanName;
         const respLabel = (respVoice && respVoice.label ? String(respVoice.label) : "") || cleanName;
         const respLang = (respVoice && respVoice.language ? String(respVoice.language) : "") || "";
+        const respLangs = normalizeReadSupportedLanguages(respVoice && respVoice.supported_languages) || rowLanguages;
         const respCount = resp && Number.isInteger(resp.count) ? resp.count : null;
 
-        const savedVoice = { id: respId, label: respLabel, language: respLang };
+        const savedVoice = {
+          id: respId,
+          label: respLabel,
+          language: respLang,
+          supported_languages: respLangs,
+        };
         createdVoices.push(savedVoice);
         updateRowById(liveRow.id, () => ({
           saveState: "saved",
@@ -607,11 +660,14 @@ export function createBatchFeature(services = {}) {
         progress={buildProgressViewModel(snap.busy, snap.progress, t)}
         banner={buildBannerViewModel(snap.banner, t)}
         footer={buildFooterViewModel(counts, snap.busy, t)}
+        t={t}
+        locale={getLocale()}
         onFilesPicked={handleFilesPicked}
         onDirPicked={handleDirPicked}
         onClearList={handleClearList}
         onToggleIncluded={handleToggleIncluded}
         onRenameRow={handleRenameRow}
+        onToggleRowLanguage={handleToggleRowLanguage}
         onRemoveRow={handleRemoveRow}
         onSubmit={handleBatchSubmit}
         onCancel={handleCancelClick}

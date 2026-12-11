@@ -9,16 +9,17 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import signal
 import subprocess
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, cast
 
 from ..errors import PausedError
 from ..json_types import is_dict, is_list
-from . import omni_presets, supertonic_spec, tts_worker
+from . import espeak_japanese, omni_presets, supertonic_spec, tts_worker
 
 _ENGINES = ("vieneu", "kokoro", "omnivoice", "espeak", "supertonic")
 _DEVICES = ("cpu", "cuda")
@@ -26,6 +27,37 @@ _OMNI_MAX_BATCH_CLIPS = 8
 _SMALL_FILE_LIMIT = 1_048_576
 _SAMPLE_WINDOW = 65_536
 _IGNORED_DIRS = {"__pycache__", ".git"}
+_LANG_TAG_RE = re.compile(r"[a-z]{2,8}(?:-[a-z0-9]{1,8})*")
+
+
+def _parse_cached_supported_languages(raw: object) -> tuple[str, ...]:
+    """Validate and deduplicate explicit BCP-47-like tags in worker or cache metadata."""
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("supported_languages must be a list or tuple of language codes")
+    items = cast(Sequence[object], raw)
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for entry in items:
+        if not isinstance(entry, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in entry):
+            raise ValueError("Each supported_languages entry must be a valid language string")
+        norm = entry.strip().replace("_", "-").lower()
+        if not norm or not _LANG_TAG_RE.fullmatch(norm):
+            raise ValueError(f"Invalid language code in supported_languages: {entry!r}")
+        if norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    if not cleaned:
+        raise ValueError("supported_languages must be a non-empty list of language codes")
+    return tuple(cleaned)
+
+
+def _sample_supported_languages(sample: Any) -> tuple[str, ...]:
+    """Return effective supported language tags from an OmniSample (or legacy language fallback)."""
+    raw = getattr(sample, "supported_languages", ())
+    if raw:
+        return tuple(raw)
+    lang = getattr(sample, "language", "")
+    return (lang,) if isinstance(lang, str) and lang else ()
 
 
 def _normalize_lang_parts(tag: str) -> list[str]:
@@ -108,6 +140,15 @@ class Voice:
     base_voice_id: str = ""
     emotion: str = ""
     audio_revision: str = ""
+    supported_languages: tuple[str, ...] = ()
+
+    def supports_language(self, language: str) -> bool:
+        """Return True when this voice is eligible for *language*."""
+        if not language or not language.strip():
+            return False
+        if self.supported_languages:
+            return any(_language_matches(tag, language) for tag in self.supported_languages)
+        return _language_matches(self.language, language)
 
 
 def is_base_voice(voice: Voice) -> bool:
@@ -199,6 +240,13 @@ def parse_voice_metadata(item: Any) -> Voice:
             or audio_revision != audio_revision.strip()
             or len(audio_revision) > 64):
         raise RuntimeError("TTS worker returned malformed voice revision metadata")
+    if "supported_languages" in item:
+        try:
+            supported_languages = _parse_cached_supported_languages(item["supported_languages"])
+        except ValueError as exc:
+            raise RuntimeError("TTS worker returned malformed voice language metadata") from exc
+    else:
+        supported_languages = ()
     return Voice(
         id=vid.strip(),
         label=label.strip(),
@@ -209,6 +257,7 @@ def parse_voice_metadata(item: Any) -> Voice:
         base_voice_id=base_voice_id,
         emotion=emotion,
         audio_revision=audio_revision,
+        supported_languages=supported_languages,
     )
 
 
@@ -235,6 +284,7 @@ class TtsSession:
         self._threads: list[threading.Thread] = []
         self._voices: list[Voice] = []
         self._voice_map: dict[str, Voice] = {}
+        self._supports_voices_refresh: bool = False
 
         if self._is_paused(None):
             raise PausedError("Đã tạm dừng bộ đọc cục bộ.")
@@ -283,6 +333,9 @@ class TtsSession:
             parsed = [self._parse_voice(item) for item in raw_voices]
             self._voices = parsed
             self._voice_map = {voice.id: voice for voice in parsed}
+            self._supports_voices_refresh = bool(
+                is_dict(loaded) and loaded.get("supports_voices_refresh") is True
+            )
         except BaseException:
             self._terminate_process()
             raise
@@ -403,19 +456,35 @@ class TtsSession:
             raise error
         return response.get("result")
 
+    def _refresh_omni_voices(self) -> None:
+        raw_voices = self._request("voices")
+        if not is_list(raw_voices):
+            raise RuntimeError("TTS worker returned an empty or invalid voice catalog")
+        parsed = [self._parse_voice(item) for item in raw_voices]
+        self._voices = parsed
+        self._voice_map = {voice.id: voice for voice in parsed}
+
     def voices(self, language: str | None = None) -> list[Voice]:
         if self._process is None or self._process.poll() is not None:
             raise RuntimeError("TTS session is closed")
+        if self.config.engine == "omnivoice" and getattr(self, "_supports_voices_refresh", False):
+            self._refresh_omni_voices()
         if language is not None:
-            return [voice for voice in self._voices if _language_matches(voice.language, language)]
+            return [voice for voice in self._voices if voice.supports_language(language)]
         return list(self._voices)
 
     def create_voice(self, label: str, language: str, text: str, *, instruct: str = "",
-                     reference: str = "", base_voice_id: str = "", emotion: str = "") -> tuple[Voice, Path]:
-        variant = ({"base_voice_id": base_voice_id, "emotion": emotion}
-                   if base_voice_id != "" or emotion != "" else {})
+                     reference: str = "", base_voice_id: str = "", emotion: str = "",
+                     supported_languages: Sequence[str] | None = None) -> tuple[Voice, Path]:
+        extra: dict[str, Any] = (
+            {"base_voice_id": base_voice_id, "emotion": emotion}
+            if base_voice_id != "" or emotion != ""
+            else {}
+        )
+        if supported_languages is not None:
+            extra["supported_languages"] = list(omni_presets.normalize_supported_languages(supported_languages))
         result = self._request("create_voice", label=label, language=language, text=text,
-                               instruct=instruct, reference=reference, **variant)
+                               instruct=instruct, reference=reference, **extra)
         voice = self._parse_voice(result["voice"])
         preview = Path(result["preview"])
         if not preview.is_file():
@@ -424,22 +493,39 @@ class TtsSession:
         self._voice_map[voice.id] = voice
         return voice, preview
 
-    def _speech_request(self, text: object, voice_id: object, language: object, output: Path) -> dict[str, str]:
+    def _speech_request(
+        self,
+        text: object,
+        voice_id: object,
+        language: object,
+        output: Path,
+        *,
+        _refreshed: bool = False,
+    ) -> dict[str, str]:
         if self._process is None or self._process.poll() is not None:
             raise RuntimeError("TTS session is closed")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text must be a non-empty string")
         if not isinstance(voice_id, str) or not voice_id.strip():
             raise ValueError("voice_id must be a non-empty string")
-        clean_id = voice_id.strip()
-        voice = self._voice_map.get(clean_id)
-        if voice is None:
-            raise ValueError(f"Unknown voice_id {clean_id!r} for loaded {self.config.engine} model")
         if not isinstance(language, str) or not language.strip():
             raise ValueError("language must be a non-empty string")
-        if not _language_matches(voice.language, language):
+        clean_id = voice_id.strip()
+        voice = self._voice_map.get(clean_id)
+        if (
+            self.config.engine == "omnivoice"
+            and getattr(self, "_supports_voices_refresh", False)
+            and not _refreshed
+            and (voice is None or not voice.supports_language(language))
+        ):
+            self._refresh_omni_voices()
+            voice = self._voice_map.get(clean_id)
+        if voice is None:
+            raise ValueError(f"Unknown voice_id {clean_id!r} for loaded {self.config.engine} model")
+        if not voice.supports_language(language):
+            supported_desc = voice.supported_languages or voice.language
             raise ValueError(
-                f"Voice {clean_id!r} supports {voice.language!r}, incompatible with {language!r}"
+                f"Voice {clean_id!r} supports {supported_desc!r}, incompatible with {language!r}"
             )
         if not output:
             raise ValueError("output must be a valid WAV path")
@@ -447,7 +533,12 @@ class TtsSession:
         if output_path.exists() and output_path.is_dir():
             raise ValueError(f"output must not be a directory: {output_path}")
 
-        return dict(text=text, voice_id=clean_id, language=language.strip(), output_path=str(output_path))
+        clean_language = language.strip()
+        prepared_text = text
+        if self.config.engine == "espeak" and voice.supports_language("ja"):
+            prepared_text = espeak_japanese.prepare_espeak_japanese_text(text)
+
+        return dict(text=prepared_text, voice_id=clean_id, language=clean_language, output_path=str(output_path))
 
     def synthesize(
         self,
@@ -475,7 +566,15 @@ class TtsSession:
     ) -> None:
         if self.config.engine != 'omnivoice' or not 1 <= len(clips) <= _OMNI_MAX_BATCH_CLIPS:
             raise ValueError('OmniVoice batch must contain 1 to 8 clips')
-        requests = [self._speech_request(*clip) for clip in clips]
+        refreshed = False
+        if getattr(self, "_supports_voices_refresh", False):
+            for _, vid, lang, _ in clips:
+                cached_voice = self._voice_map.get(vid.strip()) if vid else None
+                if cached_voice is None or not cached_voice.supports_language(lang):
+                    self._refresh_omni_voices()
+                    refreshed = True
+                    break
+        requests = [self._speech_request(*clip, _refreshed=refreshed) for clip in clips]
         if len({item['output_path'] for item in requests}) != len(requests):
             raise ValueError('Batch output paths must be distinct')
         if pause is not None:
@@ -688,7 +787,7 @@ def list_vieneu_voices(
             )
         )
     if language is not None:
-        return [voice for voice in voices if _language_matches(voice.language, language)]
+        return [voice for voice in voices if voice.supports_language(language)]
     return voices
 
 
@@ -710,7 +809,7 @@ def list_kokoro_voices(model: Path | None, language: str | None = None) -> list[
         except (RuntimeError, ValueError):
             return None
     if language is not None:
-        return [voice for voice in parsed if _language_matches(voice.language, language)]
+        return [voice for voice in parsed if voice.supports_language(language)]
     return parsed
 
 
@@ -718,27 +817,38 @@ def list_omnivoice_voices(voice_dir: Path | None, language: str | None = None) -
     """Read saved OmniVoice base voices and emotion samples from disk without loading the model."""
     resolved = voice_dir.expanduser().resolve() if voice_dir is not None else None
     samples = omni_presets.read_omni_samples(resolved)
-    registered = [
-        Voice(
-            id=sample.id,
-            label=sample.label,
-            language=sample.language,
-            description=sample.description,
-            sample_text=sample.sample_text,
-            preview=sample.preview,
-            base_voice_id=sample.base_voice_id,
-            emotion=sample.emotion,
-            audio_revision=sample.audio_revision,
+    base_supported: dict[str, tuple[str, ...]] = {}
+    for sample in samples:
+        if not sample.base_voice_id and not sample.emotion:
+            sup = _sample_supported_languages(sample)
+            if sup:
+                base_supported[sample.id] = sup
+    registered: list[Voice] = []
+    for sample in samples:
+        sup = _sample_supported_languages(sample)
+        if not sup and sample.base_voice_id:
+            sup = base_supported.get(sample.base_voice_id, ())
+        registered.append(
+            Voice(
+                id=sample.id,
+                label=sample.label,
+                language=sample.language,
+                description=sample.description,
+                sample_text=sample.sample_text,
+                preview=sample.preview,
+                base_voice_id=sample.base_voice_id,
+                emotion=sample.emotion,
+                audio_revision=sample.audio_revision,
+                supported_languages=sup,
+            )
         )
-        for sample in samples
-    ]
     if language is not None:
-        return [voice for voice in registered if _language_matches(voice.language, language)]
+        return [voice for voice in registered if voice.supports_language(language)]
     return registered
 
 
 def list_espeak_voices(model: Path | None, language: str | None = None) -> list[Voice] | None:
-    """Discover built-in eSpeak NG US English and Mandarin formant voices without spawning a worker."""
+    """Discover built-in eSpeak NG formant voices backed by actual locale/dict files without spawning a worker."""
     if model is None:
         return None
     try:
@@ -755,7 +865,7 @@ def list_espeak_voices(model: Path | None, language: str | None = None) -> list[
         except (RuntimeError, ValueError):
             return None
     if language is not None:
-        return [voice for voice in parsed if _language_matches(voice.language, language)]
+        return [voice for voice in parsed if voice.supports_language(language)]
     return parsed
 
 
@@ -777,7 +887,7 @@ def list_supertonic_voices(model: Path | None, language: str | None = None) -> l
         except (RuntimeError, ValueError):
             return None
     if language is not None:
-        return [voice for voice in parsed if _language_matches(voice.language, language)]
+        return [voice for voice in parsed if voice.supports_language(language)]
     return parsed
 
 
@@ -867,9 +977,10 @@ def _omni_voice_dir_digest(voice_dir: Path | None) -> str:
         except (OSError, ValueError):
             resolved_preview = preview
             rel_preview = str(preview)
+        sup_langs = ",".join(_sample_supported_languages(sample))
         hasher.update(
             (
-                f"sample\0{sample.id}\0{sample.label}\0{sample.language}\0"
+                f"sample\0{sample.id}\0{sample.label}\0{sample.language}\0{sup_langs}\0"
                 f"{sample.description}\0{sample.sample_text}\0"
                 f"{sample.base_voice_id}\0{sample.emotion}\0{sample.audio_revision}\0{rel_preview}\0"
             ).encode("utf-8")
@@ -894,8 +1005,8 @@ def catalog_cache_key(config: TtsConfig) -> str:
     return identity
 
 
-def _serialize_voice(voice: Voice) -> dict[str, str]:
-    payload = {
+def _serialize_voice(voice: Voice) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "id": voice.id,
         "label": voice.label,
         "language": voice.language,
@@ -907,6 +1018,8 @@ def _serialize_voice(voice: Voice) -> dict[str, str]:
     }
     if voice.audio_revision:
         payload["audio_revision"] = voice.audio_revision
+    if voice.supported_languages:
+        payload["supported_languages"] = list(voice.supported_languages)
     return payload
 
 
@@ -970,7 +1083,7 @@ def load_cached_voices(
             return None
         if config.engine == "omnivoice" and voice.preview is not None and not voice.preview.is_file():
             return None
-        if language is not None and not _language_matches(voice.language, language):
+        if language is not None and not voice.supports_language(language):
             continue
         if voice.id in seen_ids:
             continue
@@ -994,7 +1107,7 @@ def save_cached_voices(
         key = catalog_cache_key(config)
     except (OSError, ValueError):
         return
-    serialized = [_serialize_voice(voice) for voice in voices if _language_matches(voice.language, language)]
+    serialized = [_serialize_voice(voice) for voice in voices if voice.supports_language(language)]
     with _CACHE_LOCK:
         entries = _read_cache_entries(cache_path)
         bucket = dict(entries.pop(key, {}))

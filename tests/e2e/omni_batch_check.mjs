@@ -183,6 +183,29 @@ async function attachBatchDirectorySpec(session, fileSpecs) {
   })(${JSON.stringify(encoded)})`);
 }
 
+async function selectBatchLanguages(session, byName = {}) {
+  const rows = await readReviewRows(session);
+  for (const row of rows) {
+    if (row.saveState === "saved") continue;
+    const languages = byName[row.name] || ["vi"];
+    await session.evalJs(`((rowId, languages) => {
+      const selector = '[data-row-id="' + rowId + '"] [data-omni-batch-languages] input[type="checkbox"]';
+      const values = Array.from(document.querySelectorAll(selector)).map((el) => el.value);
+      if (values.length !== 14) throw new Error("Each batch voice must offer all 14 language tags");
+      for (const value of values) {
+        const input = Array.from(document.querySelectorAll(selector)).find((el) => el.value === value);
+        if (input.checked !== languages.includes(value)) input.click();
+      }
+    })(${JSON.stringify(row.rowId)}, ${JSON.stringify(languages)})`);
+  }
+}
+
+function assertLanguagePart(formFields, languages) {
+  const parts = formFields.filter((field) => field.startsWith("supported_languages="));
+  assert.equal(parts.length, 1, "Each speaker must send one JSON array language part");
+  assert.deepEqual(JSON.parse(parts[0].slice("supported_languages=".length)), languages);
+}
+
 async function pressEscape(session) {
   await session.send("Input.dispatchKeyEvent", {
     type: "keyDown",
@@ -256,6 +279,7 @@ async function readReviewRows(session) {
     checked: Boolean(li.querySelector(".omni-batch-row-checkbox")?.checked),
     name: li.querySelector(".omni-batch-row-name")?.value || "",
     nameDisabled: Boolean(li.querySelector(".omni-batch-row-name")?.disabled),
+    languages: Array.from(li.querySelectorAll('[data-omni-batch-languages] input:checked')).map((el) => el.value),
     badge: li.querySelector(".omni-batch-status-badge")?.textContent?.trim() || "",
     source: li.querySelector(".omni-batch-row-source")?.textContent?.trim() || "",
     emotions: Array.from(li.querySelectorAll(".omni-batch-emo-chip")).map((c) => c.textContent.trim()),
@@ -333,7 +357,14 @@ async function run() {
         label: "4 flat rows populate review list",
       });
 
+      // Without tags even a valid file/name remains ineligible and cannot write.
+      await selectBatchLanguages(session, { Cuong: [] });
       let rows = await readReviewRows(session);
+      assert.equal(rows.find((r) => r.name === "Cuong")?.eligible, false);
+      assert.equal(await session.evalJs(`document.getElementById("omni-batch-submit-btn").disabled`), true);
+      assert.equal((await readFetchSpy(session)).filter((f) => f.method === "POST").length, 0);
+      await selectBatchLanguages(session, { Cuong: ["vi", "en"] });
+      rows = await readReviewRows(session);
       assert.equal(rows.length, 4);
       const anRows = rows.filter((r) => r.name === "An");
       assert.equal(anRows.length, 2, "Expected 2 rows named An");
@@ -378,6 +409,7 @@ async function run() {
       const enRows = await readReviewRows(session);
       assert.equal(enRows.length, 4, "Locale switch must preserve all 4 rows and their files");
       assert.ok(enRows.some((r) => r.name === "An Hai" && r.badge === "Ready"), "Edited name must survive locale switch");
+      assert.deepEqual(enRows.find((r) => r.name === "Cuong")?.languages, ["vi", "en"], "Per-voice tags must survive locale switch");
       assert.ok(enRows.some((r) => r.source.includes("BadFormat.txt") && r.badge === "Needs attention"), "Error row must localize to EN");
 
       // Switch back to VI and cancel with Escape -> 0 POSTs written before confirm!
@@ -425,6 +457,8 @@ async function run() {
         timeoutMs: 4000,
         label: "3 flat rows loaded for partial error test",
       });
+
+      await selectBatchLanguages(session);
 
       // Inject 1-time network drop on "Quang" so Mai=201, LoiNgan=400 (real server), Quang=uncertain
       await session.evalJs(`window.__omniBatchFaultOnce["Quang"] = "network_uncertain"; true`);
@@ -492,6 +526,7 @@ async function run() {
         timeoutMs: 4000,
         label: "Further files appended after partial",
       });
+      await selectBatchLanguages(session);
       await session.evalJs(`window.__omniBatchFaultOnce["Duong"] = "network_after_write"; true`);
       await session.evalJs(`document.getElementById("omni-batch-submit-btn").click()`);
       await session.waitFor(
@@ -535,6 +570,8 @@ async function run() {
         timeoutMs: 5000,
         label: "4 grouped speaker folders parsed into review list",
       });
+
+      await selectBatchLanguages(session, { "Minh Anh": ["vi", "en", "ja"], "Quốc Bảo": ["fr"] });
 
       // Zero POSTs before confirm
       fetchLog = await readFetchSpy(session);
@@ -597,7 +634,7 @@ async function run() {
       const minhPost = dirPosts.find((p) => p.voiceName === "Minh Anh");
       const quocPost = dirPosts.find((p) => p.voiceName === "Quốc Bảo");
       assert.deepEqual(
-        minhPost.formFields,
+        minhPost.formFields.filter((field) => !field.startsWith("supported_languages=")),
         [
           "name=Minh Anh",
           "neutral:file:neutral.wav",
@@ -610,7 +647,7 @@ async function run() {
         `Minh Anh multipart order/filenames must be deterministic & path-free: ${JSON.stringify(minhPost.formFields)}`,
       );
       assert.deepEqual(
-        quocPost.formFields,
+        quocPost.formFields.filter((field) => !field.startsWith("supported_languages=")),
         [
           "name=Quốc Bảo",
           "neutral:file:Trung tính.wav",
@@ -620,6 +657,8 @@ async function run() {
         ],
         `Quốc Bảo localized multipart fields mismatch: ${JSON.stringify(quocPost.formFields)}`,
       );
+      assertLanguagePart(minhPost.formFields, ["vi", "en", "ja"]);
+      assertLanguagePart(quocPost.formFields, ["fr"]);
       assertNoForbiddenTraffic(fetchLog, "settings-batch-all");
 
       // Reopen persistence check: full page reload -> Settings -> OmniVoice still has 6 voices & exact details!
@@ -632,8 +671,34 @@ async function run() {
         label: "All 6 batch voices persist after reload",
       });
 
+      const persistedTags = await session.evalJs(`(async () => {
+        const { voices } = await (await fetch("/api/tts/omnivoice/voices")).json();
+        return Object.fromEntries(voices.map((v) => [v.label, v.supported_languages]));
+      })()`);
+      assert.deepEqual(persistedTags["Minh Anh"], ["vi", "en", "ja"]);
+      assert.deepEqual(persistedTags["Quốc Bảo"], ["fr"]);
+      const filteredNames = await session.evalJs(`(async () => {
+        const results = {};
+        for (const language of ["vi", "en", "ja", "fr", "de"]) {
+          const response = await fetch("/api/tts/omnivoice/voices?language=" + language);
+          if (!response.ok) throw new Error("Target-language catalog failed: " + response.status);
+          results[language] = (await response.json()).voices.map((v) => v.label).sort();
+        }
+        return results;
+      })()`);
+      assert.deepEqual(filteredNames.vi, ["Chi", "Duong", "Mai", "Minh Anh", "Quang"]);
+      assert.deepEqual(filteredNames.en, ["Minh Anh"]);
+      assert.deepEqual(filteredNames.ja, ["Minh Anh"]);
+      assert.deepEqual(filteredNames.fr, ["Quốc Bảo"]);
+      assert.deepEqual(filteredNames.de, []);
       const persistedNames = await session.evalJs(`Array.from(document.querySelectorAll("#settings-voice-library-list .settings-voice-item-name")).map((el) => el.textContent.trim()).sort()`);
       assert.deepEqual(persistedNames, ["Chi", "Duong", "Mai", "Minh Anh", "Quang", "Quốc Bảo"]);
+      const displayedTags = await session.evalJs(`Object.fromEntries(Array.from(document.querySelectorAll('#settings-voice-library-list .settings-voice-item')).map((el) => [
+        el.querySelector('.settings-voice-item-name').textContent.trim(),
+        Array.from(el.querySelectorAll('[data-lang]')).map((tag) => tag.dataset.lang),
+      ]))`);
+      assert.deepEqual(displayedTags["Minh Anh"], ["vi", "en", "ja"]);
+      assert.deepEqual(displayedTags["Quốc Bảo"], ["fr"]);
 
       // Click Minh Anh in library list and verify detail shows neutral: 3, happy: 1, sad: 1, angry: 1
       await session.evalJs(`(() => {
@@ -645,6 +710,7 @@ async function run() {
         `document.querySelector('#settings-omni-detail-samples [data-emotion="neutral"]')?.dataset.count === "3"`,
         { timeoutMs: 8000, label: "Minh Anh detail shows 3 neutral clips after reload" },
       );
+      assert.deepEqual(await session.evalJs(`Array.from(document.querySelectorAll('#settings-omni-detail-lang [data-lang]')).map((el) => el.dataset.lang)`), ["vi", "en", "ja"]);
 
       // =====================================================================
       // PART 4: Single-Add switch entry point (from Voice Assignment Dialog),
@@ -685,6 +751,7 @@ async function run() {
         timeoutMs: 4000,
         label: "2 flat voices queued from Voice dialog switch",
       });
+      await selectBatchLanguages(session, { Ha: ["vi", "en"] });
       await session.evalJs(`document.getElementById("omni-batch-submit-btn").click()`);
       await session.waitFor(
         `document.getElementById("omni-batch-voice-form").getAttribute("aria-busy") === "false" && document.getElementById("omni-batch-submit-btn").textContent.trim() === "Xong"`,

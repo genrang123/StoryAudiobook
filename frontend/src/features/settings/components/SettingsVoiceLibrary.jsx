@@ -26,9 +26,27 @@ export function SettingsVoiceCatalogList({
             }}
           >
             <span className="settings-voice-item-name">{voice.label || voice.id}</span>
-            {voice.language ? (
+            {Array.isArray(voice.languageTags) && voice.languageTags.length > 0 ? (
               <span className="settings-voice-item-meta">
-                <span className="settings-voice-item-lang">{voice.language}</span>
+                {voice.languageTags.map((tag) => (
+                  <span
+                    key={tag.code}
+                    className="settings-voice-item-lang"
+                    data-lang={tag.code}
+                    title={tag.label || undefined}
+                  >
+                    {tag.code}
+                  </span>
+                ))}
+              </span>
+            ) : voice.language ? (
+              <span className="settings-voice-item-meta">
+                <span
+                  className="settings-voice-item-lang"
+                  title={voice.languageLabel || undefined}
+                >
+                  {voice.language}
+                </span>
               </span>
             ) : null}
           </button>

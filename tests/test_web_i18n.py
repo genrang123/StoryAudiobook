@@ -1009,7 +1009,7 @@ def test_legacy_non_vi_target_blocked_and_technical_diagnostics_preserved(tmp_pa
     # Set legacy unsupported target language to verify pipeline contract rejects unsupported editions
     proj = Project(lib_dir / project_id, create=False)
     try:
-        proj.set_setting("target_language", "ja")
+        proj.set_setting("target_language", "sv")
     finally:
         proj.close()
 
@@ -1051,10 +1051,11 @@ def test_legacy_non_vi_target_blocked_and_technical_diagnostics_preserved(tmp_pa
         assert st == 200
         assert hdr["content-language"] == "en"
         assert detail["supports_pipeline"] is False
-        assert detail["target_language"] == "ja"
-        assert detail["target_language_label"] == "Japanese"
+        assert detail["target_language"] == "sv"
+        assert detail["target_language_label"] == "Swedish"
         assert detail["phases"][0]["blockers"][0]["code"] == "unsupported_language"
-        assert "Vietnamese (vi)" in detail["phases"][0]["blockers"][0]["message"]
+        assert "'sv'" in detail["phases"][0]["blockers"][0]["message"]
+        assert "not supported by Web Studio yet" in detail["phases"][0]["blockers"][0]["message"]
 
         st_run, _, run_err = _http_json(
             server,
@@ -1066,7 +1067,8 @@ def test_legacy_non_vi_target_blocked_and_technical_diagnostics_preserved(tmp_pa
         )
         assert st_run == 400
         assert run_err["code"] == "unsupported_language"
-        assert "Vietnamese (vi)" in run_err["error"]
+        assert "'sv'" in run_err["error"]
+        assert "not supported by Web Studio yet" in run_err["error"]
 
         # 2) AI probe preserves technical upstream error verbatim inside English context
         st_ai, hdr_ai, ai_err = _http_json(
@@ -1136,3 +1138,61 @@ def test_legacy_non_vi_target_blocked_and_technical_diagnostics_preserved(tmp_pa
         assert len(opened_paths) == 2
     finally:
         _stop_server(server, thread)
+
+
+def test_all_14_canonical_edition_labels_and_native_preview_samples() -> None:
+    """All 14 canonical editions have friendly VI/EN labels and distinct native-language preview samples."""
+    from story_audiobook.projects.editions import CANONICAL_EDITION_LANGUAGES
+    from story_audiobook.web.i18n import language_label
+    from story_audiobook.web.studio import (
+        _PREVIEW_SAMPLE_TEXT_BY_LANG,  # pyright: ignore[reportPrivateUsage]
+        _preview_sample_text_for_language,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    expected_order = (
+        "vi",
+        "en",
+        "zh",
+        "ja",
+        "ko",
+        "fr",
+        "de",
+        "es",
+        "it",
+        "pt",
+        "ru",
+        "hi",
+        "th",
+        "id",
+    )
+    assert CANONICAL_EDITION_LANGUAGES == expected_order
+
+    en_sample = _preview_sample_text_for_language("en")
+    seen_samples: set[str] = set()
+    for code in expected_order:
+        vi_lbl = language_label(code, locale="vi")
+        en_lbl = language_label(code, locale="en")
+        assert vi_lbl and vi_lbl != code
+        assert en_lbl and en_lbl != code
+        assert code in _PREVIEW_SAMPLE_TEXT_BY_LANG
+        sample = _preview_sample_text_for_language(code)
+        assert sample.strip()
+        if code != "en":
+            assert sample != en_sample
+        seen_samples.add(sample)
+    assert len(seen_samples) == len(expected_order)
+
+    # Alias and BCP-47 variant normalization for both labels and preview samples
+    assert language_label("pt-BR", locale="vi") == "Tiếng Bồ Đào Nha"
+    assert language_label("pt_BR", locale="en") == "Portuguese"
+    assert language_label("cmn", locale="en") == "Chinese"
+    assert _preview_sample_text_for_language("cmn") == _preview_sample_text_for_language("zh")
+    assert _preview_sample_text_for_language("ja-JP") == _preview_sample_text_for_language("ja")
+    assert _preview_sample_text_for_language("ko-KR") == _preview_sample_text_for_language("ko")
+
+    # Generic source languages beyond the 14 canonical outputs get friendly labels or safe passthrough
+    assert language_label("ar", locale="vi") == "Tiếng Ả Rập"
+    assert language_label("ar", locale="en") == "Arabic"
+    assert language_label("uk", locale="en") == "Ukrainian"
+    assert language_label("pl", locale="en") == "Polish"
+    assert language_label("fi", locale="en") == "fi"

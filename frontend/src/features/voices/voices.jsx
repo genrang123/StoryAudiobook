@@ -13,6 +13,7 @@ import {
   resolveEffectiveSingleVoiceId,
   resolveRoleLabel as resolveRoleLabelPure,
   resolveService,
+  resolveSingleVoiceCandidates,
   voicesMatchesDetail,
 } from "./voicesModel.js";
 import { createVoicesStore } from "./voicesStore.js";
@@ -349,7 +350,8 @@ export function createVoicesFeature(services = {}) {
       expected_run_number: detail.active_run_number || 1,
       volume_id: detail.selected_volume_id === undefined ? null : detail.selected_volume_id,
     };
-    const edLang = getEditionLanguage(detail);
+    const edLang = getEditionLanguage(detail)
+      || (voices && typeof voices.language === "string" ? voices.language.trim().toLowerCase() : "");
     if (edLang) {
       body.language = edLang;
     }
@@ -515,6 +517,14 @@ export function createVoicesFeature(services = {}) {
     const voices = snap.voices;
     const apiRequest = runtime.callbacks.apiRequest;
     if (runtime.disposed || !snap.active || !detail || !voices || !voiceId || typeof apiRequest !== "function") return;
+    const engineKey = typeof voices.engine === "string" ? voices.engine.trim().toLowerCase() : "";
+    if (engineKey === "omnivoice" && voices.catalog_loaded) {
+      const candidates = resolveSingleVoiceCandidates(detail, voices);
+      if (!candidates.some((v) => v.id === voiceId)) {
+        updateStoreSync({ singleVoiceError: t("Giọng đã chọn không hỗ trợ ngôn ngữ hiện tại.") });
+        return;
+      }
+    }
     if (snap.previewRole === "__single__" && snap.previewStatus !== "idle") {
       stopPreview();
       return;
@@ -535,7 +545,8 @@ export function createVoicesFeature(services = {}) {
     });
 
     const useCatalogPreview = Boolean(voices && typeof voices.engine === "string" && voices.engine.trim());
-    const edLang = getEditionLanguage(detail);
+    const edLang = getEditionLanguage(detail)
+      || (voices && typeof voices.language === "string" ? voices.language.trim().toLowerCase() : "");
     const previewUrl = useCatalogPreview
       ? "/api/tts/voices/preview"
       : `/api/projects/${encodeURIComponent(detail.id)}/voices/preview`;
@@ -653,14 +664,26 @@ export function createVoicesFeature(services = {}) {
     if (typeof runtime.callbacks.onRequestSingleVoice !== "function") return;
     if (!voiceId) return;
     const snap = store.getSnapshot();
+    const engineKey = snap.voices && typeof snap.voices.engine === "string"
+      ? snap.voices.engine.trim().toLowerCase()
+      : "";
+    if (engineKey === "omnivoice" && snap.voices && snap.voices.catalog_loaded) {
+      const candidates = resolveSingleVoiceCandidates(snap.detail, snap.voices);
+      if (!candidates.some((v) => v.id === voiceId)) {
+        updateStoreSync({ singleVoiceError: t("Giọng đã chọn không hỗ trợ ngôn ngữ hiện tại.") });
+        return;
+      }
+    }
     const scopedRoles = snap.voices && Array.isArray(snap.voices.roles)
       ? snap.voices.roles.filter((r) => r && r.in_scope !== false)
       : [];
     const assignedCount = scopedRoles.filter((r) => r.assigned).length;
+    const edLang = getEditionLanguage(snap.detail)
+      || (snap.voices && typeof snap.voices.language === "string" ? snap.voices.language.trim().toLowerCase() : "");
     runtime.callbacks.onRequestSingleVoice({
       voiceId,
       voiceLabel: voiceLabel || voiceId,
-      language: getEditionLanguage(snap.detail) || "vi",
+      language: edLang || "vi",
       assignedCount,
       opener,
     });

@@ -3046,16 +3046,14 @@ class Project:
         index_version: int = 1,
         file_sha256: str | None = None,
         receipt_stale: bool = False,
-        voice_provenance: Mapping[str, Any] | None = None,
     ) -> None:
-        """Atomically commit audio fingerprint, waveform peaks, span cues, staged digest, and optional voice provenance."""
+        """Atomically commit audio fingerprint, waveform peaks, span cues, and staged digest."""
         with self.script_transaction():
             self.db.execute(
                 'INSERT OR REPLACE INTO audio VALUES (?,?,?,?)',
                 (chapter, version, audio_fingerprint, 0 if receipt_stale else 1),
             )
             receipt_key = f'chapter_audio_receipt:{version}:{chapter}'
-            provenance_key = f'chapter_audio_provenance:{version}:{chapter}'
             if file_sha256 is not None:
                 if not is_valid_sha256(file_sha256):
                     raise ValueError('Mã băm SHA-256 của tệp âm thanh chương không hợp lệ.')
@@ -3066,24 +3064,12 @@ class Project:
                 }
                 if receipt_stale:
                     receipt_payload['stale'] = True
-                elif voice_provenance is not None:
-                    receipt_payload['commercial_attestation'] = dict(voice_provenance)
                 self.db.execute(
                     'INSERT OR REPLACE INTO settings VALUES (?,?)',
                     (receipt_key, json.dumps(receipt_payload)),
                 )
             else:
                 self.db.execute('DELETE FROM settings WHERE name=?', (receipt_key,))
-            if voice_provenance is not None and not receipt_stale:
-                self.db.execute(
-                    'INSERT OR REPLACE INTO settings VALUES (?,?)',
-                    (
-                        provenance_key,
-                        json.dumps(dict(voice_provenance), ensure_ascii=False, sort_keys=True, separators=(',', ':')),
-                    ),
-                )
-            else:
-                self.db.execute('DELETE FROM settings WHERE name=?', (provenance_key,))
             if table_exists(self.db, 'chapter_audio_index'):
                 self.db.execute(
                     'DELETE FROM chapter_audio_index WHERE chapter=? AND version=?',

@@ -691,12 +691,12 @@ export function createSettingsModule(ctx) {
     if (fromServer) return fromServer;
     if (norm === "espeak") {
       return core.t(
-        "eSpeak NG chạy cục bộ hoàn toàn trên CPU (không cần GPU/CUDA hay bộ nhớ đệm VieNeu), hỗ trợ giọng formant tiếng Anh Mỹ (en-US) và Quan thoại (cmn/zh). Dùng cho nghe cá nhân; chưa xác minh quyền thương mại mặc định.",
+        "eSpeak NG chạy cục bộ hoàn toàn trên CPU (không cần GPU/CUDA hay bộ nhớ đệm VieNeu), hỗ trợ giọng formant ngoại tuyến đa ngôn ngữ.",
       );
     }
     if (norm === "supertonic") {
       return core.t(
-        "Supertonic 3 chạy cục bộ trên CPU cho tiếng Anh (không cần GPU/CUDA hay bộ nhớ đệm VieNeu; không hỗ trợ Quan thoại). Quyền thương mại chỉ áp dụng cho giọng mẫu đăng ký trong gói chính thức, không mặc định cho mọi tệp thủ công.",
+        "Supertonic 3 chạy cục bộ trên CPU chỉ cho tiếng Anh (không cần GPU/CUDA hay bộ nhớ đệm VieNeu).",
       );
     }
     return "";

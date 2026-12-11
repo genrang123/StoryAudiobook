@@ -262,6 +262,7 @@ def _assert_grouped_folder_valid(
     *,
     expected_label: str,
     expected_language: str = "vi",
+    expected_supported_languages: tuple[str, ...] = ("vi",),
     expected_durations: dict[str, float] | None = None,
     absent_emotions: tuple[str, ...] = (),
 ) -> dict[str, Any]:
@@ -274,6 +275,7 @@ def _assert_grouped_folder_valid(
     meta: dict[str, Any] = cast(dict[str, Any], raw_meta)
     assert meta.get("label") == expected_label
     assert meta.get("language") == expected_language
+    assert meta.get("supported_languages") == list(expected_supported_languages)
     meta_id = meta.get("id")
     assert isinstance(meta_id, str) and meta_id.strip()
 
@@ -504,6 +506,7 @@ def test_omni_preset_ui_real_browser_e2e(tmp_path: Path) -> None:
         nam_root / "Nam Moi",
         expected_label="Nam Moi",
         expected_language="vi",
+        expected_supported_languages=("en", "ja"),
         expected_durations={"neutral": 1.4, "sad": 1.8},
         absent_emotions=("happy", "angry"),
     )
@@ -518,6 +521,7 @@ def test_omni_preset_ui_real_browser_e2e(tmp_path: Path) -> None:
         studio_omni_root / "Lan Moi",
         expected_label="Lan Moi",
         expected_language="vi",
+        expected_supported_languages=("vi", "en", "ja"),
         expected_durations={"neutral": 1.3},
         absent_emotions=("happy", "sad", "angry"),
     )
@@ -569,7 +573,7 @@ def test_omni_preset_readiness_transition_and_http_contract(tmp_path: Path) -> N
 
         # 2. Missing required neutral sample -> 400 and no folder written
         bad_body, bad_ct = _build_multipart_body(
-            {"name": "ThieuTrungTinh"},
+            {"name": "ThieuTrungTinh", "supported_languages": '["vi"]'},
             {"happy": ("happy.wav", _build_pcm_wav_bytes(duration_s=1.2), "audio/wav")},
         )
         st_bad, _, raw_bad = _http_raw(
@@ -584,9 +588,9 @@ def test_omni_preset_readiness_transition_and_http_contract(tmp_path: Path) -> N
         assert not (lib_dir / "omnivoice-voices" / "ThieuTrungTinh").exists()
         assert json.loads(raw_bad).get("error")
 
-        # 3. Valid multi-neutral (2 neutral WAVs, optional emotions omitted) -> 201 {voice: {id, label, language}, count: 1}
+        # 3. Multi-neutral with explicit capabilities -> 201 public voice metadata, count=1.
         ok_body, ok_ct = _build_multipart_body(
-            {"name": "Hoa"},
+            {"name": "Hoa", "supported_languages": '["vi", "en"]'},
             {
                 "neutral": [
                     ("n1.wav", _build_pcm_wav_bytes(duration_s=1.2, freq_hz=210.0), "audio/wav"),
@@ -605,7 +609,8 @@ def test_omni_preset_readiness_transition_and_http_contract(tmp_path: Path) -> N
         assert st_ok == 201, raw_ok.decode("utf-8", errors="replace")
         created = json.loads(raw_ok)
         assert created["count"] == 1
-        assert set(created["voice"].keys()) == {"id", "label", "language"}
+        assert set(created["voice"].keys()) == {"id", "label", "language", "supported_languages"}
+        assert created["voice"]["supported_languages"] == ["vi", "en"]
         assert created["voice"]["label"] == "Hoa"
         assert created["voice"]["language"] == "vi"
         assert "omnivoice-voices" not in raw_ok.decode("utf-8")
@@ -622,6 +627,7 @@ def test_omni_preset_readiness_transition_and_http_contract(tmp_path: Path) -> N
         detail_data = json.loads(raw_det)["voice"]
         assert detail_data["id"] == voice_id
         assert detail_data["label"] == "Hoa"
+        assert detail_data["supported_languages"] == ["vi", "en"]
         assert detail_data["revision"]
         assert detail_data["samples"] == {"neutral": 2, "happy": 0, "sad": 0, "angry": 0}
         rev1 = str(detail_data["revision"])
@@ -662,6 +668,7 @@ def test_omni_preset_readiness_transition_and_http_contract(tmp_path: Path) -> N
         patched = json.loads(raw_patch)
         assert patched["count"] == 1
         assert patched["voice"]["label"] == "Hoa Moi"
+        assert patched["voice"]["supported_languages"] == ["vi", "en"]
         assert patched["voice"]["samples"] == {"neutral": 2, "happy": 1, "sad": 0, "angry": 0}
         rev2 = str(patched["voice"]["revision"])
         assert rev2 != rev1
@@ -679,7 +686,9 @@ def test_omni_preset_readiness_transition_and_http_contract(tmp_path: Path) -> N
         assert json.loads(raw_stale).get("code") == "stale_revision"
 
         # 8. PATCH remove optional emotion happy -> 200 with happy=0
-        rm_body, rm_ct = _build_multipart_body({"revision": rev2, "remove": "happy"}, {})
+        rm_body, rm_ct = _build_multipart_body(
+            {"revision": rev2, "remove": "happy", "supported_languages": '["en", "ja"]'}, {}
+        )
         st_rm, _, raw_rm = _http_raw(
             server,
             "PATCH",
@@ -691,22 +700,59 @@ def test_omni_preset_readiness_transition_and_http_contract(tmp_path: Path) -> N
         assert st_rm == 200, raw_rm.decode("utf-8", errors="replace")
         removed_happy = json.loads(raw_rm)
         assert removed_happy["voice"]["samples"] == {"neutral": 2, "happy": 0, "sad": 0, "angry": 0}
+        assert removed_happy["voice"]["supported_languages"] == ["en", "ja"]
+        assert removed_happy["voice"]["id"] == voice_id
+        assert removed_happy["voice"]["language"] == "vi"
         rev3 = str(removed_happy["voice"]["revision"])
+        for target_language in ("vi", "en", "ja", "fr"):
+            st_filtered, _, raw_filtered = _http_raw(
+                server, "GET", f"/api/tts/omnivoice/voices?language={target_language}"
+            )
+            assert st_filtered == 200
+            filtered = json.loads(raw_filtered)
+            expected_ids = [voice_id] if target_language in {"en", "ja"} else []
+            assert [voice["id"] for voice in filtered["voices"]] == expected_ids
+            assert filtered["count"] == len(expected_ids)
 
         _assert_grouped_folder_valid(
             lib_dir / "omnivoice-voices" / "Hoa Moi",
             expected_label="Hoa Moi",
             expected_language="vi",
+            expected_supported_languages=("en", "ja"),
             expected_durations={"neutral": 1.6},
             absent_emotions=("happy", "sad", "angry"),
         )
 
-        # 9. Valid DELETE -> 200 {id, count: 0}
+        # 9. Tags-only PATCH needs no samples/name and keeps the stable speaker ID/reference language.
+        tags_body, tags_ct = _build_multipart_body(
+            {"revision": rev3, "supported_languages": '["ja"]'}, {}
+        )
+        st_tags, _, raw_tags = _http_raw(
+            server,
+            "PATCH",
+            f"/api/tts/omnivoice/voices/{voice_id}",
+            body=tags_body,
+            headers={"Content-Type": tags_ct, "X-Studio-Locale": "en"},
+            auth=True,
+        )
+        assert st_tags == 200, raw_tags.decode("utf-8", errors="replace")
+        tagged_voice = json.loads(raw_tags)["voice"]
+        assert tagged_voice["id"] == voice_id
+        assert tagged_voice["label"] == "Hoa Moi"
+        assert tagged_voice["language"] == "vi"
+        assert tagged_voice["supported_languages"] == ["ja"]
+        assert tagged_voice["samples"] == removed_happy["voice"]["samples"]
+        assert tagged_voice["revision"] != rev3
+        assert json.loads((lib_dir / "omnivoice-voices" / "Hoa Moi" / "voice.json").read_text("utf-8"))[
+            "supported_languages"
+        ] == ["ja"]
+
+        # 10. Valid DELETE -> 200 {id, count: 0}
         st_del, _, raw_del = _http_raw(
             server,
             "DELETE",
             f"/api/tts/omnivoice/voices/{voice_id}",
-            body=json.dumps({"revision": rev3}).encode("utf-8"),
+            body=json.dumps({"revision": tagged_voice["revision"]}).encode("utf-8"),
             headers={"Content-Type": "application/json", "X-Studio-Locale": "vi"},
             auth=True,
         )

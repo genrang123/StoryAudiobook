@@ -730,7 +730,7 @@ def test_unsaved_kokoro_on_fresh_default_vieneu_does_not_silently_switch(tmp_pat
 
 
 def test_existing_external_installation_and_omni_presets_respected(tmp_path: Path) -> None:
-    """Existing valid external install returns 200 without re-downloading; OmniVoice presets & unsupported language never advertise re-download."""
+    """Existing valid external install returns 200 without re-downloading; OmniVoice no-preset & Japanese target recommendations work cleanly."""
     lib = tmp_path / "library"
     ext_omni = _create_fake_engine_files(tmp_path / "external-omni", "omnivoice")
     ext_vieneu = _create_fake_engine_files(tmp_path / "external-vieneu", "vieneu")
@@ -795,7 +795,9 @@ def test_existing_external_installation_and_omni_presets_respected(tmp_path: Pat
         server_omni.server_close()
         t_omni.join(timeout=5.0)
 
-    # Case 3: VieNeu installed, unsupported target language ('ja') -> voices panel reports ready/needed=False!
+    # Case 3: Only VieNeu installed, supported Japanese target ('ja'):
+    # - Project voices panel recommends installing eSpeak NG for 'ja' (idle, needed=True) rather than stranding on VieNeu.
+    # - Already-installed-but-incompatible VieNeu still reports ready/needed=False and is never re-downloaded.
     lib_lang = tmp_path / "lib-lang"
     proj_ja = _create_sample_project(lib_lang, "ja-book", target_language="ja")
     svc_lang = WebService(
@@ -804,7 +806,9 @@ def test_existing_external_installation_and_omni_presets_respected(tmp_path: Pat
         installed_tts_fn=lambda eng: ext_vieneu if eng == "vieneu" else {},
         which_fn=lambda _cmd: None,
         tts_install_fn=_never_install,
-        tts_describe_install_fn=_make_fake_describe(),
+        tts_describe_install_fn=_make_fake_describe(
+            available_engines={"vieneu", "omnivoice", "kokoro", "espeak"}
+        ),
     )
     server_lang = create_server(library_dir=lib_lang, port=0, service=svc_lang)
     t_lang = _start_server(server_lang)
@@ -812,10 +816,33 @@ def test_existing_external_installation_and_omni_presets_respected(tmp_path: Pat
         st, _, raw = _http(server_lang, "GET", f"/api/projects/{quote(proj_ja.name)}/voices")
         assert st == 200
         voices = json.loads(raw.decode("utf-8"))
-        _assert_install_contract(voices["tts_install"], expected_engine="vieneu")
-        assert voices["tts_install"]["state"] == "ready"
-        assert voices["tts_install"]["needed"] is False
-        assert "ja" in voices["tts_install"]["message"].lower()
+        assert voices["engine"] == "espeak"
+        assert voices["tts_ready"] is False
+        _assert_install_contract(voices["tts_install"], expected_engine="espeak")
+        assert voices["tts_install"]["state"] == "idle"
+        assert voices["tts_install"]["needed"] is True
+        assert voices["tts_install"]["available"] is True
+
+        # Installed-engine status vs project target: VieNeu itself is installed and must never advertise re-download.
+        vieneu_ja_status = svc_lang.get_tts_install_status(engine="vieneu", target_language="ja")
+        _assert_install_contract(vieneu_ja_status, expected_engine="vieneu")
+        assert vieneu_ja_status["state"] == "ready"
+        assert vieneu_ja_status["needed"] is False
+        assert "ja" in vieneu_ja_status["message"].lower()
+
+        st_get_v, _, raw_get_v = _http(server_lang, "GET", "/api/tts/install?engine=vieneu")
+        assert st_get_v == 200
+        get_v_payload = json.loads(raw_get_v.decode("utf-8"))
+        _assert_install_contract(get_v_payload, expected_engine="vieneu")
+        assert get_v_payload["state"] == "ready"
+        assert get_v_payload["needed"] is False
+
+        st_start_v, payload_start_v = svc_lang.start_tts_install(engine="vieneu")
+        assert st_start_v == 200
+        _assert_install_contract(payload_start_v, expected_engine="vieneu")
+        assert payload_start_v["state"] == "ready"
+        assert payload_start_v["needed"] is False
+        assert install_calls == 0
     finally:
         server_lang.shutdown()
         server_lang.server_close()

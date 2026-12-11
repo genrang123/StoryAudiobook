@@ -5,10 +5,15 @@ import {
   DEFAULT_WORKSPACE_SNAPSHOT,
   PHASE_ORDER,
 } from "./store.js";
+import {
+  CANONICAL_EDITION_LANGUAGES,
+  SOURCE_PRESET_CODES as DEFAULT_SOURCE_PRESET_CODES,
+  formatEditionLanguageLabel,
+  formatSourceLanguageLabel,
+} from "../../../i18n/languages.js";
 
 const EMPTY_ARRAY = Object.freeze([]);
 const EMPTY_DATASET = Object.freeze({});
-const DEFAULT_SOURCE_PRESET_CODES = new Set(["vi", "en", "zh", "ja", "ko"]);
 
 function identityTranslator(source, params) {
   const text = String(source ?? "");
@@ -41,8 +46,11 @@ function resolveHelpers(helpers = {}) {
   const formatTimeShort =
     typeof helpers.formatTimeShort === "function" ? helpers.formatTimeShort : () => "";
   const labels = helpers.labels || {};
+  const uiLocale =
+    typeof helpers.uiLocale === "function" ? helpers.uiLocale : () => "";
   return {
     t,
+    uiLocale,
     uiNumber,
     formatDurationMs,
     formatWordCount,
@@ -486,6 +494,24 @@ export function deriveReaderChapterInclusionViewModel(
   });
 }
 
+function classifyEditionSource(edition) {
+  const rawSrc =
+    edition && typeof edition.source_language === "string"
+      ? edition.source_language.trim()
+      : "";
+  const lowerSrc = rawSrc.toLowerCase();
+  const isUnknownSrc = !rawSrc || lowerSrc === "unknown" || lowerSrc === "und";
+  const mixedSource = Boolean(edition && edition.mixed_source_languages);
+  const confirmationRequired = Boolean(edition && edition.source_confirmation_required === true);
+  const confirmed = Boolean(
+    !confirmationRequired &&
+    edition &&
+    edition.source_confirmed !== false &&
+    (!isUnknownSrc || mixedSource),
+  );
+  return { rawSrc, lowerSrc, isUnknownSrc, mixedSource, confirmed };
+}
+
 export function deriveEditionSourceControlsViewModel(
   {
     detail = null,
@@ -503,10 +529,7 @@ export function deriveEditionSourceControlsViewModel(
   const { t } = resolveHelpers(helpers);
   const jobActive = Boolean(detail.job && detail.job.active);
   const controlsDisabled = Boolean(jobActive || editionBusy || busyUpload);
-  const rawSrc = typeof edition.source_language === "string" ? edition.source_language.trim() : "";
-  const isUnknownSrc =
-    !rawSrc || rawSrc.toLowerCase() === "unknown" || rawSrc.toLowerCase() === "und";
-  const confirmed = edition.source_confirmed !== false && !isUnknownSrc;
+  const { lowerSrc, mixedSource, confirmed } = classifyEditionSource(edition);
 
   const selVal = String(
     draftSelectValue !== undefined ? draftSelectValue : prevSourceBar.selectValue || "",
@@ -529,7 +552,7 @@ export function deriveEditionSourceControlsViewModel(
         ? selVal
         : "";
   const sameConfirmed = Boolean(
-    confirmed && resolvedCode && resolvedCode.toLowerCase() === rawSrc.toLowerCase(),
+    confirmed && !mixedSource && resolvedCode && resolvedCode.toLowerCase() === lowerSrc,
   );
 
   return Object.freeze({
@@ -559,15 +582,22 @@ export function deriveEditionBarViewModel(
     getEditionLanguageLabel,
     getSourceLanguageLabel,
     isOriginalReadingEdition,
-    evaluateEditionRights,
     detailNeedsRebuild,
     isValidSourceBcp47,
     sourcePresetCodes = DEFAULT_SOURCE_PRESET_CODES,
-    supertonicLicenseUrl = "",
   } = {},
   helpers = {},
 ) {
-  const { t } = resolveHelpers(helpers);
+  const { t, uiLocale } = resolveHelpers(helpers);
+  const locale = uiLocale();
+  const resolveEditionLabel =
+    typeof getEditionLanguageLabel === "function"
+      ? getEditionLanguageLabel
+      : (code, fallback = "") => formatEditionLanguageLabel(code, { fallback, t, locale });
+  const resolveSourceLabel =
+    typeof getSourceLanguageLabel === "function"
+      ? getSourceLanguageLabel
+      : (code, fallback = "") => formatSourceLanguageLabel(code, { fallback, t, locale });
   if (!detail || !edition) {
     return Object.freeze({
       ...DEFAULT_WORKSPACE_SNAPSHOT.edition,
@@ -576,14 +606,7 @@ export function deriveEditionBarViewModel(
         ...prevSourceBar,
         hidden: true,
         serverSource: "",
-      }),
-      rightsNote: Object.freeze({
-        hidden: true,
-        className: "edition-rights-note",
-        noteText: "",
-        disclosureText: "",
-        licenseUrl: "",
-        licenseLabel: "",
+        serverScopeKey: "",
       }),
     });
   }
@@ -593,15 +616,12 @@ export function deriveEditionBarViewModel(
   const activeLang =
     (typeof getEditionLanguage === "function" ? getEditionLanguage(detail) : edition.language) ||
     "vi";
-  const activeLangLabel =
-    typeof getEditionLanguageLabel === "function"
-      ? getEditionLanguageLabel(activeLang, edition.language_label || "")
-      : activeLang;
+  const activeLangLabel = resolveEditionLabel(activeLang, edition.language_label || "");
 
   const rawAvail =
     Array.isArray(edition.available_languages) && edition.available_languages.length > 0
       ? edition.available_languages
-      : ["vi", "en", "zh"];
+      : CANONICAL_EDITION_LANGUAGES;
   const entries = [];
   const seen = new Set();
   for (const item of rawAvail) {
@@ -619,10 +639,7 @@ export function deriveEditionBarViewModel(
       item && typeof item === "object" && typeof item.label === "string"
         ? item.label.trim()
         : "";
-    const label =
-      typeof getEditionLanguageLabel === "function"
-        ? getEditionLanguageLabel(code, explicitLabel)
-        : explicitLabel || code;
+    const label = resolveEditionLabel(code, explicitLabel);
     entries.push(Object.freeze({ value: code, label }));
   }
   if (!seen.has(activeLang)) {
@@ -630,11 +647,6 @@ export function deriveEditionBarViewModel(
   }
   const languageOptions =
     entries.length > 0 ? Object.freeze(entries) : DEFAULT_EDITION_LANGUAGE_OPTIONS;
-
-  const purpose =
-    String(edition.purpose || "personal").trim().toLowerCase() === "commercial"
-      ? "commercial"
-      : "personal";
 
   const originalMode =
     typeof isOriginalReadingEdition === "function"
@@ -647,36 +659,8 @@ export function deriveEditionBarViewModel(
       : t("Dịch sang {language}", { language: activeLangLabel }),
     title: originalMode
       ? t("Giữ nguyên chính tả và chữ viết gốc; bỏ qua bước dịch.")
-      : t("Mặc định dịch sang tiếng Anh Mỹ hoặc Quan thoại chữ giản thể."),
+      : t("Dịch nội dung sang {language} cho bản sách nói này.", { language: activeLangLabel }),
     className: `edition-chip is-mode ${originalMode ? "is-original" : "is-translate"}`,
-  });
-
-  const rights =
-    typeof evaluateEditionRights === "function"
-      ? evaluateEditionRights(edition)
-      : { purpose: "personal", status: "personal", pillText: t("Cá nhân"), tone: "personal", noteText: "", supertonicDisclosure: false };
-
-  const showRightsPill = rights.purpose === "commercial";
-  const rightsPill = Object.freeze({
-    hidden: !showRightsPill,
-    text: showRightsPill ? rights.pillText : "",
-    className: `edition-chip is-rights is-${rights.tone}`,
-    rightsState: rights.status,
-  });
-
-  const showNote = Boolean(rights.noteText || rights.supertonicDisclosure);
-  const rightsNote = Object.freeze({
-    hidden: !showNote,
-    className: `edition-rights-note is-${rights.tone}`,
-    noteText: showNote ? rights.noteText || "" : "",
-    disclosureText:
-      showNote && rights.supertonicDisclosure
-        ? t(
-            "Lưu ý Supertonic 3 (chỉ tiếng Anh · chỉ giọng mẫu đăng ký, không áp dụng cho mọi tệp thủ công hay Quan thoại): nhà phát hành phải công bố rõ bản đọc do máy tạo (OpenRAIL mục (e)).",
-          )
-        : "",
-    licenseUrl: showNote && rights.supertonicDisclosure ? supertonicLicenseUrl : "",
-    licenseLabel: showNote && rights.supertonicDisclosure ? t("Giấy phép OpenRAIL") : "",
   });
 
   const needsRebuild =
@@ -686,25 +670,21 @@ export function deriveEditionBarViewModel(
     text: t("Cần tạo lại"),
   });
 
-  const rawSrc =
-    typeof edition.source_language === "string" ? edition.source_language.trim() : "";
-  const isUnknownSrc =
-    !rawSrc || rawSrc.toLowerCase() === "unknown" || rawSrc.toLowerCase() === "und";
-  const confirmed =
-    edition.source_confirmation_required !== true &&
-    edition.source_confirmed !== false &&
-    !isUnknownSrc;
+  const { rawSrc, lowerSrc, isUnknownSrc, mixedSource, confirmed } = classifyEditionSource(edition);
   const controlsVisible = !confirmed || Boolean(editionSourceEditorOpen);
 
-  const lowerSrc = rawSrc.toLowerCase();
   const serverSelectVal = isUnknownSrc
     ? ""
     : sourcePresetCodes.has(lowerSrc)
       ? lowerSrc
       : "other";
   const serverCustomVal = serverSelectVal === "other" ? rawSrc : "";
+  const serverScopeKey = `${detail.id || ""}:${detail.selected_volume_id ?? "all"}:${rawSrc}:${confirmed ? "1" : "0"}:${mixedSource ? "m" : "s"}`;
   const serverChanged =
-    Boolean(forceResetSourceDraft) || prevSourceBar.serverSource !== rawSrc || prevSourceBar.hidden;
+    Boolean(forceResetSourceDraft) ||
+    prevSourceBar.serverSource !== rawSrc ||
+    prevSourceBar.serverScopeKey !== serverScopeKey ||
+    prevSourceBar.hidden;
 
   const effectiveSelectVal = serverChanged
     ? serverSelectVal
@@ -717,17 +697,19 @@ export function deriveEditionBarViewModel(
       ? String(draftCustomValue)
       : prevSourceBar.customInputValue;
 
-  const sourceLangLabel =
-    typeof getSourceLanguageLabel === "function"
-      ? getSourceLanguageLabel(rawSrc, edition.source_language_label || "")
-      : rawSrc;
+  const sourceLangLabel = resolveSourceLabel(rawSrc, edition.source_language_label || "");
+  const statusText = confirmed
+    ? mixedSource && isUnknownSrc
+      ? t("Ngôn ngữ gốc: Nhiều ngôn ngữ theo từng tập")
+      : t("Ngôn ngữ gốc của tập: {language}", { language: sourceLangLabel })
+    : mixedSource
+      ? t("Các tập có ngôn ngữ gốc khác nhau và còn tập chưa xác nhận. Chọn từng tập hoặc đặt chung trước khi chạy.")
+      : t("Chưa rõ ngôn ngữ gốc của tập này. Chọn và xác nhận trước khi chạy.");
 
   const baseSourceBar = {
     hidden: false,
     className: `edition-source-row ${confirmed ? "is-confirmed" : "is-unconfirmed"}${controlsVisible ? " is-editing" : ""}`,
-    statusText: confirmed
-      ? t("Ngôn ngữ gốc của tập: {language}", { language: sourceLangLabel })
-      : t("Chưa rõ ngôn ngữ gốc của tập này. Chọn và xác nhận trước khi chạy."),
+    statusText,
     editToggleHidden: !confirmed,
     editToggleDisabled: controlsDisabled,
     editToggleText: editionSourceEditorOpen ? t("Đóng") : t("Đổi"),
@@ -739,6 +721,7 @@ export function deriveEditionBarViewModel(
     selectValue: effectiveSelectVal,
     selectDisabled: controlsDisabled,
     serverSource: rawSrc,
+    serverScopeKey,
     serverSourceVersion: serverChanged
       ? (prevSourceBar.serverSourceVersion || 0) + 1
       : prevSourceBar.serverSourceVersion || 0,
@@ -769,13 +752,9 @@ export function deriveEditionBarViewModel(
     languageOptions,
     languageValue: activeLang,
     languageDisabled: controlsDisabled,
-    purposeValue: purpose,
-    purposeDisabled: controlsDisabled,
     modeBadge,
-    rightsPill,
     rebuildPill,
     sourceBar,
-    rightsNote,
   });
 }
 
@@ -978,7 +957,7 @@ export function deriveAudioFolderViewModel(
 }
 
 export function deriveMergedActionsViewModel(
-  { detail = null, mergedDesc = null, edition = null } = {},
+  { detail = null, mergedDesc = null } = {},
   helpers = {},
 ) {
   const { t } = resolveHelpers(helpers);
@@ -998,17 +977,7 @@ export function deriveMergedActionsViewModel(
     });
   }
 
-  const isCommercialPurpose = Boolean(
-    edition && String(edition.purpose || "").trim().toLowerCase() === "commercial",
-  );
-  const commercialExportBlocked = Boolean(
-    isCommercialPurpose &&
-      ((edition && edition.rights && edition.rights.export_allowed === false) ||
-        (detail.merged_audio && detail.merged_audio.commercial_eligible === false)),
-  );
-  const showMergedDownload = Boolean(
-    mergedDesc && mergedDesc.downloadUrl && !commercialExportBlocked,
-  );
+  const showMergedDownload = Boolean(mergedDesc && mergedDesc.downloadUrl);
   const showMergedListen = Boolean(
     mergedDesc &&
       mergedDesc.streamUrl &&
@@ -1071,7 +1040,7 @@ export function deriveMergedActionsViewModel(
 }
 
 export function derivePreviousExportViewModel(
-  { detail = null, prevDesc = null, needsRebuild = false, edition = null } = {},
+  { detail = null, prevDesc = null, needsRebuild = false } = {},
   helpers = {},
 ) {
   const { t } = resolveHelpers(helpers);
@@ -1095,27 +1064,18 @@ export function derivePreviousExportViewModel(
     });
   }
 
-  const isCommercial = Boolean(
-    edition && String(edition.purpose || "").trim().toLowerCase() === "commercial",
-  );
-  const commercialDownloadBlocked = Boolean(
-    isCommercial && prevDesc.commercialEligible === false,
-  );
   const badgeText = prevDesc.languageLabel
     ? t("Bản xuất trước · {language}", { language: prevDesc.languageLabel })
     : t("Bản xuất trước");
-  const captionText = commercialDownloadBlocked
-    ? prevDesc.commercialReason ||
-      t("Bản xuất trước chưa được xác minh quyền thương mại nên không cho tải ở chế độ Để bán.")
-    : needsRebuild
-      ? t("Nội dung hoặc giọng đã đổi — bản mới chỉ thay thế bản tải mặc định sau khi tạo và ghép lại.")
-      : prevDesc.label || t("Giữ lại bản MP3 đã xuất gần nhất để nghe đối chiếu.");
+  const captionText = needsRebuild
+    ? t("Nội dung hoặc giọng đã đổi — bản mới chỉ thay thế bản tải mặc định sau khi tạo và ghép lại.")
+    : prevDesc.label || t("Giữ lại bản MP3 đã xuất gần nhất để nghe đối chiếu.");
   const canListen = Boolean(prevDesc.streamUrl);
   const playText =
     canListen && prevDesc.languageLabel
       ? t("Nghe bản xuất trước ({language})", { language: prevDesc.languageLabel })
       : t("Nghe bản xuất trước");
-  const canDownload = Boolean(prevDesc.downloadUrl && !commercialDownloadBlocked);
+  const canDownload = Boolean(prevDesc.downloadUrl);
   const downloadLabel =
     canDownload && prevDesc.languageLabel
       ? t("Tải bản xuất trước ({language})", { language: prevDesc.languageLabel })

@@ -27,7 +27,6 @@ from ..service import (
     WebServiceError,
     parse_optional_expected_ai,
     parse_optional_expected_language,
-    parse_optional_expected_purpose,
     parse_optional_expected_run,
 )
 
@@ -125,11 +124,6 @@ def patch_project_edition(
             code="invalid_expected_language",
         )
     expected_lang = parse_optional_expected_language({"expected_language": raw_expected_lang})
-    expected_purpose = (
-        parse_optional_expected_purpose({"expected_purpose": body.get("expected_purpose")})
-        if "expected_purpose" in body and body.get("expected_purpose") is not None
-        else None
-    )
     raw_expected_source = body.get("expected_source_language")
     if raw_expected_source is not None and not isinstance(raw_expected_source, str):
         raise WebServiceError(
@@ -150,14 +144,12 @@ def patch_project_edition(
         vol_id, use_saved = None, True
     edition_kwargs: dict[str, Any] = {
         "language": body.get("language"),
-        "purpose": body.get("purpose") if "purpose" in body else None,
         "source_language": body.get("source_language") if "source_language" in body else None,
         "source_confirmed": body.get("source_confirmed") if "source_confirmed" in body else None,
         "volume_id": vol_id,
         "use_saved_volume": use_saved,
         "expected_run_number": expected_run,
         "expected_language": expected_lang,
-        "expected_purpose": expected_purpose,
         "expected_source_language": raw_expected_source,
         "expected_tts_engine": raw_expected_tts,
     }
@@ -239,7 +231,6 @@ def post_project_consent(
         vol_id, use_saved = None, True
     expected_run = parse_optional_expected_run(body)
     expected_lang = parse_optional_expected_language(body)
-    expected_purpose = parse_optional_expected_purpose(body)
     raw_model = body.get("model") if "model" in body else body.get("expected_model")
     expected_model = raw_model if isinstance(raw_model, str) else None
     raw_scope_rev = (
@@ -256,7 +247,6 @@ def post_project_consent(
         expected_run_number=expected_run,
         expected_model=expected_model,
         expected_language=expected_lang,
-        expected_purpose=expected_purpose,
         scope_revision=scope_rev,
     )
     return json_response(HTTPStatus.OK, detail)
@@ -288,7 +278,6 @@ def post_project_run(
         chapter_id = raw_ch
     expected_run = parse_optional_expected_run(body)
     expected_lang = parse_optional_expected_language(body)
-    expected_purpose = parse_optional_expected_purpose(body)
     raw_scope_rev = (
         body.get("scope_revision")
         if "scope_revision" in body
@@ -336,7 +325,6 @@ def post_project_run(
         chapter_id=chapter_id,
         expected_run_number=expected_run,
         expected_language=expected_lang,
-        expected_purpose=expected_purpose,
         scope_revision=scope_rev,
         expected_endpoint=expected_endpoint,
         expected_model=expected_model,

@@ -194,4 +194,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## pykakasi (`pykakasi>=2.3,<3`, verified `2.3.0`)
+
+- **Upstream repository:** https://codeberg.org/miurahr/pykakasi
+- **Author / Maintainer:** Hiroshi Miura (`miurahr@linux.com`)
+- **License:** GNU General Public License v3.0 or later (`GPL-3.0-or-later`)
+- **Runtime usage in StoryAudiobook:** Installed as a host Python dependency (`pyproject.toml`, offline dictionary wheel ~2.4 MB) and lazily invoked solely on the app host (`src/story_audiobook/speech/espeak_japanese.py` via `TtsSession._speech_request`) to convert Japanese Kanji/CJK words to kana readings before offline Japanese eSpeak NG synthesis. Original Japanese project text, user edits, exports, standalone worker interpreters, and non-eSpeak engines remain unchanged.
+
 > **Note on build-time and test tooling:** `esbuild` (`0.28.2`, MIT License), `postcss` (`8.5.34`, MIT License), and `postcss-import` (`15.1.0`, MIT License) are development-only tools installed via `npm ci` for `npm run build` (`frontend/scripts/build.mjs` and `frontend/scripts/build-theme.mjs`) and repository dev/E2E test fixtures. They are not bundled into runtime web assets and are never required when installing or running the Python wheel/sdist offline.

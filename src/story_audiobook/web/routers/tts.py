@@ -91,9 +91,13 @@ async def post_omnivoice_voices(
     request: Request,
     service: WebService = Depends(get_web_service),
 ) -> Response:
-    name, raw_samples = await read_omni_voice_upload(request)
+    create_payload = await read_omni_voice_upload(request)
     payload = await anyio.to_thread.run_sync(
-        lambda: service.upload_omnivoice_voice(name=name, raw_samples=raw_samples)
+        lambda: service.upload_omnivoice_voice(
+            name=create_payload.name,
+            raw_samples=create_payload.samples,
+            supported_languages=create_payload.supported_languages,
+        )
     )
     return json_response(HTTPStatus.CREATED, payload)
 

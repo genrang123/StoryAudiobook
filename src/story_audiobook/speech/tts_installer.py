@@ -30,6 +30,7 @@ from uuid import uuid4
 
 from ..errors import PausedError
 from ..json_types import is_dict, is_list
+from . import espeak_spec
 from .local_tts import TtsConfig, TtsSession, base_voices, list_omnivoice_voices
 from .supertonic_spec import (
     SUPERTONIC_REQUIRED_CORE_PATHS,
@@ -887,6 +888,18 @@ def _inspect_omnivoice_model_fs(
     return False, has_any, issues, missing_bytes
 
 
+def _find_espeak_spec_for_language(
+    target_language: str,
+    allowed_languages: tuple[str, ...],
+) -> espeak_spec.EspeakLanguageSpec | None:
+    if not any(_language_matches(lang, target_language) for lang in allowed_languages):
+        return None
+    for item in espeak_spec.ESPEAK_LANGUAGE_SPECS:
+        if _language_matches(item.language, target_language):
+            return item
+    return None
+
+
 def _inspect_espeak_model_fs(
     model_str: str,
     plan: EngineDevicePlan,
@@ -917,11 +930,11 @@ def _inspect_espeak_model_fs(
         return (
             False,
             True,
-            ["dữ liệu ngôn ngữ en-US (en_dict) hoặc Mandarin (cmn_dict) trong espeak-ng-data"],
+            ["dữ liệu ngôn ngữ được hỗ trợ (tệp lang và *_dict) trong espeak-ng-data"],
             plan.estimated_bytes,
             (),
         )
-    langs = tuple(sorted({v["language"] for v in voices}))
+    langs = tuple(dict.fromkeys(v["language"] for v in voices))
     return True, True, [], 0, langs
 
 
@@ -1252,6 +1265,49 @@ def describe_tts_install(
     if clean_lang and not spec.supports_any_language:
         if not any(_language_matches(lang, clean_lang) for lang in detected_languages):
             langs_display = ", ".join(detected_languages)
+            if clean_engine == "espeak":
+                missing_locale = _find_espeak_spec_for_language(clean_lang, spec.languages)
+                if missing_locale is not None:
+                    missing_desc = (
+                        f"dữ liệu ngôn ngữ {missing_locale.language} "
+                        f"({missing_locale.dict_name}, {'/'.join(missing_locale.lang_rel)}) trong espeak-ng-data"
+                    )
+                    if (
+                        plan.archive is not None
+                        and plan.archive.archive_format == "msi"
+                        and sys.platform != "win32"
+                    ):
+                        return {
+                            "available": False,
+                            "needed": True,
+                            "reason": (
+                                f"Gói eSpeak NG hiện có trên máy ({langs_display}) thiếu {missing_desc}. "
+                                "Gói cài tự động eSpeak NG (MSI) hiện chỉ hỗ trợ Windows x64; "
+                                "hãy bổ sung tệp ngôn ngữ vào espeak-ng-data."
+                            ),
+                            "estimated_bytes": None,
+                            "status": "unsupported_platform",
+                            "missing_parts": [missing_desc],
+                            "runtime_marker": runtime_marker,
+                            "runtime_probed": runtime_probed,
+                            "verified": False,
+                            "verification": "unverified",
+                        }
+                    return {
+                        "available": True,
+                        "needed": True,
+                        "reason": (
+                            f"Bộ mô hình chưa đầy đủ hoặc bị hỏng cho {spec.label} ({clean_device.upper()}): "
+                            f"thiếu {missing_desc} (hiện chỉ có: {langs_display})."
+                        ),
+                        "estimated_bytes": plan.estimated_bytes,
+                        "status": "incomplete_model",
+                        "missing_parts": [missing_desc],
+                        "runtime_marker": runtime_marker,
+                        "runtime_probed": runtime_probed,
+                        "verified": False,
+                        "verification": "unverified",
+                    }
             return {
                 "available": True,
                 "needed": False,
@@ -2258,7 +2314,7 @@ def _validate_with_worker(
     elif engine == "espeak":
         if not voices:
             raise TtsInstallError(
-                "Gói eSpeak NG đã nạp nhưng không trả về danh sách giọng đọc en-US/Mandarin nào."
+                "Gói eSpeak NG đã nạp nhưng không trả về danh sách giọng đọc hợp lệ nào."
             )
     elif engine == "supertonic":
         if not voices or not any(_language_matches(v.language, "en") for v in voices):

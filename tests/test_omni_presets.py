@@ -13,15 +13,17 @@ import wave
 
 import pytest
 
-from story_audiobook.speech import local_tts, omni_presets
+from story_audiobook.speech import espeak_spec, local_tts, omni_presets
 from story_audiobook.speech.omni_presets import (
     OMNI_EMOTIONS,
+    OMNI_SUPPORTED_LANGUAGES,
     OmniPresetConflictError,
     OmniSample,
     create_omni_preset,
     delete_omni_preset,
     get_omni_preset,
     migrate_legacy_omni_presets,
+    normalize_supported_languages,
     omni_voice_dir_digest,
     read_omni_samples,
     update_omni_preset,
@@ -111,9 +113,31 @@ def test_omni_presets_is_stdlib_only_and_importable_standalone() -> None:
         assert callable(loaded.update_omni_preset)
         assert callable(loaded.delete_omni_preset)
         assert callable(loaded.migrate_legacy_omni_presets)
+        assert callable(loaded.normalize_supported_languages)
+        assert len(loaded.OMNI_SUPPORTED_LANGUAGES) == 14
+        assert loaded.normalize_supported_languages('["vi", "en-US", "vi"]') == ("vi", "en")
         assert issubclass(loaded.OmniPresetConflictError, Exception)
     finally:
         sys.modules.pop(spec.name, None)
+
+    # Also verify isolated no-site subprocess import (worker contract without story_audiobook package).
+    probe = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('omni_presets', {str(module_path)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['omni_presets'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "assert mod.OMNI_SUPPORTED_LANGUAGES[0] == 'vi' and len(mod.OMNI_SUPPORTED_LANGUAGES) == 14\n"
+        "assert mod.normalize_supported_languages(['EN', 'vi']) == ('en', 'vi')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Isolated standalone import failed:\n{proc.stderr}"
 
 
 def test_create_and_read_grouped_preset_physical_layout_and_pipeline_contract(tmp_path: Path) -> None:
@@ -979,10 +1003,11 @@ def test_create_sparse_and_multi_neutral_presets_and_get_contract(tmp_path: Path
     assert (solo_dir / "neutral.wav").read_bytes() == n1.read_bytes()
 
     solo_detail = get_omni_preset(voice_dir, solo_id)
-    assert set(solo_detail) == {"id", "label", "language", "revision", "samples"}
+    assert set(solo_detail) == {"id", "label", "language", "supported_languages", "revision", "samples"}
     assert solo_detail["id"] == solo_id
     assert solo_detail["label"] == "Solo Neutral"
     assert solo_detail["language"] == "vi"
+    assert solo_detail["supported_languages"] == ["vi"]
     assert isinstance(solo_detail["revision"], str) and len(solo_detail["revision"]) >= 16
     assert solo_detail["samples"] == {"neutral": 1, "happy": 0, "sad": 0, "angry": 0}
 
@@ -1671,3 +1696,306 @@ def test_atomic_rollback_and_interrupted_journal_recovery(
     assert not (voice_dir / leg_happy).exists()
     assert (batch_dir / leg_happy).is_dir()
     assert not (voice_dir / ".omni-journal.json").exists()
+
+
+def test_normalize_supported_languages_canonical_dedup_and_invalid_inputs() -> None:
+    expected_from_spec = (
+        "vi",
+        *(tag.strip().lower().split("-", 1)[0] for tag in espeak_spec.ESPEAK_SUPPORTED_LANGUAGES),
+    )
+    assert OMNI_SUPPORTED_LANGUAGES == expected_from_spec
+    assert len(OMNI_SUPPORTED_LANGUAGES) == 14
+
+    assert normalize_supported_languages(list(OMNI_SUPPORTED_LANGUAGES)) == OMNI_SUPPORTED_LANGUAGES
+    assert normalize_supported_languages('["vi", "en"]') == ("vi", "en")
+    assert normalize_supported_languages('[\n  "EN",\n  " vi ",\n  "en_US",\n  "ja"\n]') == (
+        "en",
+        "vi",
+        "ja",
+    )
+    assert normalize_supported_languages(("ja", "vi", "JA", "en-US", "vi")) == ("ja", "vi", "en")
+
+    invalid_inputs: list[object] = [
+        None,
+        123,
+        True,
+        False,
+        b'["vi"]',
+        {"vi"},
+        {"vi": True},
+        "",
+        "   ",
+        "vi",
+        "vi,en",
+        '"vi"',
+        "{}",
+        "null",
+        "[]",
+        [],
+        (),
+        ["vi", ""],
+        ["vi", "   "],
+        ["vi", 123],
+        ["vi", None],
+        ["vi", True],
+        ["nl"],
+        ["ar"],
+        ["xx"],
+        ["other"],
+        ["unknown"],
+        ["und"],
+        ["fr-bogus"],
+        ["vi-VN"],
+        ["vi\n"],
+        ["vi\x00"],
+    ]
+    for bad in invalid_inputs:
+        with pytest.raises(ValueError):
+            normalize_supported_languages(bad)
+
+
+def test_create_and_update_supported_languages_tag_only_retag_revisions_and_variants(
+    tmp_path: Path,
+) -> None:
+    voice_dir = tmp_path / "voices"
+    sources = _make_sample_bundle(tmp_path / "uploads")
+
+    # Invalid/empty explicit tags fail before creating anything on disk.
+    for bad_tags in ("", "[]", [], ["nl"], ["vi", "bogus"]):
+        with pytest.raises(ValueError):
+            create_omni_preset(voice_dir, "BadTags", sources, language="vi", supported_languages=bad_tags)
+    assert not voice_dir.exists()
+
+    # Create with reference language="vi" separate from explicit supported_languages=["en", "ja"].
+    vid = create_omni_preset(
+        voice_dir,
+        "Hoa",
+        sources,
+        language="vi",
+        supported_languages='["en", "ja", "EN"]',
+    )
+    preset_dir = voice_dir / "Hoa"
+    manifest = json.loads((preset_dir / "voice.json").read_text(encoding="utf-8"))
+    assert manifest["language"] == "vi"
+    assert manifest["supported_languages"] == ["en", "ja"]
+
+    # Read returns one base + four emotion variants (no per-language synthetic duplication), all sharing IDs.
+    samples = read_omni_samples(voice_dir)
+    base = next(s for s in samples if s.id == vid)
+    variants = [s for s in samples if s.base_voice_id == vid]
+    assert len(samples) == 5
+    assert base.language == "vi"
+    assert base.supported_languages == ("en", "ja")
+    assert {v.emotion for v in variants} == set(OMNI_EMOTIONS)
+    assert all(v.language == "vi" and v.supported_languages == ("en", "ja") for v in variants)
+
+    detail0 = get_omni_preset(voice_dir, vid)
+    assert detail0["language"] == "vi"
+    assert detail0["supported_languages"] == ["en", "ja"]
+    rev0 = detail0["revision"]
+
+    # Seed distinct audio_revisions & transcripts on base and variants to verify retag does NOT reset conditioning.
+    manifest["sample_text"] = "Câu gốc."
+    manifest["audio_revision"] = "base-audio-rev-1"
+    for emo in OMNI_EMOTIONS:
+        manifest["samples"][emo]["sample_text"] = f"Thoại {emo}."
+        manifest["samples"][emo]["audio_revision"] = f"{emo}-audio-rev-1"
+    (preset_dir / "voice.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    detail_seeded = get_omni_preset(voice_dir, vid)
+    rev_seeded = detail_seeded["revision"]
+
+    # No-op retag with identical canonical order keeps revision unchanged.
+    noop = update_omni_preset(
+        voice_dir,
+        vid,
+        supported_languages=["EN", "ja"],
+        expected_revision=rev_seeded,
+    )
+    assert noop["revision"] == rev_seeded
+
+    # Tag-only edit (retag & remove primary): changes revision, keeps ID/reference language/audio_revision/transcripts.
+    retagged = update_omni_preset(
+        voice_dir,
+        vid,
+        supported_languages='["ja", "fr", "vi"]',
+        expected_revision=rev_seeded,
+    )
+    assert retagged["id"] == vid
+    assert retagged["language"] == "vi"
+    assert retagged["supported_languages"] == ["ja", "fr", "vi"]
+    assert retagged["revision"] != rev_seeded
+
+    # Stale revision guard blocks concurrent/stale tag-only edit.
+    with pytest.raises(OmniPresetConflictError):
+        update_omni_preset(voice_dir, vid, supported_languages=["vi"], expected_revision=rev_seeded)
+
+    # Removing primary 'vi' from explicit tags makes it ineligible for 'vi' while keeping reference language='vi'.
+    removed_primary = update_omni_preset(
+        voice_dir,
+        vid,
+        supported_languages=["ja"],
+        expected_revision=retagged["revision"],
+    )
+    assert removed_primary["supported_languages"] == ["ja"]
+    assert removed_primary["language"] == "vi"
+    assert removed_primary["revision"] != retagged["revision"]
+
+    samples_after = read_omni_samples(voice_dir)
+    base_after = next(s for s in samples_after if s.id == vid)
+    variants_after = [s for s in samples_after if s.base_voice_id == vid]
+    assert base_after.language == "vi"
+    assert base_after.supported_languages == ("ja",)
+    assert base_after.sample_text == "Câu gốc."
+    assert base_after.audio_revision == "base-audio-rev-1"
+    assert all(
+        v.language == "vi"
+        and v.supported_languages == ("ja",)
+        and v.audio_revision == f"{v.emotion}-audio-rev-1"
+        and v.sample_text == f"Thoại {v.emotion}."
+        for v in variants_after
+    )
+
+    # Rename without passing supported_languages preserves explicit tags.
+    renamed = update_omni_preset(
+        voice_dir,
+        vid,
+        name="Hoa Mới",
+        expected_revision=removed_primary["revision"],
+    )
+    assert renamed["label"] == "Hoa Mới"
+    assert renamed["supported_languages"] == ["ja"]
+    assert (voice_dir / "Hoa Mới" / "voice.json").is_file()
+    assert json.loads((voice_dir / "Hoa Mới" / "voice.json").read_text(encoding="utf-8"))[
+        "supported_languages"
+    ] == ["ja"]
+
+    # Invalid supported_languages on update raises ValueError without modifying disk.
+    for bad_tags in ("", "[]", [], ["nl"]):
+        with pytest.raises(ValueError):
+            update_omni_preset(voice_dir, vid, supported_languages=bad_tags)
+    assert get_omni_preset(voice_dir, vid) == renamed
+    assert rev0 != renamed["revision"]
+
+
+def test_old_records_manual_legacy_migration_and_corrupt_supported_languages(tmp_path: Path) -> None:
+    voice_dir = tmp_path / "voices"
+    voice_dir.mkdir()
+    uploads = tmp_path / "uploads"
+    n1 = _write_pcm_wav(uploads / "n1.wav", sample_value=123)
+    h1 = _write_pcm_wav(uploads / "h1.wav", sample_value=234)
+
+    # 1) Old grouped preset with region-qualified single language and NO supported_languages key.
+    old_id = create_omni_preset(voice_dir, "OldRegion", {"neutral": n1, "happy": h1}, language="en-US")
+    old_manifest = json.loads((voice_dir / "OldRegion" / "voice.json").read_text(encoding="utf-8"))
+    assert "supported_languages" not in old_manifest
+    old_samples = [s for s in read_omni_samples(voice_dir) if s.id == old_id or s.base_voice_id == old_id]
+    assert len(old_samples) == 3
+    assert all(s.language == "en-us" and s.supported_languages == ("en-us",) for s in old_samples)
+
+    # Rename old preset without supported_languages -> does NOT widen/rewrite supported_languages.
+    renamed_old = update_omni_preset(voice_dir, old_id, name="OldRegionRenamed")
+    assert renamed_old["supported_languages"] == ["en-us"]
+    assert "supported_languages" not in json.loads(
+        (voice_dir / "OldRegionRenamed" / "voice.json").read_text(encoding="utf-8")
+    )
+
+    # Explicit tag edit on old preset persists supported_languages and changes revision.
+    retagged_old = update_omni_preset(
+        voice_dir,
+        old_id,
+        supported_languages=["en"],
+        expected_revision=renamed_old["revision"],
+    )
+    assert retagged_old["supported_languages"] == ["en"]
+    assert retagged_old["revision"] != renamed_old["revision"]
+
+    # 2) Manual folder (no voice.json) gets ("vi",) on base and variants; tag-only edit converts it cleanly.
+    manual_dir = voice_dir / "ManualVoice"
+    _write_pcm_wav(manual_dir / "neutral.wav", sample_value=301)
+    _write_pcm_wav(manual_dir / "sad.wav", sample_value=302)
+    manual_base = next(s for s in read_omni_samples(voice_dir) if s.label == "ManualVoice" and not s.base_voice_id)
+    manual_var = next(s for s in read_omni_samples(voice_dir) if s.base_voice_id == manual_base.id)
+    assert manual_base.supported_languages == ("vi",)
+    assert manual_var.supported_languages == ("vi",)
+
+    manual_tagged = update_omni_preset(voice_dir, manual_base.id, supported_languages=["vi", "zh"])
+    assert manual_tagged["id"] == manual_base.id
+    assert manual_tagged["supported_languages"] == ["vi", "zh"]
+    assert all(
+        s.supported_languages == ("vi", "zh")
+        for s in read_omni_samples(voice_dir)
+        if s.id == manual_base.id or s.base_voice_id == manual_base.id
+    )
+
+    # 3) Legacy speaker with explicit supported_languages + legacy speaker without -> migration preserves both contracts.
+    leg_tags_base = "1" * 32
+    leg_tags_var = "2" * 32
+    leg_old_base = "3" * 32
+    _write_legacy_folder(
+        voice_dir,
+        leg_tags_base,
+        {"label": "LegTagged", "language": "vi", "text": "Gốc tagged.", "supported_languages": ["en", "ja"]},
+        mtime_ns=1_000,
+    )
+    _write_legacy_folder(
+        voice_dir,
+        leg_tags_var,
+        {
+            "label": "LegTagged (h)",
+            "language": "vi",
+            "text": "Vui tagged.",
+            "base_voice_id": leg_tags_base,
+            "emotion": "happy",
+        },
+        mtime_ns=1_001,
+    )
+    _write_legacy_folder(
+        voice_dir,
+        leg_old_base,
+        {"label": "LegOldRegion", "language": "en-gb", "text": "Old UK."},
+        mtime_ns=1_002,
+    )
+
+    # Before migration: legacy read inherits speaker supported_languages onto base and variants.
+    pre_samples = {s.id: s for s in read_omni_samples(voice_dir)}
+    assert pre_samples[leg_tags_base].supported_languages == ("en", "ja")
+    assert pre_samples[leg_tags_var].supported_languages == ("en", "ja")
+    assert pre_samples[leg_old_base].supported_languages == ("en-gb",)
+
+    report = migrate_legacy_omni_presets(voice_dir)
+    assert report.skipped == ()
+    post_samples = {s.id: s for s in read_omni_samples(voice_dir)}
+    assert post_samples[leg_tags_base].supported_languages == ("en", "ja")
+    assert post_samples[leg_tags_var].supported_languages == ("en", "ja")
+    assert post_samples[leg_old_base].supported_languages == ("en-gb",)
+    assert json.loads((voice_dir / "LegTagged" / "voice.json").read_text(encoding="utf-8"))[
+        "supported_languages"
+    ] == ["en", "ja"]
+    assert "supported_languages" not in json.loads(
+        (voice_dir / "LegOldRegion" / "voice.json").read_text(encoding="utf-8")
+    )
+
+    # 4) Corrupt explicit supported_languages metadata must NEVER widen eligibility (must never fall back to language).
+    for idx, corrupt_val in enumerate(["vi", [], None, 123, ["vi", "bogus"], ["nl"]]):
+        corrupt_id = create_omni_preset(voice_dir, f"Corrupt{idx}", {"neutral": n1}, language="vi")
+        c_path = voice_dir / f"Corrupt{idx}" / "voice.json"
+        c_data = json.loads(c_path.read_text(encoding="utf-8"))
+        c_data["supported_languages"] = corrupt_val
+        c_path.write_text(json.dumps(c_data, ensure_ascii=False), encoding="utf-8")
+        assert all(s.id != corrupt_id and s.base_voice_id != corrupt_id for s in read_omni_samples(voice_dir))
+        with pytest.raises(FileNotFoundError):
+            get_omni_preset(voice_dir, corrupt_id)
+
+    # Corrupt legacy supported_languages is skipped safely without deleting or widening eligibility.
+    corrupt_leg = "4" * 32
+    _write_legacy_folder(
+        voice_dir,
+        corrupt_leg,
+        {"label": "CorruptLeg", "language": "vi", "text": "Bad.", "supported_languages": ["nl"]},
+        mtime_ns=1_003,
+    )
+    assert corrupt_leg not in {s.id for s in read_omni_samples(voice_dir)}
+    mig2 = migrate_legacy_omni_presets(voice_dir)
+    assert corrupt_leg in mig2.skipped
+    assert (voice_dir / corrupt_leg / "voice.json").is_file()

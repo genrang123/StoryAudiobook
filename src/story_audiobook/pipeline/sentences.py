@@ -4,15 +4,15 @@ from typing import Any
 
 __all__ = ['numbered_sentences']
 
-_OPEN_TO_CLOSE = {'“': '”', '«': '»', '「': '」', '『': '』', '‘': '’'}
+_OPEN_TO_CLOSE = {'“': '”', '„': '“', '«': '»', '「': '」', '『': '』', '‘': '’'}
 _CLOSERS = frozenset(_OPEN_TO_CLOSE.values())
 _PAREN_OPEN_TO_CLOSE = {'(': ')', '（': '）', '[': ']', '【': '】'}
 _PAREN_CLOSERS = frozenset(_PAREN_OPEN_TO_CLOSE.values())
-_DIALOGUE_INNER_PUNCT = frozenset('.!?,;:…‥—–。！？，；：．｡')
-_TERMINAL_PUNCT = frozenset('.!?…。！？．｡‥')
+_DIALOGUE_INNER_PUNCT = frozenset('.!?,;:…‥—–。！？，；：．｡،؛؟।॥')
+_TERMINAL_PUNCT = frozenset('.!?…。！？．｡‥؟۔।॥')
 _CLOSE_ATTACH = frozenset(')]}）］｝】〉》’\'"”»」』')
 _QUOTE_CLOSERS_FOR_LOWER_GUARD = frozenset('’\'"”»」』')
-_QUOTE_TRAIL_PUNCT = frozenset('.,!?;:。，！？；：…‥')
+_QUOTE_TRAIL_PUNCT = frozenset('.,!?;:。，！？；：…‥،؛؟।॥')
 _QUOTE_BRIDGE_ONLY = frozenset('—–-([（【')
 _ALWAYS_PRE_ABBREVS = frozenset({
     'mr', 'mrs', 'ms', 'mx', 'dr', 'prof', 'rev', 'fr', 'sgt', 'capt', 'lt',
@@ -74,6 +74,8 @@ def _is_dialogue_quote(text: str, p_start: int, p_end: int, open_idx: int, close
         k -= 1
     if k >= p_start and text[k] in ',:;—–，：；':
         return True
+    if k < p_start and any('\u0e00' <= ch <= '\u0e7f' for ch in inner):
+        return True
 
     q_hi = close_idx + 1
     if q_hi < p_end and text[q_hi] in ',!?;，；！？':
@@ -114,6 +116,10 @@ def _dialogue_spans(text: str, p_start: int, p_end: int) -> list[tuple[int, int,
                 and not (i > p_start and text[i - 1].isdigit())
             ):
                 push(i, '"')
+        elif ch == '“' and counts.get('“', 0) > 0:
+            open_idx = pop_to('“')
+            if open_idx is not None and not stack:
+                candidates.append((open_idx, i))
         elif ch in _OPEN_TO_CLOSE:
             if ch == '‘' and i > p_start and text[i - 1].isalnum():
                 continue

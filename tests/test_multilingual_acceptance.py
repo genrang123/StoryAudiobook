@@ -716,7 +716,6 @@ def _grant_consent_and_run_continue(
 ) -> dict[str, Any]:
     run_no = int(detail["active_run_number"])
     lang = str(detail["target_language"])
-    purpose = str(detail["edition"]["purpose"])
     scope_rev = str(detail["scope_revision"])
     vol_id = detail.get("selected_volume_id")
     vol_query = f"?volume_id={vol_id}" if isinstance(vol_id, int) else "?volume_id=all"
@@ -732,7 +731,6 @@ def _grant_consent_and_run_continue(
                 "volume_id": vol_id if isinstance(vol_id, int) else "all",
                 "expected_run_number": run_no,
                 "expected_language": lang,
-                "expected_purpose": purpose,
                 "scope_revision": scope_rev,
             },
             auth=True,
@@ -750,7 +748,6 @@ def _grant_consent_and_run_continue(
             "volume_id": vol_id if isinstance(vol_id, int) else "all",
             "expected_run_number": run_no,
             "expected_language": lang,
-            "expected_purpose": purpose,
             "scope_revision": scope_rev,
             "expected_endpoint": chat_base_url,
             "expected_model": "local-fixed-chat",
@@ -805,7 +802,22 @@ def test_multilingual_en_original_to_zh_edit_preview_rerun_restore_and_restart(
             project_id = str(imported["id"])
             run_no = int(imported["active_run_number"])
             initial_lang = str(imported["target_language"])
-            assert imported["edition"]["available_languages"] == ["vi", "en", "zh"]
+            assert imported["edition"]["available_languages"] == [
+                "vi",
+                "en",
+                "zh",
+                "ja",
+                "ko",
+                "fr",
+                "de",
+                "es",
+                "it",
+                "pt",
+                "ru",
+                "hi",
+                "th",
+                "id",
+            ]
             assert imported["source_language"] == "en"
             assert chat_srv.counts.total == 0
 
@@ -816,7 +828,6 @@ def test_multilingual_en_original_to_zh_edit_preview_rerun_restore_and_restart(
                 f"/api/projects/{project_id}/edition",
                 body={
                     "language": "en",
-                    "purpose": "personal",
                     "source_language": "en",
                     "expected_run_number": run_no,
                     "expected_language": initial_lang,
@@ -854,6 +865,7 @@ def test_multilingual_en_original_to_zh_edit_preview_rerun_restore_and_restart(
 
             # Verify narrator + both speaking characters (Alice & Bob) are cast with distinct EN voices
             _, en_voices_panel = _http_json(server_1, "GET", f"/api/projects/{project_id}/voices?language=en")
+            assert "purpose" not in en_voices_panel
             en_roles = en_voices_panel["roles"]
             speaker_labels = {str(r["label"]) for r in en_roles}
             assert "Alice" in speaker_labels and "Bob" in speaker_labels, f"Missing speakers: {en_roles}"
@@ -887,7 +899,6 @@ def test_multilingual_en_original_to_zh_edit_preview_rerun_restore_and_restart(
                 f"/api/projects/{project_id}/edition",
                 body={
                     "language": "zh",
-                    "purpose": "personal",
                     "expected_run_number": run_no,
                     "expected_language": "en",
                 },
@@ -931,6 +942,7 @@ def test_multilingual_en_original_to_zh_edit_preview_rerun_restore_and_restart(
 
             # Step 5: Manually edit a Mandarin dialogue sentence & verify retained previous export
             _, zh_reader = _http_json(server_1, "GET", f"/api/projects/{project_id}/chapters/{ch1_id}/reader?language=zh")
+            assert "purpose" not in zh_reader
             assert zh_reader["editable"] is True
             alice_card = next(
                 card for card in zh_reader["cards"] if card.get("speaker_label") == "Alice"
@@ -1163,7 +1175,7 @@ def test_multilingual_edition_guards_and_original_immutability(
                 "PATCH",
                 f"/api/projects/{project_id}/edition",
                 body={
-                    "language": "fr",
+                    "language": "sv",
                     "expected_run_number": run_no,
                     "expected_language": initial_lang,
                 },
@@ -1207,7 +1219,6 @@ def test_multilingual_edition_guards_and_original_immutability(
                 f"/api/projects/{project_id}/edition",
                 body={
                     "language": "en",
-                    "purpose": "personal",
                     "source_language": "en",
                     "volume_id": 1,
                     "expected_run_number": run_no,
@@ -1227,6 +1238,7 @@ def test_multilingual_edition_guards_and_original_immutability(
             assert st_ok == 200
 
             _, en_reader = _http_json(server, "GET", f"/api/projects/{project_id}/chapters/{ch1_id}/reader?language=en")
+            assert "purpose" not in en_reader
             assert en_reader["editable"] is False
             card0 = en_reader["cards"][0]
             span_id = int(card0["span_id"])
@@ -1331,7 +1343,6 @@ def test_multilingual_acceptance_browser_e2e(
                 f"/api/projects/{project_id}/edition",
                 body={
                     "language": "en",
-                    "purpose": "personal",
                     "source_language": "en",
                     "volume_id": 1,
                     "expected_run_number": run_no,
@@ -1358,7 +1369,6 @@ def test_multilingual_acceptance_browser_e2e(
                 f"/api/projects/{project_id}/edition",
                 body={
                     "language": "zh",
-                    "purpose": "personal",
                     "expected_run_number": run_no,
                     "expected_language": "en",
                 },

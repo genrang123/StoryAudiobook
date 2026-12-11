@@ -17,7 +17,7 @@ PyPI SDK ``supertonic==1.3.1``):
   - (e) expressly and intelligibly disclaiming that generated content is machine-generated
     when placed in any context;
   - (g) no impersonation / deepfakes without consent (custom/cloned/mixed voice styles
-    are excluded from commercial eligibility);
+    are not exposed);
   - (a)–(m) lawful use and anti-harm restrictions.
 - Open RAIL-M Section 9 provides the model "AS IS" with no warranty of title or
   non-infringement (no third-party legal guarantee).
@@ -25,9 +25,9 @@ PyPI SDK ``supertonic==1.3.1``):
 Application scope:
 - Only English (``en``) is exposed and permitted in this application (Mandarin ``zh``
   is not supported by Supertonic 3, and broader languages are intentionally out of scope).
-- Only the 10 official unmodified stock voice styles (``F1``–``F5``, ``M1``–``M5``)
-  verified by exact size + SHA-256 are eligible for commercial output. Cloned, mixed,
-  Voice Builder, or custom style files are strictly excluded.
+- Only the 10 official stock voice styles (``F1``–``F5``, ``M1``–``M5``) pinned by exact
+  size + SHA-256 are exposed for English synthesis. Cloned, mixed, Voice Builder, or
+  custom style files are excluded.
 """
 
 from __future__ import annotations
@@ -45,7 +45,6 @@ __all__ = [
     "SUPERTONIC_DISCLOSURE_NOTICE",
     "SUPERTONIC_ENGINE_ID",
     "SUPERTONIC_ENGINE_LABEL",
-    "SUPERTONIC_LICENSE_BASIS",
     "SUPERTONIC_LICENSE_SHA256",
     "SUPERTONIC_MODEL_SUBDIR",
     "SUPERTONIC_REPO_ID",
@@ -60,7 +59,6 @@ __all__ = [
     "discover_supertonic_voices",
     "resolve_supertonic_style_path",
     "sanitize_supertonic_english_text",
-    "supertonic_policy_summary",
 ]
 
 SUPERTONIC_ENGINE_ID = "supertonic"
@@ -69,7 +67,6 @@ SUPERTONIC_MODEL_SUBDIR = "Supertonic3"
 SUPERTONIC_REPO_ID = "Supertone/supertonic-3"
 SUPERTONIC_REVISION = "3cadd1ee6394adea1bd021217a0e650ede09a323"
 SUPERTONIC_SDK_PACKAGE = "supertonic==1.3.1"
-SUPERTONIC_LICENSE_BASIS = "supertonic_3_openrail_m_stock_en_presets"
 SUPERTONIC_ALLOWED_LANGUAGES: tuple[str, ...] = ("en",)
 
 SUPERTONIC_LICENSE_SHA256 = "0d944a9110fed9a9602d60e0423a272903e7bd21ab060490774efc77c2275e9f"
@@ -79,8 +76,8 @@ SUPERTONIC_DISCLOSURE_NOTICE = (
     "in generated output (Section 6) subject to Attachment A use restrictions, including "
     "expressly disclosing that audio is machine-generated (Attachment A(e)) and prohibiting "
     "impersonation/unauthorized voice cloning (Attachment A(g)). Provided AS IS with no "
-    "third-party legal guarantee; only unmodified official stock presets (F1–F5, M1–M5) "
-    "for English (en) are eligible."
+    "third-party legal guarantee; only official stock presets (F1–F5, M1–M5) "
+    "for English (en) are exposed."
 )
 
 
@@ -392,23 +389,3 @@ def sanitize_supertonic_english_text(text: str, text_processor: _TextProcessorLi
     if not cleaned:
         raise ValueError("Text contains no speakable characters supported by Supertonic 3.")
     return cleaned
-
-
-def supertonic_policy_summary() -> dict[str, Any]:
-    """Return zero-disk commercial policy summary for Supertonic 3 (EN stock presets only)."""
-    return {
-        "engine": SUPERTONIC_ENGINE_ID,
-        "status": "conditional_shipped_presets",
-        "supports_commercial": True,
-        "license_basis": SUPERTONIC_LICENSE_BASIS,
-        "allowed_languages": list(SUPERTONIC_ALLOWED_LANGUAGES),
-        "shipped_preset_count": len(SUPERTONIC_STOCK_PRESETS),
-        "disclosure_required": True,
-        "third_party_legal_guarantee": False,
-        "reason": (
-            "Supertonic 3 (tiếng Anh, 10 giọng preset gốc F1–F5 & M1–M5): giấy phép BigScience Open RAIL-M "
-            "(Mục 6 không yêu cầu quyền với âm thanh đầu ra, tuân thủ Phụ lục A gồm công bố nội dung do máy "
-            "tạo và không mạo danh/nhái giọng; không có bảo đảm pháp lý từ bên thứ ba). Chỉ chấp nhận bộ tệp "
-            "ONNX + style gốc đã ghim mã băm; loại trừ mọi giọng tùy chỉnh/nhái/trộn."
-        ),
-    }

@@ -1,8 +1,8 @@
-"""Edition-scoped merged export retention ('previous'), safe paths, and download provenance checks."""
+"""Edition-scoped merged export retention ('previous') and safe path verification."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, Any
 
 from ..json_types import is_dict, is_list
 from .audio_integrity import (
@@ -26,11 +26,9 @@ from .audio_integrity import (
 )
 
 if TYPE_CHECKING:
-    from .commercial_provenance import CommercialCheckResult
     from .store import Project
 
 __all__ = [
-    "CommercialDownloadDecision",
     "PREVIOUS_DIR_NAME",
     "PREVIOUS_SETTING_PREFIX",
     "PreviousExportReceipt",
@@ -38,14 +36,12 @@ __all__ = [
     "archive_current_export_as_previous",
     "archive_exports_for_chapter",
     "canonical_scope",
-    "check_commercial_download_allowed",
     "commit_published_export",
     "is_reparse_or_symlink",
     "merged_filename_for_scope",
     "normalize_media_language",
     "parse_previous_export_receipt",
     "previous_setting_key",
-    "read_edition_purpose",
     "resolve_previous_export",
     "safe_edition_audio_dir",
     "safe_previous_dir",
@@ -99,17 +95,6 @@ class ResolvedPreviousExport:
     file_size: int
     file_mtime_ns: int
     sha256: str
-
-
-@dataclass(frozen=True)
-class CommercialDownloadDecision:
-    """Server-side fail-closed decision for downloading an audio artifact."""
-
-    allowed: bool
-    purpose: str
-    code: str = ""
-    message: str = ""
-    details: dict[str, Any] | None = None
 
 
 def normalize_media_language(raw: str) -> str:
@@ -225,18 +210,6 @@ def _safe_archive_file_path(previous_dir: Path, scope: str, archive_name: str) -
     except ValueError:
         return None
     return candidate
-
-
-def read_edition_purpose(project: Project, language: str) -> str:
-    """Read persisted usage purpose ('personal' | 'commercial') for an edition, defaulting to 'personal'."""
-    try:
-        norm_lang = normalize_media_language(language)
-    except ValueError:
-        return "personal"
-
-    from .editions import edition_purpose
-
-    return edition_purpose(project, norm_lang)
 
 
 def _parse_chapter_pairs(raw_chapters: object) -> tuple[tuple[int, str], ...] | None:
@@ -357,46 +330,6 @@ def _cleanup_old_archives(previous_dir: Path, scope: str, *, keep_name: str | No
         except OSError:
             # Windows may keep an old archived MP3 open while a client finishes streaming.
             pass
-
-
-def _collect_chapter_provenance_snapshot(
-    project: Project,
-    version: str,
-    chapters: tuple[tuple[int, str], ...],
-) -> list[dict[str, Any]]:
-    """Snapshot per-chapter receipt and commercial voice provenance metadata for archived previous exports."""
-    from .commercial_provenance import read_chapter_voice_provenance
-
-    items: list[dict[str, Any]] = []
-    for cid, fp in chapters:
-        entry: dict[str, Any] = {"chapter_id": cid, "fingerprint": fp}
-        raw_ch_receipt = project.setting(f"chapter_audio_receipt:{version}:{cid}")
-        if raw_ch_receipt:
-            try:
-                parsed = json.loads(raw_ch_receipt)
-            except ValueError:
-                parsed = None
-            if is_dict(parsed) and parsed.get("fingerprint") == fp:
-                for key in (
-                    "sha256",
-                    "engine",
-                    "model_identity",
-                    "purpose",
-                    "used_voices",
-                    "voices",
-                    "voice_ids",
-                    "provenance",
-                    "attestation",
-                    "commercial_attestation",
-                ):
-                    if key in parsed:
-                        entry[key] = parsed[key]
-        if "commercial_attestation" not in entry:
-            att = read_chapter_voice_provenance(project, cid, version)
-            if att is not None and att.get("audio_fingerprint") == fp:
-                entry["commercial_attestation"] = dict(att)
-        items.append(entry)
-    return items
 
 
 def archive_current_export_as_previous(
@@ -539,7 +472,8 @@ def archive_current_export_as_previous(
         return None
 
     prev_payload: dict[str, Any] = dict(saved)
-    prev_payload.pop("stale", None)
+    for dropped in ("stale", "purpose", "chapter_provenance", "commercial_manifest"):
+        prev_payload.pop(dropped, None)
     prev_payload["version"] = norm_lang
     prev_payload["scope"] = norm_scope
     prev_payload["filename"] = logical_filename
@@ -548,22 +482,6 @@ def archive_current_export_as_previous(
     prev_payload["sha256"] = verified_sha
     prev_payload["archived_at"] = datetime.now(timezone.utc).isoformat()
     prev_payload["reason"] = reason
-    if "purpose" not in prev_payload:
-        prev_payload["purpose"] = read_edition_purpose(project, norm_lang)
-    if "chapter_provenance" not in prev_payload:
-        prev_payload["chapter_provenance"] = _collect_chapter_provenance_snapshot(
-            project, norm_lang, chapters
-        )
-    if "commercial_manifest" not in prev_payload:
-        from .commercial_provenance import read_merged_commercial_manifest
-
-        merged_manifest = read_merged_commercial_manifest(project, norm_lang, norm_scope)
-        if (
-            merged_manifest is not None
-            and is_valid_sha256(merged_manifest.get("file_sha256"))
-            and hmac.compare_digest(str(merged_manifest["file_sha256"]), verified_sha)
-        ):
-            prev_payload["commercial_manifest"] = dict(merged_manifest)
 
     prev_key = previous_setting_key(norm_lang, norm_scope)
     project.set_setting(prev_key, json.dumps(prev_payload))
@@ -865,205 +783,3 @@ def resolve_previous_export(
         if resolved is not None:
             return resolved
     return None
-
-
-def _decision_from_check_result(
-    result: CommercialCheckResult,
-    *,
-    purpose: str,
-    language: str,
-    artifact_kind: str,
-    default_message: str,
-) -> CommercialDownloadDecision:
-    """Convert an authoritative `CommercialCheckResult` into a `CommercialDownloadDecision` (fail-closed)."""
-    if result.eligible:
-        return CommercialDownloadDecision(allowed=True, purpose=purpose)
-    details: dict[str, Any] = dict(result.details)
-    if result.used_voice_ids:
-        details.setdefault("used_voice_ids", list(result.used_voice_ids))
-    if result.ineligible_voices:
-        details.setdefault("ineligible_voices", dict(result.ineligible_voices))
-    if result.blocked_chapters:
-        details.setdefault("blocked_chapters", list(result.blocked_chapters))
-    if result.blocked_roles:
-        details.setdefault("blocked_roles", list(result.blocked_roles))
-    if result.blocked_exports:
-        details.setdefault("blocked_exports", list(result.blocked_exports))
-    details.setdefault("purpose", purpose)
-    details.setdefault("language", language)
-    details.setdefault("artifact_kind", artifact_kind)
-    return CommercialDownloadDecision(
-        allowed=False,
-        purpose=purpose,
-        code=result.code or "commercial_export_blocked",
-        message=result.reason or default_message,
-        details=details,
-    )
-
-
-def check_commercial_download_allowed(
-    project: Project,
-    *,
-    language: str,
-    artifact_kind: str,
-    chapter_id: int | None = None,
-    scope: str | None = None,
-    file_sha256: str | None = None,
-    receipt_payload: Mapping[str, Any] | None = None,
-    file_handle: BinaryIO | None = None,
-    file_path: Path | None = None,
-) -> CommercialDownloadDecision:
-    """Enforce fail-closed server-side commercial rights check for chapter/merged/previous downloads.
-
-    Personal editions are always allowed. Commercial editions MUST pass actual recorded used-voice
-    provenance verification bound to the exact open handle/digest and archived manifest via
-    `projects.commercial_provenance`.
-    """
-    if artifact_kind not in {"chapter", "merged", "previous"}:
-        return CommercialDownloadDecision(
-            allowed=False,
-            purpose="commercial",
-            code="commercial_export_blocked",
-            message="Loại tệp xuất âm thanh không hợp lệ.",
-            details={"artifact_kind": artifact_kind},
-        )
-    try:
-        norm_lang = normalize_media_language(language)
-    except ValueError:
-        return CommercialDownloadDecision(
-            allowed=False,
-            purpose="commercial",
-            code="invalid_language",
-            message="Mã ngôn ngữ không hợp lệ.",
-            details={"language": language},
-        )
-
-    default_block_msg = (
-        "Bản thu này không đủ bằng chứng quyền thương mại cho tất cả giọng đọc đã dùng "
-        "(hoặc được tạo cho mục đích cá nhân nên không thể xuất thương mại)."
-    )
-
-    from ..speech.commercial_voices import CommercialVoiceError
-    from .commercial_provenance import (
-        check_chapter_commercial_eligibility,
-        check_merged_commercial_eligibility,
-        check_previous_export_commercial_eligibility,
-        is_commercial_project,
-    )
-
-    try:
-        is_commercial = (
-            read_edition_purpose(project, norm_lang) == "commercial"
-            or is_commercial_project(project, version=norm_lang)
-        )
-    except CommercialVoiceError as exc:
-        details_err: dict[str, Any] = dict(exc.details)
-        details_err.setdefault("language", norm_lang)
-        details_err.setdefault("purpose", "commercial")
-        details_err.setdefault("artifact_kind", artifact_kind)
-        return CommercialDownloadDecision(
-            allowed=False,
-            purpose="commercial",
-            code=exc.code or "commercial_export_blocked",
-            message=str(exc) or default_block_msg,
-            details=details_err,
-        )
-
-    if not is_commercial:
-        return CommercialDownloadDecision(allowed=True, purpose="personal")
-
-    try:
-        if artifact_kind == "chapter":
-            if type(chapter_id) is not int or chapter_id <= 0:
-                return CommercialDownloadDecision(
-                    allowed=False,
-                    purpose="commercial",
-                    code="invalid_chapter",
-                    message="Thiếu mã chương hợp lệ để kiểm tra chứng nhận thương mại.",
-                    details={"language": norm_lang, "purpose": "commercial", "artifact_kind": artifact_kind},
-                )
-            res = check_chapter_commercial_eligibility(
-                project,
-                chapter_id,
-                norm_lang,
-                file_handle=file_handle,
-                file_path=file_path,
-                expected_sha256=file_sha256,
-                verify_file_digest=True,
-                require_current=True,
-            )
-            return _decision_from_check_result(
-                res,
-                purpose="commercial",
-                language=norm_lang,
-                artifact_kind=artifact_kind,
-                default_message=default_block_msg,
-            )
-
-        if scope is None:
-            return CommercialDownloadDecision(
-                allowed=False,
-                purpose="commercial",
-                code="invalid_scope",
-                message="Thiếu phạm vi xuất âm thanh để kiểm tra chứng nhận thương mại.",
-                details={"language": norm_lang, "purpose": "commercial", "artifact_kind": artifact_kind},
-            )
-        norm_scope = canonical_scope(scope)
-
-        if artifact_kind == "previous":
-            res = check_previous_export_commercial_eligibility(
-                project,
-                norm_lang,
-                scope=norm_scope,
-                file_handle=file_handle,
-                file_path=file_path,
-                expected_sha256=file_sha256,
-                receipt=receipt_payload,
-                verify_file_digest=True,
-            )
-            return _decision_from_check_result(
-                res,
-                purpose="commercial",
-                language=norm_lang,
-                artifact_kind=artifact_kind,
-                default_message=default_block_msg,
-            )
-
-        res = check_merged_commercial_eligibility(
-            project,
-            norm_lang,
-            norm_scope,
-            file_handle=file_handle,
-            file_path=file_path,
-            expected_sha256=file_sha256,
-            verify_file_digest=True,
-            verify_constituent_chapters=True,
-            require_current_receipt=True,
-        )
-        return _decision_from_check_result(
-            res,
-            purpose="commercial",
-            language=norm_lang,
-            artifact_kind=artifact_kind,
-            default_message=default_block_msg,
-        )
-    except CommercialVoiceError as exc:
-        details_dict: dict[str, Any] = dict(exc.details)
-        details_dict.setdefault("language", norm_lang)
-        details_dict.setdefault("purpose", "commercial")
-        details_dict.setdefault("artifact_kind", artifact_kind)
-        return CommercialDownloadDecision(
-            allowed=False,
-            purpose="commercial",
-            code=exc.code or "commercial_export_blocked",
-            message=str(exc) or default_block_msg,
-            details=details_dict,
-        )
-    except (OSError, ValueError) as exc:
-        return CommercialDownloadDecision(
-            allowed=False,
-            purpose="commercial",
-            code="commercial_export_blocked",
-            message=str(exc) or default_block_msg,
-            details={"language": norm_lang, "purpose": "commercial", "artifact_kind": artifact_kind},
-        )

@@ -1,5 +1,6 @@
 import React from "react";
 import { bindStudioControlProps, useSettingsEvents } from "../../studio/StudioEvents.jsx";
+import { SUPERTONIC_OPENRAIL_LICENSE_URL } from "../../studio/constants.js";
 import {
   SettingsInstallSlot,
   SettingsVoiceLibrarySection,
@@ -18,7 +19,7 @@ const TTS_ENGINE_OPTIONS = [
   { value: "vieneu", label: "VieNeu (tiếng Việt v3 Turbo)", i18n: true },
   { value: "omnivoice", label: "OmniVoice", i18n: false },
   { value: "kokoro", label: "Kokoro ONNX", i18n: false },
-  { value: "espeak", label: "eSpeak NG (CPU · tiếng Anh Mỹ / Quan thoại)", i18n: true },
+  { value: "espeak", label: "eSpeak NG (CPU)", i18n: false },
   { value: "supertonic", label: "Supertonic 3 (CPU · tiếng Anh)", i18n: true },
 ];
 
@@ -177,12 +178,12 @@ export function SettingsTtsPanel() {
             hidden={!hasSession || tts.licenseNoteHidden}
           >
             <span data-i18n="">
-              {t("Xuất bản thương mại với Supertonic 3 (chỉ tiếng Anh, áp dụng cho giọng mẫu đăng ký, không gồm mọi tệp thủ công hay Quan thoại) phải công bố rõ bản đọc do máy tạo (OpenRAIL mục (e)).")}
+              {t("Supertonic 3 phát hành theo giấy phép OpenRAIL; khi chia sẻ hoặc phát hành bản thu, cần tuân thủ điều khoản giấy phép và công bố rõ bản đọc do máy tạo (mục (e)).")}
             </span>{" "}
             <a
               id="settings-tts-license-link"
               className="inline-license-link"
-              href="https://huggingface.co/Supertone/supertonic-3/blob/3cadd1ee6394adea1bd021217a0e650ede09a323/LICENSE"
+              href={SUPERTONIC_OPENRAIL_LICENSE_URL}
               target="_blank"
               rel="noopener noreferrer"
               data-i18n=""

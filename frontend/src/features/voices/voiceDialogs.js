@@ -1,3 +1,7 @@
+import {
+  filterCompatibleCatalogVoices,
+  formatEditionLanguageLabel,
+} from "../../i18n/languages.js";
 import { EMPTY_FEEDBACK, createFeedbackDescriptor } from "../settings/presentation/feedback.js";
 import {
   patchSingleVoiceDialogModel,
@@ -12,19 +16,54 @@ export function createVoiceDialogsModule(ctx) {
     patchVoiceDialogModel(ctx.settingsPresentation, { error: descriptor });
   }
 
+  function resolveDialogTargetLanguage(voicesData) {
+    return actions.getEditionLanguage(state.projectDetail)
+      || (voicesData && typeof voicesData.reading_language === "string" ? voicesData.reading_language.trim().toLowerCase() : "")
+      || (voicesData && typeof voicesData.language === "string" ? voicesData.language.trim().toLowerCase() : "");
+  }
+
+  function getCompatibleDialogCatalog(voicesData) {
+    return filterCompatibleCatalogVoices(voicesData, resolveDialogTargetLanguage(voicesData));
+  }
+
+  function formatDialogTargetLanguageLabel(targetLang) {
+    if (!targetLang) return "";
+    return actions.getEditionLanguageLabel(targetLang)
+      || formatEditionLanguageLabel(targetLang, { t: core.t, locale: core.uiLocale() })
+      || targetLang;
+  }
+
   function voiceDialogCatalogSignature(voicesData) {
-    const catalog = (voicesData && Array.isArray(voicesData.catalog_voices)) ? voicesData.catalog_voices : [];
+    const catalog = getCompatibleDialogCatalog(voicesData);
     if (catalog.length === 0) return "";
-    return catalog.map((v) => `${v.id || ""}\u0000${v.label || ""}`).join("\u0001");
+    return catalog
+      .map((v) => {
+        const langs = Array.isArray(v.supported_languages) ? v.supported_languages.join(",") : (v.language || "");
+        return `${v.id || ""}\u0000${v.label || ""}\u0000${langs}`;
+      })
+      .join("\u0001");
   }
 
   function populateVoiceDialogSelect(voicesData, currentVoiceId) {
-    const catalog = (voicesData && Array.isArray(voicesData.catalog_voices)) ? voicesData.catalog_voices : [];
+    const targetLang = resolveDialogTargetLanguage(voicesData);
+    const catalog = getCompatibleDialogCatalog(voicesData);
     if (catalog.length === 0) {
+      const engine = actions.resolveActiveVoiceEngine(voicesData);
+      let emptyLabel;
+      if (engine === "omnivoice" && voicesData && voicesData.catalog_loaded) {
+        const langLabel = formatDialogTargetLanguageLabel(targetLang);
+        emptyLabel = langLabel
+          ? core.t("Chưa có giọng OmniVoice nào hỗ trợ {language}", { language: langLabel })
+          : core.t("Chưa có giọng OmniVoice nào trong thư viện");
+      } else if (voicesData && voicesData.catalog_loaded) {
+        emptyLabel = core.t("Chưa có giọng đọc phù hợp trong danh mục");
+      } else {
+        emptyLabel = core.t("Chưa nạp danh mục giọng — bấm 'Nạp lại danh mục'");
+      }
       patchVoiceDialogModel(ctx.settingsPresentation, (prev) => ({
         selectOptions: Object.freeze([{
           value: "",
-          label: core.t("Chưa nạp danh mục giọng — bấm 'Nạp lại danh mục'"),
+          label: emptyLabel,
           disabled: false,
         }]),
         selectedVoiceId: "",
@@ -33,19 +72,11 @@ export function createVoiceDialogsModule(ctx) {
       }));
       return;
     }
-    const ed = actions.getDetailEdition(state.projectDetail);
-    const isCommercial = Boolean(ed && String(ed.purpose || "").trim().toLowerCase() === "commercial");
-    const options = catalog.map((v) => {
-      const baseLabel = v.label ? `${v.label} (${v.id})` : v.id;
-      const unverifiedCommercial = isCommercial && (v.commercial_eligible === false || v.rights_status === "unverified" || v.rights_status === "blocked");
-      return {
-        value: v.id,
-        label: unverifiedCommercial
-          ? core.t("{label} · Chưa xác minh quyền bán", { label: baseLabel })
-          : baseLabel,
-        disabled: unverifiedCommercial,
-      };
-    });
+    const options = catalog.map((v) => ({
+      value: v.id,
+      label: v.label ? `${v.label} (${v.id})` : v.id,
+      disabled: false,
+    }));
     let nextSelected = "";
     if (currentVoiceId && catalog.some((v) => v.id === currentVoiceId)) {
       nextSelected = currentVoiceId;
@@ -236,8 +267,35 @@ export function createVoiceDialogsModule(ctx) {
     if ((state.voicesData && state.voicesData.can_edit === false) || actions.isVoiceChooserBlockedByMissingModel(state.voicesData)) return;
 
     const voiceId = (els.voiceDialogSelect && els.voiceDialogSelect.value) || "";
+    const targetLang = resolveDialogTargetLanguage(state.voicesData);
+    const compatibleCatalog = getCompatibleDialogCatalog(state.voicesData);
+    const activeEngine = actions.resolveActiveVoiceEngine(state.voicesData);
     if (!voiceId) {
+      if (activeEngine === "omnivoice" && state.voicesData && state.voicesData.catalog_loaded && compatibleCatalog.length === 0) {
+        const langLabel = formatDialogTargetLanguageLabel(targetLang);
+        if (langLabel) {
+          setVoiceDialogError("", {
+            i18nKey: "Chưa có giọng OmniVoice nào hỗ trợ {language}. Hãy thêm giọng hoặc bật nhãn ngôn ngữ phù hợp.",
+            i18nParams: { language: langLabel },
+          });
+          return;
+        }
+      }
       setVoiceDialogError("", { i18nKey: "Hãy nạp danh mục và chọn một giọng hợp lệ trước khi lưu." });
+      return;
+    }
+    if (
+      activeEngine === "omnivoice" &&
+      state.voicesData &&
+      state.voicesData.catalog_loaded &&
+      !compatibleCatalog.some((v) => v.id === voiceId)
+    ) {
+      const langLabel = formatDialogTargetLanguageLabel(targetLang) || targetLang;
+      setVoiceDialogError("", {
+        i18nKey: "Giọng đã chọn không hỗ trợ ngôn ngữ {language}. Hãy chọn giọng khác.",
+        i18nParams: { language: langLabel },
+      });
+      populateVoiceDialogSelect(state.voicesData, "");
       return;
     }
 
@@ -277,7 +335,7 @@ export function createVoiceDialogsModule(ctx) {
       }
       core.showToast(core.t("Đã cập nhật giọng đọc cho {role}.", { role: actions.voiceRoleLabel(role) }), "success");
       if (actions.isViewingScope(targetProjectId, targetVolumeId)) {
-        actions.loadProject(targetProjectId, targetVolumeId, { silent: true, background: true }).catch(() => {});
+        actions.loadProject(targetProjectId, targetVolumeId, { silent: true, background: true, language: assignLang }).catch(() => {});
       }
 
       const stillSameDialog = isSameVoiceDialogContext(closeSeq, targetProjectId, targetVolumeId, targetRoleKey);
@@ -350,10 +408,8 @@ export function createVoiceDialogsModule(ctx) {
     core.closeModalAndRestoreFocus(els.singleVoiceDialog, { restoreFocus });
   }
 
-  function openSingleVoiceDialog(payload, opener = null) {
-    if (!payload || !payload.voiceId || !els.singleVoiceDialog) return;
-    state.pendingSingleVoice = Object.assign({}, payload);
-    state.singleVoiceBusy = false;
+  function renderSingleVoiceDialogContent(payload) {
+    if (!payload || !payload.voiceId) return;
     const voiceLabel = payload.voiceLabel || payload.voiceId;
     const langLabel = payload.language ? actions.getEditionLanguageLabel(payload.language) : "";
     const overwriteCount = Number(payload.assignedCount || 0);
@@ -365,14 +421,23 @@ export function createVoiceDialogsModule(ctx) {
     if (overwriteCount > 0) parts.push(core.t("Ghi đè {count} vai", { count: overwriteCount }));
 
     patchSingleVoiceDialogModel(ctx.settingsPresentation, {
-      open: true,
-      busy: false,
-      error: EMPTY_FEEDBACK,
       desc,
       targetName: voiceLabel,
       targetMetaHidden: parts.length === 0,
       targetMeta: parts.join(" · "),
     });
+  }
+
+  function openSingleVoiceDialog(payload, opener = null) {
+    if (!payload || !payload.voiceId || !els.singleVoiceDialog) return;
+    state.pendingSingleVoice = Object.assign({}, payload);
+    state.singleVoiceBusy = false;
+    patchSingleVoiceDialogModel(ctx.settingsPresentation, {
+      open: true,
+      busy: false,
+      error: EMPTY_FEEDBACK,
+    });
+    renderSingleVoiceDialogContent(state.pendingSingleVoice);
     notify();
     core.openModalWithReturnFocus(els.singleVoiceDialog, { opener });
   }
@@ -422,6 +487,22 @@ export function createVoiceDialogsModule(ctx) {
     if (detail.job && detail.job.active) {
       core.showToast(core.t("Dự án đang chạy tác vụ nền. Hãy tạm dừng hoặc đợi hoàn tất trước khi đổi giọng."), "error");
       return null;
+    }
+    const targetLang = opts.language || actions.getEditionLanguage(detail) || "vi";
+    if (
+      actions.resolveActiveVoiceEngine(voicesData) === "omnivoice" &&
+      voicesData &&
+      voicesData.catalog_loaded
+    ) {
+      const compatible = filterCompatibleCatalogVoices(voicesData, targetLang);
+      if (!compatible.some((v) => v.id === String(opts.voiceId))) {
+        const langLabel = formatDialogTargetLanguageLabel(targetLang) || targetLang;
+        core.showToast(
+          core.t("Giọng đã chọn không hỗ trợ ngôn ngữ {language}. Hãy chọn giọng khác.", { language: langLabel }),
+          "error",
+        );
+        return null;
+      }
     }
     const scopedRoles = voicesData && Array.isArray(voicesData.roles)
       ? voicesData.roles.filter((r) => r && r.in_scope !== false)
@@ -506,6 +587,7 @@ export function createVoiceDialogsModule(ctx) {
     setSingleVoiceError,
     setSingleVoiceBusy,
     closeSingleVoiceDialog,
+    renderSingleVoiceDialogContent,
     openSingleVoiceDialog,
     submitSingleVoiceRequest,
     requestSingleVoiceAssignment,

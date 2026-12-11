@@ -982,7 +982,6 @@ presentation.render(
     narratorBadge: "",
     lockedBadge: "",
     lockedBadgeTitle: "",
-    rightsBadge: null,
     voiceText: "Giọng Nam",
     voiceTone: "assigned",
     traitsText: "Mạnh mẽ",

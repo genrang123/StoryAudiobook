@@ -197,6 +197,7 @@ def _assert_grouped_folder(
     *,
     expected_label: str,
     expected_wavs: dict[str, float],
+    expected_supported_languages: tuple[str, ...] = ("vi",),
     absent_emotions: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     assert folder.is_dir(), f"Expected folder to exist: {folder}"
@@ -206,6 +207,7 @@ def _assert_grouped_folder(
     assert isinstance(raw_meta, dict)
     meta = cast(dict[str, Any], raw_meta)
     assert meta.get("label") == expected_label
+    assert meta.get("supported_languages") == list(expected_supported_languages)
     assert meta.get("text", "") in ("", None)
 
     for fname, expected_dur in expected_wavs.items():
@@ -380,13 +382,22 @@ assert.equal(distinctFolders.length, 2);
 assert.ok(distinctFolders.every((row) => row.neutral.length === 1));
 
 // Revalidation catches case-insensitive collisions & unsupported flat formats cleanly
-const revalidatedFolders = revalidateRows(distinctFolders, new Set());
+const revalidatedFolders = revalidateRows(
+  distinctFolders.map((row) => ({ ...row, supportedLanguages: ["vi"] })),
+  new Set(),
+);
 assert.equal(revalidatedFolders.every((r) => r.issues.some((i) => i.kind === "duplicate_in_batch")), true);
+// New rows require declared tags, independently of otherwise valid audio/name.
+const untagged = parseFlatFiles([{ name: "Untagged.wav", size: 1024 }]);
+assert.deepEqual(untagged[0].supportedLanguages, []);
+assert.equal(revalidateRows(untagged, new Set())[0].eligible, false);
+assert.ok(revalidateRows(untagged, new Set())[0].issues.some((issue) => issue.kind === "missing_languages"));
 const flatRows = revalidateRows(
   parseFlatFiles([
     { name: "Valid.wav", size: 1024 },
     { name: "Bad.txt", size: 32 },
-  ]),
+  ]).map((row) => ({ ...row, supportedLanguages: ["vi"] })),
+
   new Set(),
 );
 const counts = computeSummaryCounts(flatRows);
@@ -645,6 +656,7 @@ def test_omni_batch_ui_real_browser_e2e(tmp_path: Path) -> None:
     _assert_grouped_folder(
         settings_omni_root / "Minh Anh",
         expected_label="Minh Anh",
+        expected_supported_languages=("vi", "en", "ja"),
         expected_wavs={
             "neutral.wav": 1.2,
             "neutral-2.wav": 1.6,
@@ -657,6 +669,7 @@ def test_omni_batch_ui_real_browser_e2e(tmp_path: Path) -> None:
     _assert_grouped_folder(
         settings_omni_root / "Quốc Bảo",
         expected_label="Quốc Bảo",
+        expected_supported_languages=("fr",),
         expected_wavs={
             "neutral.wav": 1.3,
             "neutral-2.wav": 1.8,
@@ -675,8 +688,17 @@ def test_omni_batch_ui_real_browser_e2e(tmp_path: Path) -> None:
 
     # 3. Verify Studio server created Ha & Khang while leaving project role assignments 100% unchanged!
     studio_omni_root = studio_lib / "omnivoice-voices"
-    assert (studio_omni_root / "Ha" / "neutral.wav").is_file()
-    assert (studio_omni_root / "Khang" / "neutral.wav").is_file()
+    _assert_grouped_folder(
+        studio_omni_root / "Ha",
+        expected_label="Ha",
+        expected_wavs={"neutral.wav": 1.3},
+        expected_supported_languages=("vi", "en"),
+    )
+    _assert_grouped_folder(
+        studio_omni_root / "Khang",
+        expected_label="Khang",
+        expected_wavs={"neutral.wav": 1.7},
+    )
     with Project(studio_project_dir, create=False) as project:
         assignments = project.voice_assignments(TARGET, "omnivoice")
         assert assignments["narrator"][1] == legacy_voice_id

@@ -9,13 +9,6 @@ from typing import Any
 
 from ..chat.chat_client import ChatClient
 from ..errors import PausedError
-from ..projects.commercial_provenance import (
-    assert_chapter_commercial_eligible,
-    assert_merged_commercial_eligible,
-    check_merged_commercial_eligibility,
-    is_commercial_project,
-    record_merged_commercial_manifest,
-)
 from ..projects.registry import SYSTEM_ROLES, SYSTEM_TO_ROLE
 from ..projects.store import (
     Chapter,
@@ -28,7 +21,6 @@ from ..projects.store import (
 )
 from ..projects.volume_prescan import volume_characters
 from ..speech.audio import merge_chapters
-from ..speech.commercial_voices import CommercialVoiceError, filter_commercial_voices
 from ..speech.local_tts import (
     TtsConfig,
     TtsSession,
@@ -796,17 +788,6 @@ def assign_book_voices(
         if pause():
             raise PausedError('Đã tạm dừng phân vai giọng đọc.')
         save_cached_voices(voice_cache_path, tts, version, catalog)
-    commercial_mode = is_commercial_project(project, version=version)
-    if commercial_mode:
-        commercial_catalog, commercial_assessment = filter_commercial_voices(catalog, config=tts)
-        if not commercial_assessment.eligible or not commercial_catalog:
-            raise CommercialVoiceError(
-                commercial_assessment.reason
-                or 'Không có giọng đọc nào đủ điều kiện thương mại cho mô hình và ngôn ngữ hiện tại.',
-                code=commercial_assessment.status,
-                details=commercial_assessment.to_dict(),
-            )
-        catalog = commercial_catalog
     base_voice_ids = {v.id for v in catalog if not v.base_voice_id}
     if not base_voice_ids:
         raise ValueError('Chưa có giọng đọc cho ngôn ngữ này trong danh mục cục bộ.')
@@ -822,13 +803,6 @@ def assign_book_voices(
         and (assignments[role][0] != identity or assignments[role][1] not in base_voice_ids)
     ]
     if locked_invalid:
-        if commercial_mode:
-            raise CommercialVoiceError(
-                'Có vai đang khóa giọng không đủ điều kiện thương mại cho model hiện tại: '
-                + ', '.join(locked_invalid[:8]),
-                code='ineligible_locked_voices',
-                details={'roles': locked_invalid},
-            )
         raise ValueError(
             'Có vai đang khóa giọng không thuộc model hiện tại: ' + ', '.join(locked_invalid[:8])
         )
@@ -840,13 +814,6 @@ def assign_book_voices(
             and (assignments[role][0] != identity or assignments[role][1] not in base_voice_ids)
         ]
         if series_unavailable:
-            if commercial_mode:
-                raise CommercialVoiceError(
-                    'Giọng đã lưu của bộ truyện không đủ điều kiện thương mại trong model hiện tại. '
-                    'Hãy đổi sang giọng thương mại hợp lệ: ' + ', '.join(series_unavailable[:8]),
-                    code='ineligible_series_voices',
-                    details={'roles': series_unavailable},
-                )
             raise ValueError(
                 'Giọng đã lưu của bộ truyện không có trong model hiện tại. '
                 'Chọn lại model cũ hoặc đổi giọng thủ công: ' + ', '.join(series_unavailable[:8])
@@ -1084,12 +1051,10 @@ def merge_export(
         'toan-bo.mp3' if volume_id is None else f'tap-{volume_id:04d}.mp3'
     )
     volumes_count = len(project.volumes())
-    commercial_mode = is_commercial_project(project, version=version)
 
     # Accept an already-valid current export (including legacy merged-only exports), verifying the receipt once.
     if not restart and not rerun:
         existing: Path | None = None
-        existing_scope: str | None = None
         if (
             project.scope_audio_export_path(
                 version,
@@ -1101,7 +1066,6 @@ def merge_export(
             == output
         ):
             existing = output
-            existing_scope = expected_scope
         elif volume_id is None and volumes_count == 1:
             alt_scope = str(chapters[0].volume_id)
             alt_out = project.audio_path(chapters[0].id, version).with_name(f'tap-{chapters[0].volume_id:04d}.mp3')
@@ -1116,7 +1080,6 @@ def merge_export(
                 == alt_out
             ):
                 existing = alt_out
-                existing_scope = alt_scope
         elif volume_id is not None and volumes_count == 1:
             alt_out = project.audio_path(chapters[0].id, version).with_name('toan-bo.mp3')
             if (
@@ -1130,47 +1093,14 @@ def merge_export(
                 == alt_out
             ):
                 existing = alt_out
-                existing_scope = 'all'
         if existing is not None and existing.is_file() and existing.stat().st_size > 0:
-            reuse_existing = True
-            if commercial_mode:
-                assert existing_scope is not None
-                cached_check = check_merged_commercial_eligibility(
-                    project,
-                    version,
-                    existing_scope,
-                    file_path=existing,
-                    expected_chapters=chapter_ids,
-                    expected_fingerprints=expected_fingerprints,
-                    verify_file_digest=True,
-                    verify_constituent_chapters=True,
-                )
-                if not cached_check.eligible:
-                    has_all_own_chapters = all(
-                        project.audio_current_path(
-                            c.id,
-                            version,
-                            allow_export=False,
-                            expected_fingerprints=expected_fingerprints,
-                        )
-                        is not None
-                        for c in chapters
-                    )
-                    if not has_all_own_chapters:
-                        raise CommercialVoiceError(
-                            cached_check.reason,
-                            code=cached_check.code,
-                            details=cached_check.to_dict(),
-                        )
-                    reuse_existing = False
-            if reuse_existing:
-                if export_txt and version != 'original' and (volume_id is None or volumes_count == 1):
-                    try:
-                        _export_txt(project, progress, version=version)
-                    except ValueError:
-                        pass
-                progress(f'MP3 ghép đã có: {existing}')
-                return existing
+            if export_txt and version != 'original' and (volume_id is None or volumes_count == 1):
+                try:
+                    _export_txt(project, progress, version=version)
+                except ValueError:
+                    pass
+            progress(f'MP3 ghép đã có: {existing}')
+            return existing
 
     missing_audio = [
         c.title for c in chapters
@@ -1183,21 +1113,6 @@ def merge_export(
     ]
     if missing_audio:
         raise ValueError('Còn chương chưa có tệp MP3 riêng để ghép: ' + ', '.join(missing_audio[:8]))
-
-    if commercial_mode:
-        for ch in chapters:
-            ch_expected_fp = (
-                expected_fingerprints.get(ch.id)
-                if expected_fingerprints is not None and ch.id in expected_fingerprints
-                else None
-            )
-            assert_chapter_commercial_eligible(
-                project,
-                ch.id,
-                version,
-                expected_fingerprint=ch_expected_fp,
-                verify_file_digest=True,
-            )
 
     if pause():
         raise PausedError('Đã tạm dừng trước khi ghép MP3 các chương.')
@@ -1242,24 +1157,6 @@ def merge_export(
         output_path=merged,
         retire_scopes=(alt_single_scope,) if alt_single_scope is not None else (),
     )
-    record_merged_commercial_manifest(
-        project,
-        chapters,
-        version,
-        volume_id,
-        file_path=merged,
-    )
-    if commercial_mode:
-        assert_merged_commercial_eligible(
-            project,
-            version,
-            expected_scope,
-            file_path=merged,
-            expected_chapters=chapter_ids,
-            expected_fingerprints=expected_fingerprints,
-            verify_file_digest=True,
-            verify_constituent_chapters=True,
-        )
     if export_txt and version != 'original' and (volume_id is None or volumes_count == 1):
         _export_txt(project, progress, version=version)
     return merged

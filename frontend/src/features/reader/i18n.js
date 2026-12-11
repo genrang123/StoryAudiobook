@@ -1,12 +1,11 @@
+import {
+  BASE_LANGUAGE_KEYS,
+  formatCompareLanguageLabel as formatCompareLanguageLabelShared,
+} from "../../i18n/languages.js";
+
 export const BCP47_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
 
-export const LANGUAGE_LABELS = {
-  vi: "Tiếng Việt",
-  en: "Tiếng Anh",
-  zh: "Tiếng Trung",
-  ja: "Tiếng Nhật",
-  ko: "Tiếng Hàn",
-};
+export const LANGUAGE_LABELS = BASE_LANGUAGE_KEYS;
 
 export const SYSTEM_ROLE_LABELS = {
   narrator: "Người kể chuyện",
@@ -79,9 +78,11 @@ export function createI18nHelpers(services = {}) {
   }
 
   function formatCompareLanguageLabel(code, label = "") {
-    const base = String(code || "").toLowerCase().split("-")[0];
-    if (Object.hasOwn(LANGUAGE_LABELS, base)) return t(LANGUAGE_LABELS[base]);
-    return label || code || "";
+    return formatCompareLanguageLabelShared(code, {
+      fallback: label,
+      t,
+      locale: uiLocale(),
+    });
   }
 
   function formatCardSpeakerText(card) {

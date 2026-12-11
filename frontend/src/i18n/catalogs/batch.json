@@ -88,5 +88,23 @@
     "one": "{count} invalid row will not be saved until fixed or excluded.",
     "other": "{count} invalid rows will not be saved until fixed or excluded."
   },
-  "Không có dòng hợp lệ nào để lưu. Hãy sửa lỗi ở danh sách xem trước trước khi lưu.": "No eligible rows to save. Fix issues in the review list before saving."
+  "Không có dòng hợp lệ nào để lưu. Hãy sửa lỗi ở danh sách xem trước trước khi lưu.": "No eligible rows to save. Fix issues in the review list before saving.",
+  "Ngôn ngữ hỗ trợ": "Supported languages",
+  "Bắt buộc": "Required",
+  "Chọn ít nhất 1 ngôn ngữ hỗ trợ.": "Select at least 1 supported language.",
+  "Ngôn ngữ hỗ trợ cho {name}": "Supported languages for {name}",
+  "Tiếng Việt": "Vietnamese",
+  "Tiếng Anh (Mỹ)": "English (US)",
+  "Quan thoại (Giản thể)": "Mandarin (Simplified)",
+  "Tiếng Nhật": "Japanese",
+  "Tiếng Hàn": "Korean",
+  "Tiếng Pháp": "French",
+  "Tiếng Đức": "German",
+  "Tiếng Tây Ban Nha": "Spanish",
+  "Tiếng Ý": "Italian",
+  "Tiếng Bồ Đào Nha": "Portuguese",
+  "Tiếng Nga": "Russian",
+  "Tiếng Hindi": "Hindi",
+  "Tiếng Thái": "Thai",
+  "Tiếng Indonesia": "Indonesian"
 }

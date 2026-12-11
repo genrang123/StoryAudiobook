@@ -22,9 +22,11 @@ import pytest
 from story_audiobook.pipeline.voice_policy import save_voice_policy
 from story_audiobook.pipeline.workflow import TARGET
 from story_audiobook.projects import project_runs
+from story_audiobook.projects.editions import record_volume_source_language, set_selected_edition_language
 from story_audiobook.projects.importers import DraftChapter
 from story_audiobook.projects.store import AnalysisSpan, Project
 from story_audiobook.speech.local_tts import TtsConfig, Voice, model_identity
+from story_audiobook.speech.omni_presets import read_omni_samples
 from story_audiobook.web import WebServer, WebService, create_server
 from story_audiobook.web import omni_upload
 from story_audiobook.web.i18n import LOCALE_HEADER
@@ -247,7 +249,8 @@ def test_create_get_patch_multi_neutral_optional_emotions_and_preview_cache(tmp_
         assert st_a == 201, raw_a.decode("utf-8", errors="replace")
         data_a = json.loads(raw_a.decode("utf-8"))
         assert data_a["count"] == 1
-        assert set(data_a["voice"].keys()) == {"id", "label", "language"}
+        assert set(data_a["voice"].keys()) == {"id", "label", "language", "supported_languages"}
+        assert data_a["voice"]["supported_languages"] == ["vi"]
         id_a = data_a["voice"]["id"]
 
         # GET detail for voice A
@@ -260,6 +263,7 @@ def test_create_get_patch_multi_neutral_optional_emotions_and_preview_cache(tmp_
         assert ga["id"] == id_a
         assert ga["label"] == "An Nhiên"
         assert ga["language"] == "vi"
+        assert ga["supported_languages"] == ["vi"]
         assert ga["revision"]
         assert ga["samples"] == {"neutral": 1, "happy": 0, "sad": 0, "angry": 0}
 
@@ -938,5 +942,537 @@ def test_concurrent_manual_assign_and_delete_is_linearizable(tmp_path: Path) -> 
                 assert delete_status == 200
                 assert assign_status == 400
                 assert assign_body["code"] == "voice_not_in_catalog"
+    finally:
+        _stop_server(server, thread)
+
+
+# ---------------------------------------------------------------------------
+# 6. Tag-only PATCH, omitted retention, active job protection, & primary removal
+# ---------------------------------------------------------------------------
+
+
+def test_tag_only_patch_retains_audio_protects_active_jobs_and_removes_primary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lib_dir = tmp_path / "lib"
+    machine, _, _ = _omnivoice_machine(tmp_path, lib_dir)
+    svc = WebService(lib_dir, machine=machine, which_fn=lambda _: None)
+
+    stage_calls: list[int] = []
+    real_stage = omni_upload.stage_validated_omni_samples
+
+    def _spied_stage(*args: Any, **kwargs: Any) -> Any:
+        stage_calls.append(1)
+        return real_stage(*args, **kwargs)
+
+    monkeypatch.setattr(omni_upload, "stage_validated_omni_samples", _spied_stage)
+
+    server = create_server(library_dir=lib_dir, port=0, service=svc)
+    thread = _start_server(server)
+    try:
+        wav_n = _make_wav_bytes(duration_s=1.2, freq_hz=350.0)
+        wav_h = _make_wav_bytes(duration_s=1.2, freq_hz=550.0)
+        ct_c, body_c = _encode_multipart(
+            [
+                ("name", "Hải Yến".encode("utf-8"), None, None),
+                ("supported_languages", b'["vi", "en"]', None, None),
+                ("neutral", wav_n, "n.wav", "audio/wav"),
+                ("happy", wav_h, "h.wav", "audio/wav"),
+            ]
+        )
+        st_c, _, raw_c = _http(
+            server,
+            "POST",
+            "/api/tts/omnivoice/voices",
+            body=body_c,
+            headers={"Content-Type": ct_c},
+            auth=True,
+        )
+        assert st_c == 201
+        vid = json.loads(raw_c.decode("utf-8"))["voice"]["id"]
+        assert len(stage_calls) == 1
+
+        det1 = json.loads(_http(server, "GET", f"/api/tts/omnivoice/voices/{vid}")[2].decode("utf-8"))["voice"]
+        rev1 = det1["revision"]
+        assert det1["language"] == "vi"
+        assert det1["supported_languages"] == ["vi", "en"]
+
+        folder = svc.omni_voice_dir / "Hải Yến"
+        n_sha = _sha256(folder / "neutral.wav")
+        h_sha = _sha256(folder / "happy.wav")
+        initial_audio_rev = {
+            s.id: s.audio_revision for s in read_omni_samples(svc.omni_voice_dir)
+        }
+
+        # 1) Omitting supported_languages on PATCH retains ['vi', 'en']
+        ct_ren, body_ren = _encode_multipart(
+            [
+                ("revision", rev1.encode("utf-8"), None, None),
+                ("name", "Hải Yến Mới".encode("utf-8"), None, None),
+            ]
+        )
+        st_ren, _, raw_ren = _http(
+            server,
+            "PATCH",
+            f"/api/tts/omnivoice/voices/{vid}",
+            body=body_ren,
+            headers={"Content-Type": ct_ren},
+            auth=True,
+        )
+        assert st_ren == 200
+        ren_voice = json.loads(raw_ren.decode("utf-8"))["voice"]
+        assert ren_voice["label"] == "Hải Yến Mới"
+        assert ren_voice["supported_languages"] == ["vi", "en"]
+        rev2 = ren_voice["revision"]
+        assert len(stage_calls) == 1  # no audio staging!
+
+        folder = svc.omni_voice_dir / "Hải Yến Mới"
+        assert _sha256(folder / "neutral.wav") == n_sha
+        assert _sha256(folder / "happy.wav") == h_sha
+
+        # 2) Invalid supported_languages on PATCH rejected BEFORE transcode/writes (even with audio)
+        for bad_tags in (b"[]", b'["xx"]', b"bad-json", b'{"en":1}'):
+            ct_bad, body_bad = _encode_multipart(
+                [
+                    ("revision", rev2.encode("utf-8"), None, None),
+                    ("supported_languages", bad_tags, None, None),
+                    ("sad", wav_h, "s.wav", "audio/wav"),
+                ]
+            )
+            st_bad, _, raw_bad = _http(
+                server,
+                "PATCH",
+                f"/api/tts/omnivoice/voices/{vid}",
+                body=body_bad,
+                headers={"Content-Type": ct_bad},
+                auth=True,
+                locale="en",
+            )
+            assert st_bad == 400
+            err_bad = json.loads(raw_bad.decode("utf-8"))
+            assert err_bad["code"] == "invalid_supported_languages"
+            assert not _VN_DIACRITIC_RE.search(err_bad["error"])
+        assert len(stage_calls) == 1
+        assert not (folder / "sad.wav").exists()
+
+        # 3) Stale revision on tag-only PATCH -> 409 stale_revision
+        ct_stale, body_stale = _encode_multipart(
+            [
+                ("revision", rev1.encode("utf-8"), None, None),
+                ("supported_languages", b'["en", "ja"]', None, None),
+            ]
+        )
+        st_stale, _, raw_stale = _http(
+            server,
+            "PATCH",
+            f"/api/tts/omnivoice/voices/{vid}",
+            body=body_stale,
+            headers={"Content-Type": ct_stale},
+            auth=True,
+        )
+        assert st_stale == 409
+        assert json.loads(raw_stale.decode("utf-8"))["code"] == "stale_revision"
+
+        # 4) Active OmniVoice job blocks tag-only PATCH -> 409 voice_in_use
+        from story_audiobook.web.service import _ProjectJob  # pyright: ignore[reportPrivateUsage]
+
+        omni_job = _ProjectJob(
+            project_id="dummy",
+            status="running",
+            mode="single",
+            phase="synthesize_audio",
+            tts_engine="omnivoice",
+        )
+        with svc._lock:  # pyright: ignore[reportPrivateUsage]
+            svc._jobs["dummy"] = omni_job  # pyright: ignore[reportPrivateUsage]
+        try:
+            ct_busy, body_busy = _encode_multipart(
+                [
+                    ("revision", rev2.encode("utf-8"), None, None),
+                    ("supported_languages", b'["en", "ja"]', None, None),
+                ]
+            )
+            st_busy, _, raw_busy = _http(
+                server,
+                "PATCH",
+                f"/api/tts/omnivoice/voices/{vid}",
+                body=body_busy,
+                headers={"Content-Type": ct_busy},
+                auth=True,
+                locale="en",
+            )
+            assert st_busy == 409
+            busy_err = json.loads(raw_busy.decode("utf-8"))
+            assert busy_err["code"] == "voice_in_use"
+            assert not _VN_DIACRITIC_RE.search(busy_err["error"])
+        finally:
+            with svc._lock:  # pyright: ignore[reportPrivateUsage]
+                svc._jobs.clear()  # pyright: ignore[reportPrivateUsage]
+
+        # 5) Tag-only PATCH removing primary ('vi') -> ['en', 'ja']:
+        #    audio bytes & audio_revision untouched, reference language stays 'vi', ineligible for 'vi'!
+        ct_tag, body_tag = _encode_multipart(
+            [
+                ("revision", rev2.encode("utf-8"), None, None),
+                ("supported_languages", b'["en", "ja"]', None, None),
+            ]
+        )
+        st_tag, _, raw_tag = _http(
+            server,
+            "PATCH",
+            f"/api/tts/omnivoice/voices/{vid}",
+            body=body_tag,
+            headers={"Content-Type": ct_tag},
+            auth=True,
+        )
+        assert st_tag == 200, raw_tag.decode("utf-8", errors="replace")
+        tag_voice = json.loads(raw_tag.decode("utf-8"))["voice"]
+        assert tag_voice["language"] == "vi"
+        assert tag_voice["supported_languages"] == ["en", "ja"]
+        assert tag_voice["revision"] != rev2
+        assert len(stage_calls) == 1
+        assert _sha256(folder / "neutral.wav") == n_sha
+        assert _sha256(folder / "happy.wav") == h_sha
+        assert {
+            s.id: s.audio_revision for s in read_omni_samples(svc.omni_voice_dir)
+        } == initial_audio_rev
+
+        # Ineligible for removed primary 'vi', eligible for 'en' & 'ja', global list still sees it
+        assert json.loads(_http(server, "GET", "/api/tts/omnivoice/voices?language=vi")[2].decode("utf-8"))["count"] == 0
+        assert json.loads(_http(server, "GET", "/api/tts/omnivoice/voices?language=en")[2].decode("utf-8"))["voices"][0]["id"] == vid
+        assert json.loads(_http(server, "GET", "/api/tts/omnivoice/voices?language=ja")[2].decode("utf-8"))["voices"][0]["id"] == vid
+        assert json.loads(_http(server, "GET", "/api/tts/omnivoice/voices")[2].decode("utf-8"))["voices"][0]["supported_languages"] == ["en", "ja"]
+    finally:
+        _stop_server(server, thread)
+
+
+# ---------------------------------------------------------------------------
+# 7. Multi-target shared ID, emotion variants, mismatch & fallback after retag
+# ---------------------------------------------------------------------------
+
+
+def _make_en_espeak_bundle(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "espeak-ng.exe").write_bytes(b"MZ-fake-espeak")
+    data = root / "espeak-ng-data"
+    (data / "voices" / "!v").mkdir(parents=True, exist_ok=True)
+    (data / "lang" / "gmw").mkdir(parents=True, exist_ok=True)
+    for core in ("phondata", "phontab", "phonindex", "intonations"):
+        (data / core).write_bytes(b"espeak-core")
+    (data / "voices" / "!v" / "m1").write_text("name m1\n", encoding="utf-8")
+    (data / "en_dict").write_bytes(b"espeak-en")
+    (data / "lang" / "gmw" / "en-US").write_text("name English (America)\nlanguage en-us\n", encoding="utf-8")
+    return root
+
+
+def test_multi_target_shared_id_emotion_variants_mismatch_and_fallback_after_retag(
+    tmp_path: Path,
+) -> None:
+    lib_dir = tmp_path / "lib"
+    machine, omni_cfg, _ = _omnivoice_machine(tmp_path, lib_dir)
+    espeak_dir = _make_en_espeak_bundle(tmp_path / "espeak-ng")
+    machine.setValue("tts/profiles/espeak/python", sys.executable)
+    machine.setValue("tts/profiles/espeak/model", str(espeak_dir))
+    machine.setValue("tts/profiles/espeak/device", "cpu")
+
+    synth_calls: list[tuple[str, str, str, str]] = []
+    synth_wav = _make_wav_bytes(duration_s=1.1, freq_hz=480.0)
+
+    def _fake_synth(cfg: TtsConfig, voice_id: str, lang: str, text: str) -> tuple[bytes, str]:
+        synth_calls.append((cfg.engine, voice_id, lang, text))
+        return synth_wav, "audio/wav"
+
+    svc = WebService(lib_dir, machine=machine, which_fn=lambda _: "ffmpeg")
+    controller = WebStudioController(
+        svc,
+        load_catalog_fn=_forbidden_catalog,
+        synthesize_preview_fn=_fake_synth,
+    )
+
+    # Create a project with source_language='ja' and target editions 'vi' & 'en'
+    # to prove eligibility matches TARGET edition (not source sample 'ja').
+    proj_dir = lib_dir / "multi-lang-book"
+    src_file = tmp_path / "ja_src.txt"
+    ja_text = "こんにちは。嬉しい朝だ。"
+    src_file.write_text(ja_text, encoding="utf-8")
+    with Project(proj_dir, create=True) as proj:
+        proj.set_setting("project_title", "Multi Target Book")
+        proj.append_volume(src_file, [DraftChapter("Ch 1", ja_text)])
+        vol_id = proj.volumes()[0].id
+        ch = proj.chapters()[0]
+        record_volume_source_language(proj, vol_id, "ja", origin="manual")
+        split_at = len("こんにちは。")
+        with proj.script_transaction():
+            proj.apply_analysis(
+                ch.id,
+                0,
+                len(ja_text),
+                [
+                    AnalysisSpan(0, split_at, "narrator", ""),
+                    AnalysisSpan(split_at, len(ja_text), "character", "Hero"),
+                ],
+                [],
+                {},
+            )
+            proj.db.execute("INSERT OR REPLACE INTO chapter_runs VALUES (?,'analyze','','done')", (ch.id,))
+            sp_narr, sp_hero = proj.spans(ch.id)
+            proj.db.execute(
+                "UPDATE spans SET segment_type='dialogue', emotion='happy' WHERE id=?",
+                (sp_hero.id,),
+            )
+            proj.save_generated(ch.id, "vi", {sp_narr.id: "Xin chào.", sp_hero.id: "Buổi sáng thật vui."})
+            proj.save_generated(ch.id, "en", {sp_narr.id: "Hello.", sp_hero.id: "What a happy morning."})
+            proj.db.execute("INSERT OR REPLACE INTO chapter_runs VALUES (?,'translate','vi','done')", (ch.id,))
+            proj.db.execute("INSERT OR REPLACE INTO chapter_runs VALUES (?,'translate','en','done')", (ch.id,))
+        # Explicitly pin OmniVoice on 'vi', leave 'en' unpinned (global is OmniVoice)
+        proj.set_setting("edition_tts_engine:vi", "omnivoice")
+        set_selected_edition_language(proj, "vi")
+        # Seed an existing synthesized MP3 on disk for 'vi' so we verify existing audio stays untouched
+        vi_mp3 = proj.audio_path(ch.id, "vi")
+        vi_mp3.parent.mkdir(parents=True, exist_ok=True)
+        vi_mp3.write_bytes(b"ID3-EXISTING-VI-AUDIO")
+        vi_mp3_sha = _sha256(vi_mp3)
+
+    server = create_server(library_dir=lib_dir, port=0, service=svc, studio_controller=controller)
+    thread = _start_server(server)
+    try:
+        wav_n = _make_wav_bytes(duration_s=1.2, freq_hz=330.0)
+        wav_h = _make_wav_bytes(duration_s=1.2, freq_hz=590.0)
+        ct_up, body_up = _encode_multipart(
+            [
+                ("name", "Linh Đa Ngữ".encode("utf-8"), None, None),
+                ("supported_languages", b'["vi", "en"]', None, None),
+                ("neutral", wav_n, "n.wav", "audio/wav"),
+                ("happy", wav_h, "h.wav", "audio/wav"),
+            ]
+        )
+        st_up, _, raw_up = _http(
+            server, "POST", "/api/tts/omnivoice/voices", body=body_up, headers={"Content-Type": ct_up}, auth=True
+        )
+        assert st_up == 201
+        speaker_id = json.loads(raw_up.decode("utf-8"))["voice"]["id"]
+        happy_variant = next(
+            s for s in read_omni_samples(omni_cfg.voice_dir)
+            if s.base_voice_id == speaker_id and s.emotion == "happy"
+        )
+
+        # 1) Both 'vi' (first tag) and 'en' (second tag) see the same shared speaker ID & supported_languages,
+        #    even though volume source_language is 'ja'!
+        for target_ed in ("vi", "en"):
+            st_v, _, raw_v = _http(server, "GET", f"/api/projects/multi-lang-book/voices?language={target_ed}")
+            assert st_v == 200
+            v_data = json.loads(raw_v.decode("utf-8"))
+            assert v_data["engine"] == "omnivoice"
+            assert [v["id"] for v in v_data["catalog_voices"]] == [speaker_id]
+            assert v_data["catalog_voices"][0]["supported_languages"] == ["vi", "en"]
+
+            # Manual role assign succeeds for both target editions
+            st_as, _, raw_as = _http(
+                server,
+                "POST",
+                "/api/projects/multi-lang-book/voices/assign",
+                body={
+                    "expected_run_number": 1,
+                    "language": target_ed,
+                    "role": "narrator",
+                    "voice_id": speaker_id,
+                    "locked": True,
+                },
+                auth=True,
+            )
+            assert st_as == 200, raw_as.decode("utf-8", errors="replace")
+
+            # Apply-single succeeds for both target editions using the same stable ID
+            st_sg, _, raw_sg = _http(
+                server,
+                "POST",
+                "/api/projects/multi-lang-book/voices/single",
+                body={
+                    "expected_run_number": 1,
+                    "language": target_ed,
+                    "voice_id": speaker_id,
+                    "confirm": True,
+                },
+                auth=True,
+            )
+            assert st_sg == 200, raw_sg.decode("utf-8", errors="replace")
+            assert json.loads(raw_sg.decode("utf-8"))["voice_id"] == speaker_id
+
+            # Role preview uses catalog sample
+            st_pr, _, raw_pr = _http(
+                server,
+                "POST",
+                "/api/projects/multi-lang-book/voices/preview",
+                body={"expected_run_number": 1, "language": target_ed, "role": "narrator"},
+                auth=True,
+            )
+            assert st_pr == 200
+            assert json.loads(raw_pr.decode("utf-8"))["voice_id"] == speaker_id
+
+        # Dialogue sentence preview on 'en' resolves the happy variant of the shared speaker!
+        with Project(proj_dir) as proj:
+            ch_id = proj.chapters()[0].id
+            hero_span = proj.spans(ch_id)[1]
+        st_sp, _, raw_sp = _http(
+            server,
+            "POST",
+            f"/api/projects/multi-lang-book/chapters/{ch_id}/sentences/{hero_span.id}/preview",
+            body={
+                "expected_run_number": 1,
+                "language": "en",
+            },
+            auth=True,
+        )
+        assert st_sp == 200, raw_sp.decode("utf-8", errors="replace")
+        sp_data = json.loads(raw_sp.decode("utf-8"))
+        assert sp_data["base_voice_id"] == speaker_id
+        assert sp_data["voice_id"] == happy_variant.id
+        assert synth_calls[-1] == ("omnivoice", happy_variant.id, "en", "What a happy morning.")
+
+        # Source language ('ja') edition is NOT eligible for speaker tagged ['vi', 'en']
+        st_ja_assign, _, raw_ja_assign = _http(
+            server,
+            "POST",
+            "/api/projects/multi-lang-book/voices/assign",
+            body={
+                "expected_run_number": 1,
+                "language": "ja",
+                "role": "narrator",
+                "voice_id": speaker_id,
+                "locked": False,
+            },
+            auth=True,
+        )
+        assert st_ja_assign == 400
+        assert json.loads(raw_ja_assign.decode("utf-8"))["code"] == "voice_language_mismatch"
+
+        # 2) Tag-only PATCH retagging speaker to ['ja'] (removing BOTH 'vi' and 'en'):
+        #    - existing 'vi' MP3 untouched
+        #    - pinned 'vi' reports mismatch + meaningful localized actionable outcome (VI & EN)
+        #    - unpinned 'en' falls back immediately to 'espeak' without mutating global settings
+        rev = json.loads(_http(server, "GET", f"/api/tts/omnivoice/voices/{speaker_id}")[2].decode("utf-8"))["voice"]["revision"]
+        ct_retag, body_retag = _encode_multipart(
+            [
+                ("revision", rev.encode("utf-8"), None, None),
+                ("supported_languages", b'["ja"]', None, None),
+            ]
+        )
+        st_rt, _, raw_rt = _http(
+            server,
+            "PATCH",
+            f"/api/tts/omnivoice/voices/{speaker_id}",
+            body=body_retag,
+            headers={"Content-Type": ct_retag},
+            auth=True,
+        )
+        assert st_rt == 200
+        rev_ja = json.loads(raw_rt.decode("utf-8"))["voice"]["revision"]
+
+        # Existing audio on disk is untouched
+        assert _sha256(vi_mp3) == vi_mp3_sha
+
+        # Pinned 'vi': catalog empty, previously assigned roles marked invalid, preview/assign/single reject mismatch
+        st_vi_panel, _, raw_vi_panel = _http(server, "GET", "/api/projects/multi-lang-book/voices?language=vi", locale="en")
+        assert st_vi_panel == 200
+        vi_panel = json.loads(raw_vi_panel.decode("utf-8"))
+        assert vi_panel["engine"] == "omnivoice"
+        assert vi_panel["catalog_voices"] == []
+        narr_vi = next(r for r in vi_panel["roles"] if r["role"] == "narrator")
+        assert narr_vi["valid_in_catalog"] is False
+        assert narr_vi["preview_mode"] == "unavailable"
+        assert narr_vi["preview_reason"]
+        assert not _VN_DIACRITIC_RE.search(narr_vi["preview_reason"])
+
+        for bad_path, bad_body, expected_status in (
+            (
+                "/api/projects/multi-lang-book/voices/assign",
+                {"expected_run_number": 1, "language": "vi", "role": "narrator", "voice_id": speaker_id, "locked": True},
+                400,
+            ),
+            (
+                "/api/projects/multi-lang-book/voices/single",
+                {"expected_run_number": 1, "language": "vi", "voice_id": speaker_id, "confirm": True},
+                400,
+            ),
+            (
+                "/api/projects/multi-lang-book/voices/preview",
+                {"expected_run_number": 1, "language": "vi", "role": "narrator"},
+                409,
+            ),
+        ):
+            st_mm, _, raw_mm = _http(server, "POST", bad_path, body=bad_body, auth=True, locale="en")
+            assert st_mm == expected_status
+            err_mm = json.loads(raw_mm.decode("utf-8"))
+            assert err_mm["code"] == "voice_language_mismatch"
+            assert not _VN_DIACRITIC_RE.search(err_mm["error"])
+
+        # Pinned 'vi' project detail & run start give meaningful localized actionable outcome
+        for loc in ("vi", "en"):
+            st_det, _, raw_det = _http(server, "GET", "/api/projects/multi-lang-book", locale=loc)
+            assert st_det == 200
+            det = json.loads(raw_det.decode("utf-8"))
+            tts_comp = next(c for c in det["readiness"]["components"] if c["key"] == "tts")
+            assert tts_comp["state"] == "missing"
+            assert "OmniVoice" in tts_comp["detail"]
+            assert tts_comp["action_hint"]
+            if loc == "en":
+                assert not _VN_DIACRITIC_RE.search(tts_comp["detail"])
+                assert not _VN_DIACRITIC_RE.search(tts_comp["action_hint"])
+
+            st_run, _, raw_run = _http(
+                server,
+                "POST",
+                "/api/projects/multi-lang-book/run",
+                body={
+                    "mode": "single",
+                    "phase": "assign_voices",
+                    "voice_strategy": "local",
+                    "expected_run_number": 1,
+                    "expected_language": "vi",
+                },
+                auth=True,
+                locale=loc,
+            )
+            assert st_run == 422
+            run_err = json.loads(raw_run.decode("utf-8"))
+            assert run_err["code"] == "missing_tts_config"
+            assert "OmniVoice" in run_err["error"]
+            assert run_err["details"]["settings_tab"] == "tts"
+            if loc == "en":
+                assert not _VN_DIACRITIC_RE.search(run_err["error"])
+
+        # Unpinned 'en': immediately falls back to 'espeak' while global tts/engine stays 'omnivoice'!
+        st_en_fb, _, raw_en_fb = _http(server, "GET", "/api/projects/multi-lang-book/voices?language=en")
+        assert st_en_fb == 200
+        en_fb = json.loads(raw_en_fb.decode("utf-8"))
+        assert en_fb["engine"] == "espeak"
+        assert any(v["id"].startswith("espeak_en_us_") for v in en_fb["catalog_voices"])
+        assert machine.value("tts/engine") == "omnivoice"
+
+        # 3) Retagging back to ['vi', 'en'] immediately restores OmniVoice on BOTH 'vi' and 'en'
+        ct_restore, body_restore = _encode_multipart(
+            [
+                ("revision", rev_ja.encode("utf-8"), None, None),
+                ("supported_languages", b'["vi", "en"]', None, None),
+            ]
+        )
+        st_rs, _, _ = _http(
+            server,
+            "PATCH",
+            f"/api/tts/omnivoice/voices/{speaker_id}",
+            body=body_restore,
+            headers={"Content-Type": ct_restore},
+            auth=True,
+        )
+        assert st_rs == 200
+        st_vi_ok, _, raw_vi_ok = _http(server, "GET", "/api/projects/multi-lang-book/voices?language=vi")
+        assert st_vi_ok == 200
+        assert [v["id"] for v in json.loads(raw_vi_ok.decode("utf-8"))["catalog_voices"]] == [speaker_id]
+        st_en_ok, _, raw_en_ok = _http(server, "GET", "/api/projects/multi-lang-book/voices?language=en")
+        assert st_en_ok == 200
+        en_ok = json.loads(raw_en_ok.decode("utf-8"))
+        assert en_ok["engine"] == "omnivoice"
+        assert [v["id"] for v in en_ok["catalog_voices"]] == [speaker_id]
     finally:
         _stop_server(server, thread)

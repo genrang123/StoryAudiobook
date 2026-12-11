@@ -136,6 +136,7 @@ export function createInitialState(win = typeof window !== "undefined" ? window 
     omniVoiceDetailInFlight: {},
     omniAddVoiceBusy: false,
     omniAddVoiceMode: "create",
+    omniAddVoiceLanguages: [],
     omniAddVoiceOrigin: null,
     omniAddVoiceEditTarget: null,
     omniAddVoiceError: null,

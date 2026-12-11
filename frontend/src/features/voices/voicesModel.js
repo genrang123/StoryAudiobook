@@ -1,3 +1,10 @@
+import {
+  defaultTtsEnginesForLanguage,
+  filterCompatibleCatalogVoices,
+  formatEditionLanguageLabel,
+  voiceSupportsLanguage,
+} from "../../i18n/languages.js";
+
 export const ENGINE_LABELS = {
   vieneu: "VieNeu",
   omnivoice: "OmniVoice",
@@ -82,10 +89,7 @@ export function resolveEditionEngineChoices(detail) {
       pushEng(item.id || item.engine);
     }
   } else {
-    const lang = typeof edition.language === "string" ? edition.language.trim().toLowerCase().split("-")[0] : "vi";
-    const defaults = lang === "vi"
-      ? ["vieneu", "omnivoice"]
-      : (lang === "en" || lang === "zh" ? ["kokoro", "espeak", "omnivoice"] : ["omnivoice"]);
+    const defaults = defaultTtsEnginesForLanguage(edition.language);
     for (const engId of defaults) pushEng(engId);
     if (edition.tts_engine) pushEng(edition.tts_engine);
   }
@@ -116,63 +120,29 @@ export function getEditionLanguage(detail) {
     : "";
 }
 
-export function isCommercialEdition(detail, voices) {
-  if (detail && detail.edition && typeof detail.edition.purpose === "string") {
-    return detail.edition.purpose.trim().toLowerCase() === "commercial";
-  }
-  if (voices && typeof voices.purpose === "string") {
-    return voices.purpose.trim().toLowerCase() === "commercial";
-  }
-  return false;
+export function resolveVoicesTargetLanguage(detail, voices) {
+  return getEditionLanguage(detail)
+    || (voices && typeof voices.reading_language === "string" ? voices.reading_language.trim().toLowerCase() : "")
+    || (voices && typeof voices.language === "string" ? voices.language.trim().toLowerCase() : "");
 }
 
-export function isCommercialEngineBlocked(detail, voices) {
-  if (!isCommercialEdition(detail, voices)) return false;
-  const rights = detail && detail.edition && detail.edition.rights && typeof detail.edition.rights === "object"
-    ? detail.edition.rights
+export function isRoleOmniLanguageMismatch(item, voices, targetLang = "") {
+  if (!item || !item.assigned || !item.voice_id || !voices) return false;
+  const engine = typeof voices.engine === "string" ? voices.engine.trim().toLowerCase() : "";
+  if (engine !== "omnivoice") return false;
+  if (item.language_matches === false) return true;
+  const lang = String(targetLang || resolveVoicesTargetLanguage(null, voices)).trim();
+  if (!lang) return false;
+  const matched = Array.isArray(voices.catalog_voices)
+    ? voices.catalog_voices.find((v) => v && v.id === item.voice_id)
     : null;
-  if (rights && (rights.engine_eligible === false || rights.audio_allowed === false)) return true;
-  if (voices && voices.engine_eligible === false) return true;
-  const rawStatus = String(
-    (rights && rights.status) ||
-    (detail && detail.edition && detail.edition.rights_state) ||
-    "",
-  ).trim().toLowerCase();
-  return Boolean(
-    rawStatus === "unknown_engine" ||
-    rawStatus === "blocked_non_commercial" ||
-    rawStatus === "unverified_assets" ||
-    rawStatus === "unverified_voice_rights",
-  );
+  if (!matched) return false;
+  return !voiceSupportsLanguage(matched, lang, { engine: "omnivoice" });
 }
 
 export function resolveSingleVoiceCandidates(detail, voices) {
   if (!voices || typeof voices !== "object") return [];
-  const isCommercial = isCommercialEdition(detail, voices);
-  if (isCommercial && isCommercialEngineBlocked(detail, voices)) {
-    return [];
-  }
-  const explicitEligible = Array.isArray(voices.eligible_voices)
-    ? voices.eligible_voices
-    : (Array.isArray(voices.commercial_eligible_voices) ? voices.commercial_eligible_voices : null);
-  if (isCommercial && explicitEligible) {
-    return explicitEligible.filter((v) => (
-      v && v.id && v.commercial_eligible === true && v.rights_status !== "unverified" && v.rights_status !== "blocked"
-    ));
-  }
-  const catalog = Array.isArray(voices.catalog_voices) ? voices.catalog_voices : [];
-  if (!isCommercial) return catalog.filter((v) => v && v.id);
-  return catalog.filter((v) => {
-    if (!v || !v.id) return false;
-    if (v.commercial_eligible === false || v.eligible === false) return false;
-    return Boolean(
-      v.commercial_eligible === true ||
-      v.eligible === true ||
-      v.rights_status === "verified" ||
-      v.rights_status === "commercial_ready" ||
-      v.rights_status === "eligible",
-    );
-  });
+  return filterCompatibleCatalogVoices(voices, resolveVoicesTargetLanguage(detail, voices));
 }
 
 export function buildScopeKey(detail) {
@@ -220,16 +190,17 @@ export function isMultiVolumeDetail(detail, voices = null) {
   return false;
 }
 
-export function isRoleValidlyAssigned(item, voices) {
+export function isRoleValidlyAssigned(item, voices, detail = null) {
   return Boolean(
     item &&
     item.assigned &&
     item.model_matches &&
-    (!voices || !voices.catalog_loaded || item.valid_in_catalog),
+    (!voices || !voices.catalog_loaded || item.valid_in_catalog) &&
+    !isRoleOmniLanguageMismatch(item, voices, resolveVoicesTargetLanguage(detail, voices)),
   );
 }
 
-export function describeRoleVoice(item, voices, t) {
+export function describeRoleVoice(item, voices, t, detail = null) {
   if (!item || !item.assigned) {
     return {
       text: t("Chưa gán giọng"),
@@ -241,6 +212,13 @@ export function describeRoleVoice(item, voices, t) {
   if (!item.model_matches) {
     return {
       text: t("Khác mô hình ({label})", { label }),
+      tone: "warning",
+      assignedValid: false,
+    };
+  }
+  if (isRoleOmniLanguageMismatch(item, voices, resolveVoicesTargetLanguage(detail, voices))) {
+    return {
+      text: t("Chưa hỗ trợ ngôn ngữ này ({label})", { label }),
       tone: "warning",
       assignedValid: false,
     };
@@ -259,7 +237,7 @@ export function describeRoleVoice(item, voices, t) {
   };
 }
 
-export function evaluateRolePreviewEligibility(item, voices, t) {
+export function evaluateRolePreviewEligibility(item, voices, t, detail = null) {
   if (!voices || voices.tts_ready === false) {
     const ttsErr = voices && voices.tts_error ? String(voices.tts_error).trim() : "";
     const hasKnownErr = KNOWN_PREVIEW_REASONS.has(ttsErr);
@@ -285,6 +263,15 @@ export function evaluateRolePreviewEligibility(item, voices, t) {
   }
   if (!item.model_matches) {
     const key = "Giọng đã gán thuộc mô hình bộ đọc khác. Bấm «Gán giọng» để chọn giọng của mô hình hiện tại.";
+    return {
+      canPreview: false,
+      mode: "unavailable",
+      reason: t(key),
+      reasonKey: key,
+    };
+  }
+  if (isRoleOmniLanguageMismatch(item, voices, resolveVoicesTargetLanguage(detail, voices))) {
+    const key = "Giọng đã gán không hỗ trợ ngôn ngữ hiện tại. Bấm «Gán giọng» để chọn giọng khác.";
     return {
       canPreview: false,
       mode: "unavailable",
@@ -350,35 +337,9 @@ export function buildRoleViewModel(item, detail, voices, snap, hasOpenVoiceDialo
   const lockedBadge = showLocked ? t("Giữ khi chạy lại") : "";
   const lockedBadgeTitle = showLocked ? t("Giữ nguyên giọng này khi chạy lại bước 3. Gán giọng") : "";
 
-  let rightsBadge = null;
-  if (isCommercialEdition(detail, voices) && item.assigned) {
-    const engineBlocked = isCommercialEngineBlocked(detail, voices);
-    const itemStatus = String(item.rights_status || "").trim().toLowerCase();
-    const eligible = !engineBlocked && item.commercial_eligible !== false && (
-      item.commercial_eligible === true ||
-      itemStatus === "verified" ||
-      itemStatus === "commercial_ready" ||
-      itemStatus === "eligible"
-    );
-    const unverified = engineBlocked ||
-      item.commercial_eligible === false ||
-      itemStatus === "unverified" ||
-      itemStatus === "blocked" ||
-      itemStatus === "unverified_voice_rights" ||
-      itemStatus === "blocked_non_commercial" ||
-      itemStatus === "unknown_engine" ||
-      itemStatus === "custom_unverified";
-    if (eligible || unverified) {
-      rightsBadge = {
-        eligible,
-        label: eligible ? t("Đủ quyền bán") : t("Chưa xác minh quyền bán"),
-      };
-    }
-  }
-
-  const voiceInfo = describeRoleVoice(item, voices, t);
+  const voiceInfo = describeRoleVoice(item, voices, t, detail);
   const traitsText = typeof item.traits === "string" ? item.traits.trim() : "";
-  const eligibility = evaluateRolePreviewEligibility(item, voices, t);
+  const eligibility = evaluateRolePreviewEligibility(item, voices, t, detail);
 
   let previewDisabled;
   let previewBtnLabel;
@@ -416,7 +377,7 @@ export function buildRoleViewModel(item, detail, voices, snap, hasOpenVoiceDialo
   } else if (isLoading) {
     noteText = eligibility.mode === "sample"
       ? t("Đang tải tệp mẫu giọng đọc cục bộ…")
-      : t("Đang tổng hợp câu mẫu tiếng Việt ngắn bằng giọng thật cục bộ…");
+      : t("Đang tổng hợp câu mẫu ngắn bằng giọng thật cục bộ…");
     noteTone = "status";
     noteRole = "status";
   } else if (isPlaying) {
@@ -447,7 +408,6 @@ export function buildRoleViewModel(item, detail, voices, snap, hasOpenVoiceDialo
     narratorBadge,
     lockedBadge,
     lockedBadgeTitle,
-    rightsBadge,
     voiceText: voiceInfo.text,
     voiceTone: voiceInfo.tone,
     traitsText,
@@ -527,7 +487,6 @@ export function buildSingleVoiceViewModel(detail, voices, snap, handlers, hasReq
     (detail.edition || voices.single_voice_supported) &&
     hasRequestCallback,
   );
-  const isCommercial = isCommercialEdition(detail, voices);
   const rawCandidates = showPanel ? resolveSingleVoiceCandidates(detail, voices) : [];
   const candidates = rawCandidates.map((v) => ({
     id: v.id,
@@ -545,27 +504,34 @@ export function buildSingleVoiceViewModel(detail, voices, snap, handlers, hasReq
 
   let statusText = "";
   let statusTone = "";
-  if (showPanel) {
-    if (snap.singleVoiceError) {
-      statusText = snap.singleVoiceError;
-      statusTone = "error";
-    } else if (isCommercial && !hasCandidates) {
-      statusText = t("Chưa có giọng cục bộ nào được xác minh quyền thương mại cho ngôn ngữ này.");
-      statusTone = "warning";
+  let emptyOptionText = t("Chưa có giọng trong danh mục");
+  if (showPanel && snap.singleVoiceError) {
+    statusText = snap.singleVoiceError;
+    statusTone = "error";
+  } else if (showPanel && !hasCandidates && voices && voices.catalog_loaded) {
+    const engine = typeof voices.engine === "string" ? voices.engine.trim().toLowerCase() : "";
+    if (engine === "omnivoice") {
+      const targetLang = resolveVoicesTargetLanguage(detail, voices);
+      const langLabel = targetLang ? (formatEditionLanguageLabel(targetLang, { t }) || targetLang) : "";
+      emptyOptionText = langLabel
+        ? t("Chưa có giọng OmniVoice nào hỗ trợ {language}", { language: langLabel })
+        : t("Chưa có giọng OmniVoice nào trong thư viện");
+      statusText = langLabel
+        ? t("Chưa có giọng OmniVoice nào hỗ trợ {language}. Hãy thêm giọng hoặc bật nhãn ngôn ngữ trong Cài đặt.", {
+            language: langLabel,
+          })
+        : "";
+      if (statusText) statusTone = "warning";
     }
   }
 
   return {
     visible: showPanel,
     title: t("Dùng một giọng cho cả cuốn"),
-    hint: isCommercial
-      ? t("Chỉ hiển thị giọng đã xác minh quyền thương mại. Bạn có thể nghe thử đoạn thoại trước khi xác nhận thay toàn bộ vai.")
-      : t("Chọn một giọng đọc cho toàn bộ vai trong bản ngôn ngữ này. Nghe thử đoạn thoại trước khi áp dụng."),
+    hint: t("Chọn một giọng đọc cho toàn bộ vai trong bản ngôn ngữ này. Nghe thử đoạn thoại trước khi áp dụng."),
     selectAriaLabel: t("Chọn giọng dùng cho cả cuốn"),
     candidates,
-    emptyOptionText: isCommercial
-      ? t("Chưa có giọng đủ quyền bán")
-      : t("Chưa có giọng trong danh mục"),
+    emptyOptionText,
     selectedVoiceId,
     selectDisabled: !hasCandidates || !canEdit,
     previewDisabled: !hasCandidates || Boolean(voices && voices.tts_ready === false),
@@ -621,7 +587,7 @@ export function buildVoicesViewProps(snap, runtimeCallbacks, handlers, i18n) {
   const allRoles = Array.isArray(voices.roles) ? voices.roles : [];
   const scopedRoles = allRoles.filter((r) => r && r.in_scope !== false);
 
-  const assignedValidCount = scopedRoles.filter((r) => isRoleValidlyAssigned(r, voices)).length;
+  const assignedValidCount = scopedRoles.filter((r) => isRoleValidlyAssigned(r, voices, detail)).length;
   const countText = t("{assigned}/{total} vai đã gán giọng", {
     assigned: uiNumber(assignedValidCount),
     total: uiNumber(scopedRoles.length),

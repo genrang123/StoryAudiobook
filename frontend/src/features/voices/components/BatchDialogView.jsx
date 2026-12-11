@@ -66,11 +66,14 @@ export function BatchDialogView({
   progress,
   banner,
   footer,
+  t,
+  locale,
   onFilesPicked,
   onDirPicked,
   onClearList,
   onToggleIncluded,
   onRenameRow,
+  onToggleRowLanguage,
   onRemoveRow,
   onSubmit,
   onCancel,
@@ -307,8 +310,11 @@ export function BatchDialogView({
                 <BatchReviewRow
                   key={row.id}
                   {...row}
+                  t={t}
+                  locale={locale}
                   onToggleIncluded={onToggleIncluded}
                   onRenameRow={onRenameRow}
+                  onToggleRowLanguage={onToggleRowLanguage}
                   onRemoveRow={onRemoveRow}
                 />
               ))

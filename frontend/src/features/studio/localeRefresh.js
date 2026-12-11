@@ -416,6 +416,9 @@ export function createLocaleRefreshModule(ctx) {
     if (els.voiceDialog && els.voiceDialog.open && state.pendingVoiceRole) {
       rerenderOpenVoiceDialogLocalized(state.voicesData);
     }
+    if (els.singleVoiceDialog && els.singleVoiceDialog.open && state.pendingSingleVoice) {
+      actions.renderSingleVoiceDialogContent(state.pendingSingleVoice);
+    }
     if (actions.isSettingsPageVisible()) {
       rerenderOpenSettingsPageLocalized();
     }

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 import http.client
 import io
 import json
@@ -22,23 +22,19 @@ from story_audiobook.pipeline.script_pipeline import validate_chapter
 from story_audiobook.pipeline.workflow import TARGET, included_chapters, voice_roles
 from story_audiobook.projects.editions import (
     CANONICAL_EDITION_LANGUAGES,
-    edition_purpose,
     edition_tts_engine_override,
     engine_supports_language,
-    evaluate_commercial_policy,
     is_original_language,
     normalize_source_language,
     preferred_engines_for_language,
     record_volume_source_language,
-    set_edition_purpose,
     source_language_for_volume,
     volume_source_info,
 )
 from story_audiobook.projects.importers import DraftChapter
 from story_audiobook.projects.registry import register_character
 from story_audiobook.projects.store import AnalysisSpan, Project
-from story_audiobook.projects import editions as editions_mod
-from story_audiobook.speech import commercial_voices, local_tts
+from story_audiobook.speech import local_tts
 from story_audiobook.speech.local_tts import TtsConfig, Voice, model_identity, save_cached_voices
 from story_audiobook.web import WebServer, WebService, create_server
 from story_audiobook.web import service as web_service_mod
@@ -489,7 +485,22 @@ def _make_multilingual_fake_pipeline(
 
 
 def test_editions_public_helpers_and_legacy_fallback(tmp_path: Path) -> None:
-    assert CANONICAL_EDITION_LANGUAGES == ("vi", "en", "zh")
+    assert CANONICAL_EDITION_LANGUAGES == (
+        "vi",
+        "en",
+        "zh",
+        "ja",
+        "ko",
+        "fr",
+        "de",
+        "es",
+        "it",
+        "pt",
+        "ru",
+        "hi",
+        "th",
+        "id",
+    )
     assert is_original_language("en-US", "en") is True
     assert is_original_language("zh-Hans", "zh") is True
     assert is_original_language("en", "vi") is False
@@ -510,14 +521,12 @@ def test_editions_public_helpers_and_legacy_fallback(tmp_path: Path) -> None:
         assert info.confirmed is True
         assert info.needs_confirmation is False
 
-        # Independent purposes per edition default to personal
-        assert edition_purpose(proj, "vi") == "personal"
-        assert edition_purpose(proj, "en") == "personal"
-        assert edition_purpose(proj, "zh") == "personal"
-        set_edition_purpose(proj, "vi", "commercial")
-        assert edition_purpose(proj, "vi") == "commercial"
-        assert edition_purpose(proj, "en") == "personal"
-        assert edition_purpose(proj, "zh") == "personal"
+        # Legacy obsolete purpose / usage_mode settings do not interfere with edition helpers
+        proj.set_setting("edition_purpose:vi", "commercial")
+        proj.set_setting("edition_purpose:en", "corrupt_legacy_mode")
+        proj.set_setting("usage_mode", "commercial")
+        assert source_language_for_volume(proj, v1) == "en"
+        assert volume_source_info(proj, v1).confirmed is True
 
         # Per-volume override does not affect other volumes
         src2 = tmp_path / "legacy-v2.txt"
@@ -575,11 +584,37 @@ def test_smoke_english_epub_kokoro_original_to_zh_translation_and_rerun(tmp_path
         assert calls == []
         assert detail_vi["target_language"] == "vi"
         assert detail_vi["edition"]["language"] == "vi"
-        assert detail_vi["edition"]["purpose"] == "personal"
+        for removed_key in (
+            "purpose",
+            "purposes",
+            "available_purposes",
+            "rights",
+            "rights_state",
+            "rights_message",
+            "commercial_ready",
+            "commercial_eligible",
+        ):
+            assert removed_key not in detail_vi["edition"]
+        assert "purpose" not in detail_vi["job"]
         assert detail_vi["edition"]["source_language"] == "en"
         assert detail_vi["edition"]["source_confirmed"] is True
         assert detail_vi["edition"]["mode"] == "translation"
-        assert detail_vi["edition"]["available_languages"] == ["vi", "en", "zh"]
+        assert detail_vi["edition"]["available_languages"] == [
+            "vi",
+            "en",
+            "zh",
+            "ja",
+            "ko",
+            "fr",
+            "de",
+            "es",
+            "it",
+            "pt",
+            "ru",
+            "hi",
+            "th",
+            "id",
+        ]
         assert detail_vi["edition"]["tts_engine"] == "vieneu"
         assert detail_vi["readiness"]["tts_engine"] == "vieneu"
         rev_vi = detail_vi["scope_revision"]
@@ -660,7 +695,7 @@ def test_smoke_english_epub_kokoro_original_to_zh_translation_and_rerun(tmp_path
         assert all(c["version"] == "en" for c in calls)
         assert [c["engine"] for c in calls if "engine" in c] == ["kokoro", "kokoro"]
 
-        # Verify frozen intent persisted in studio_job includes edition/purpose/source/engine
+        # Verify frozen intent persisted in studio_job includes edition/source/engine and no purpose
         with Project(lib_dir / proj_id, create=False) as check_proj:
             raw_job = check_proj.get_studio_job()
             assert raw_job is not None
@@ -668,7 +703,7 @@ def test_smoke_english_epub_kokoro_original_to_zh_translation_and_rerun(tmp_path
             assert isinstance(intent, dict)
             assert intent["target_language"] == "en"
             assert intent["version"] == "en"
-            assert intent["purpose"] == "personal"
+            assert "purpose" not in intent
             assert intent["source_language"] == "en"
             assert intent["edition_mode"] == "original"
             assert intent["tts_engine"] == "kokoro"
@@ -960,11 +995,11 @@ def test_unknown_pdf_prompts_before_costly_work_and_mixed_volume_translate(tmp_p
 
 
 # ---------------------------------------------------------------------------
-# 4. Stale scope guards (language, purpose, run, retry_token) & commercial policy
+# 4. Stale scope guards (language, run, retry_token) & legacy purpose ignored
 # ---------------------------------------------------------------------------
 
 
-def test_stale_edition_guards_retry_token_and_commercial_policy_independence(tmp_path: Path) -> None:
+def test_stale_edition_guards_retry_token_and_legacy_purpose_ignored(tmp_path: Path) -> None:
     calls: list[dict[str, Any]] = []
     fakes = _make_multilingual_fake_pipeline(calls, raise_uncertain_on_analyze=True)
     lib_dir = tmp_path / "lib"
@@ -1047,7 +1082,26 @@ def test_stale_edition_guards_retry_token_and_commercial_policy_independence(tmp
         assert st_bad_vol == 409
         assert err_bad_vol["code"] == "stale_edition"
 
-        # Grant consent on vi, trigger uncertain analyze, get retry_token bound to vi
+        # Running before consent returns 409 consent_required with no purpose key in details
+        st_need_c, err_need_c = _http_json(
+            server,
+            "POST",
+            f"/api/projects/{proj_id}/run",
+            body={
+                "mode": "single",
+                "phase": "analyze",
+                "expected_run_number": 1,
+                "expected_language": "vi",
+                "expected_purpose": "commercial",
+            },
+            auth=True,
+        )
+        assert st_need_c == 409
+        assert err_need_c["code"] == "consent_required"
+        assert "purpose" not in err_need_c.get("details", {})
+
+        # Grant consent on vi (older clients sending obsolete purpose/expected_purpose are ignored),
+        # then trigger uncertain analyze and get retry_token bound to vi
         st_c, _ = _http_json(
             server,
             "POST",
@@ -1056,6 +1110,8 @@ def test_stale_edition_guards_retry_token_and_commercial_policy_independence(tmp
                 "endpoint": "http://127.0.0.1:18080/v1",
                 "expected_run_number": 1,
                 "expected_language": "vi",
+                "expected_purpose": "commercial",
+                "purpose": "bogus_legacy",
             },
             auth=True,
         )
@@ -1082,44 +1138,47 @@ def test_stale_edition_guards_retry_token_and_commercial_policy_independence(tmp
         vi_retry_token = err_u["details"]["retry_token"]
         assert vi_retry_token
 
-        # Switch to zh with commercial purpose (independent of vi!) -> invalidates vi retry token
-        st_zh_comm, detail_zh_comm = _http_json(
+        # Switch to zh while older client sends obsolete purpose/expected_purpose -> ignored (no-op),
+        # never persisted, never enables sale mode, and still invalidates vi retry token!
+        st_zh_legacy, detail_zh_legacy = _http_json(
             server,
             "PATCH",
             f"/api/projects/{proj_id}/edition",
             body={
                 "language": "zh",
                 "purpose": "commercial",
+                "expected_purpose": "bogus_legacy_value",
                 "expected_run_number": 1,
                 "expected_language": "vi",
             },
             auth=True,
         )
-        assert st_zh_comm == 200
-        assert detail_zh_comm["edition"]["purpose"] == "commercial"
-        assert detail_zh_comm["edition"]["purposes"] == {
-            "vi": "personal",
-            "en": "personal",
-            "zh": "commercial",
-        }
-        # Kokoro is not commercially eligible -> blocks voice/audio/export, NOT analyze/translate!
-        assert detail_zh_comm["edition"]["tts_engine"] == "kokoro"
-        assert detail_zh_comm["edition"]["commercial_eligible"] is False
-        phase_by_id = {p["id"]: p for p in detail_zh_comm["phases"]}
-        assert not any(b.get("purpose") == "commercial" for b in phase_by_id["analyze"]["blockers"])
-        assert not any(b.get("purpose") == "commercial" for b in phase_by_id["translate"]["blockers"])
-        assert any(
-            b.get("purpose") == "commercial" and b["code"] == "unverified_voice_rights"
-            for b in phase_by_id["assign_voices"]["blockers"]
-        )
-        assert any(
-            b.get("purpose") == "commercial" and b["code"] == "unverified_voice_rights"
-            for b in phase_by_id["synthesize_audio"]["blockers"]
-        )
-        assert any(
-            b.get("purpose") == "commercial" and b["code"] == "unverified_voice_rights"
-            for b in phase_by_id["merge_export"]["blockers"]
-        )
+        assert st_zh_legacy == 200
+        assert detail_zh_legacy["edition"]["language"] == "zh"
+        for removed_key in (
+            "purpose",
+            "purposes",
+            "available_purposes",
+            "rights",
+            "rights_state",
+            "rights_message",
+            "commercial_ready",
+            "commercial_eligible",
+        ):
+            assert removed_key not in detail_zh_legacy["edition"]
+        with Project(lib_dir / proj_id, create=False) as check_proj:
+            assert check_proj.setting("edition_purpose:zh") == ""
+            assert check_proj.setting("edition_purpose:vi") == ""
+            # Also seed legacy commercial flags in SQLite to verify existing projects stay normal!
+            check_proj.set_setting("edition_purpose:zh", "commercial")
+            check_proj.set_setting("usage_mode", "commercial")
+
+        st_zh_after_seed, detail_zh_seeded = _http_json(server, "GET", f"/api/projects/{proj_id}")
+        assert st_zh_after_seed == 200
+        assert detail_zh_seeded["edition"]["tts_engine"] == "kokoro"
+        phase_by_id = {p["id"]: p for p in detail_zh_seeded["phases"]}
+        for phase_id in ("analyze", "translate", "assign_voices", "synthesize_audio", "merge_export"):
+            assert not any("purpose" in b for b in phase_by_id[phase_id]["blockers"])
 
         # Old vi retry_token is rejected on zh edition
         st_old_tok, err_old_tok = _http_json(
@@ -1138,7 +1197,7 @@ def test_stale_edition_guards_retry_token_and_commercial_policy_independence(tmp
         assert st_old_tok == 409
         assert err_old_tok["code"] == "invalid_retry_token"
 
-        # Request a fresh retry_token for zh and confirm -> analyze & translate succeed under commercial!
+        # Request a fresh retry_token for zh and confirm (older clients sending obsolete expected_purpose are ignored)
         st_u_zh, err_u_zh = _http_json(
             server,
             "POST",
@@ -1166,7 +1225,7 @@ def test_stale_edition_guards_retry_token_and_commercial_policy_independence(tmp
                 "retry_token": zh_retry_token,
                 "expected_run_number": 1,
                 "expected_language": "zh",
-                "expected_purpose": "commercial",
+                "expected_purpose": "personal",
             },
             auth=True,
         )
@@ -1182,46 +1241,31 @@ def test_stale_edition_guards_retry_token_and_commercial_policy_independence(tmp
                 "phase": "translate",
                 "expected_run_number": 1,
                 "expected_language": "zh",
-                "expected_purpose": "commercial",
+                "purpose": "corrupt_mode",
             },
             auth=True,
         )
         assert st_r_tr == 202
         _wait_for(lambda: svc.get_project_detail(proj_id)["job"]["status"] == "completed")
 
-        # Stale expected_purpose rejected
-        st_bad_purp, err_bad_purp = _http_json(
+        # Even with legacy edition_purpose:zh="commercial" & usage_mode="commercial" in SQLite,
+        # assign_voices on Kokoro runs normally without any commercial rights blocker!
+        st_r_vo, _ = _http_json(
             server,
             "POST",
             f"/api/projects/{proj_id}/run",
             body={
                 "mode": "single",
                 "phase": "assign_voices",
+                "voice_strategy": "local",
                 "expected_run_number": 1,
                 "expected_language": "zh",
                 "expected_purpose": "personal",
             },
             auth=True,
         )
-        assert st_bad_purp == 409
-        assert err_bad_purp["code"] == "stale_edition"
-
-        # Commercial policy blocks assign_voices on Kokoro
-        st_comm_blk, err_comm_blk = _http_json(
-            server,
-            "POST",
-            f"/api/projects/{proj_id}/run",
-            body={
-                "mode": "single",
-                "phase": "assign_voices",
-                "expected_run_number": 1,
-                "expected_language": "zh",
-                "expected_purpose": "commercial",
-            },
-            auth=True,
-        )
-        assert st_comm_blk == 409
-        assert err_comm_blk["code"] == "unverified_voice_rights"
+        assert st_r_vo == 202
+        _wait_for(lambda: svc.get_project_detail(proj_id)["job"]["status"] == "completed")
     finally:
         server.shutdown()
         server.server_close()
@@ -1553,17 +1597,6 @@ def test_espeak_engine_edition_support_and_resolution(tmp_path: Path) -> None:
         locale="en",
     ) == "Invalid TTS engine (must be 'vieneu', 'omnivoice', 'kokoro', 'espeak', or 'supertonic')."
 
-    # eSpeak commercial policy fails closed via direct speech.commercial_voices API
-    with Project(proj_dir, create=False) as proj:
-        espeak_policy = evaluate_commercial_policy(
-            proj,
-            language="en",
-            purpose="commercial",
-            engine="espeak",
-        )
-        assert espeak_policy["eligible"] is False
-        assert espeak_policy["status"] == "unknown_engine"
-
 
 def test_normalize_source_language_full_validation_and_other_rejection(tmp_path: Path) -> None:
     """Full BCP-47 input must validate before matching prefix; manual Other must supply concrete code."""
@@ -1820,9 +1853,11 @@ def test_patch_edition_tts_engine_override_choices_isolation_and_same_edition_st
         assert en_choices["espeak"]["selected"] is True
         assert en_choices["espeak"]["is_override"] is True
         assert en_choices["kokoro"]["configured"] is True
+        assert "commercial_supported" not in en_choices["espeak"]
+        assert "commercial_eligible" not in en_choices["espeak"]
         assert machine.value("tts/engine") == "vieneu"
 
-        # Omitting tts_engine on same-edition PATCH keeps existing 'espeak' override intact
+        # Omitting tts_engine on same-edition PATCH (even with obsolete purpose fields) keeps 'espeak' override intact
         st_keep, detail_keep = _http_json(
             server,
             "PATCH",
@@ -1839,26 +1874,10 @@ def test_patch_edition_tts_engine_override_choices_isolation_and_same_edition_st
             auth=True,
         )
         assert st_keep == 200
-        assert detail_keep["edition"]["purpose"] == "commercial"
+        assert "purpose" not in detail_keep["edition"]
         assert detail_keep["edition"]["tts_engine_override"] == "espeak"
 
-        # Same-edition stale guards reject stale expected_purpose, expected_source_language, expected_tts_engine
-        st_sp, err_sp = _http_json(
-            server,
-            "PATCH",
-            f"/api/projects/{proj_id}/edition",
-            body={
-                "language": "en",
-                "tts_engine": "kokoro",
-                "expected_run_number": 1,
-                "expected_language": "en",
-                "expected_purpose": "personal",
-            },
-            auth=True,
-        )
-        assert st_sp == 409
-        assert err_sp["code"] == "stale_edition"
-
+        # Same-edition stale guards still reject stale expected_source_language and expected_tts_engine
         st_ss, err_ss = _http_json(
             server,
             "PATCH",
@@ -1881,7 +1900,6 @@ def test_patch_edition_tts_engine_override_choices_isolation_and_same_edition_st
             f"/api/projects/{proj_id}/edition",
             body={
                 "language": "en",
-                "purpose": "personal",
                 "expected_run_number": 1,
                 "expected_language": "en",
                 "expected_tts_engine": "kokoro",
@@ -1891,21 +1909,7 @@ def test_patch_edition_tts_engine_override_choices_isolation_and_same_edition_st
         assert st_st == 409
         assert err_st["code"] == "stale_edition"
 
-        # Restore personal on EN (keeping espeak), grant consent, and run EN -> uses espeak!
-        st_en_pers, _ = _http_json(
-            server,
-            "PATCH",
-            f"/api/projects/{proj_id}/edition",
-            body={
-                "language": "en",
-                "purpose": "personal",
-                "expected_run_number": 1,
-                "expected_language": "en",
-                "expected_purpose": "commercial",
-            },
-            auth=True,
-        )
-        assert st_en_pers == 200
+        # Grant consent and run EN -> uses espeak!
         st_c, _ = _http_json(
             server,
             "POST",
@@ -2064,15 +2068,14 @@ def test_patch_edition_tts_engine_override_choices_isolation_and_same_edition_st
 
 
 # ---------------------------------------------------------------------------
-# 9. Dynamic shipped spec & commercial-EN preference for registered `supertonic`
+# 9. Dynamic shipped spec & normal engine ranking for registered `supertonic`
 # ---------------------------------------------------------------------------
 
 
-def test_registered_supertonic_commercial_en_preference_stock_only_and_zh_unaffected(
+def test_registered_supertonic_en_support_ignores_legacy_commercial_ranking(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Shipped `supertonic` (EN-only, stock-preset commercial verifier) is preferred for commercial EN only."""
+    """Shipped `supertonic` stays EN-only and legacy commercial flags never alter engine ranking."""
     vieneu_model = tmp_path / "vieneu-model"
     vieneu_model.mkdir()
     vieneu_cache = tmp_path / "vieneu-cache"
@@ -2088,59 +2091,12 @@ def test_registered_supertonic_commercial_en_preference_stock_only_and_zh_unaffe
     assert engine_supports_language("supertonic", "zh") is False
     assert engine_supports_language("supertonic", "vi") is False
 
-    # Personal EN keeps kokoro/espeak/omnivoice first while still offering supertonic;
-    # Commercial EN puts supertonic first; ZH is completely unaffected!
-    personal_en = preferred_engines_for_language("en", purpose="personal")
-    commercial_en = preferred_engines_for_language("en", purpose="commercial")
-    personal_zh = preferred_engines_for_language("zh", purpose="personal")
-    commercial_zh = preferred_engines_for_language("zh", purpose="commercial")
-    assert personal_en[0] == "kokoro"
-    assert "supertonic" in personal_en
-    assert commercial_en[0] == "supertonic"
-    assert {"kokoro", "espeak", "omnivoice"}.issubset(commercial_en)
-    assert "supertonic" not in personal_zh
-    assert "supertonic" not in commercial_zh
-
-    stock_presets = frozenset({"F1", "M1"})
-    real_assess = commercial_voices.assess_commercial_engine
-
-    def _patched_assess(
-        engine: str | None = None,
-        *,
-        config: Any | None = None,
-        python: Path | None = None,
-        model: Path | None = None,
-        device: str | None = None,
-        hf_cache: Path | None = None,
-        voice_dir: Path | None = None,
-        catalog: Sequence[Voice] | None = None,
-    ) -> commercial_voices.CommercialEngineAssessment:
-        clean = (engine or (config.engine if config is not None else "")).strip().lower()
-        if clean == "supertonic":
-            m_dir = config.model if config is not None else model
-            ok = m_dir is not None and (Path(m_dir) / "model.onnx").is_file()
-            return commercial_voices.CommercialEngineAssessment(
-                engine="supertonic",
-                eligible=ok,
-                status="eligible" if ok else "unverified_assets",
-                reason="" if ok else "Missing stock supertonic weights",
-                license_basis="supertonic_3_openrail_m_stock_en_presets",
-                eligible_voice_ids=stock_presets if ok else frozenset(),
-            )
-        return real_assess(
-            engine,
-            config=config,
-            python=python,
-            model=model,
-            device=device,
-            hf_cache=hf_cache,
-            voice_dir=voice_dir,
-            catalog=catalog,
-        )
-
-    monkeypatch.setattr(commercial_voices, "assess_commercial_engine", _patched_assess)
-    monkeypatch.setattr(editions_mod, "assess_commercial_engine", _patched_assess)
-    monkeypatch.setattr(web_service_mod, "assess_commercial_engine", _patched_assess)
+    # Normal EN ranking keeps kokoro first while offering supertonic; ZH excludes supertonic.
+    en_engines = preferred_engines_for_language("en")
+    zh_engines = preferred_engines_for_language("zh")
+    assert en_engines[0] == "kokoro"
+    assert "supertonic" in en_engines
+    assert "supertonic" not in zh_engines
 
     machine = _FakeMachine(
         {
@@ -2182,38 +2138,19 @@ def test_registered_supertonic_commercial_en_preference_stock_only_and_zh_unaffe
         installed_tts_fn=_installed,
         which_fn=lambda _: "ffmpeg",
     )
-    # Personal EN selects kokoro; commercial EN automatically selects verified supertonic; personal ZH stays kokoro!
-    assert svc.resolve_edition_tts("en", purpose="personal")[0] == "kokoro"
-    assert svc.resolve_edition_tts("en", purpose="commercial")[0] == "supertonic"
-    assert svc.resolve_edition_tts("zh", purpose="personal")[0] == "kokoro"
-    assert svc.resolve_edition_tts("zh", purpose="commercial")[0] == "kokoro"
+
+    # Legacy edition_purpose='commercial' and usage_mode='commercial' do NOT re-rank supertonic ahead of kokoro
+    proj_dir = lib_dir / "legacy-ranking"
+    with Project(proj_dir, create=True) as proj:
+        proj.set_setting("edition_purpose:en", "commercial")
+        proj.set_setting("edition_purpose:zh", "commercial")
+        proj.set_setting("usage_mode", "commercial")
+        assert svc.resolve_edition_tts("en", project=proj)[0] == "kokoro"
+        assert svc.resolve_edition_tts("zh", project=proj)[0] == "kokoro"
     assert machine.value("tts/engine") == "vieneu"
 
-    # Never assume commercial rights for custom styles on supertonic
-    proj_dir = lib_dir / "supertonic-rights"
-    with Project(proj_dir, create=True) as proj:
-        st_cfg = TtsConfig("supertonic", Path(sys.executable), supertonic_model, "cpu")
-        stock_pol = evaluate_commercial_policy(
-            proj,
-            language="en",
-            purpose="commercial",
-            engine="supertonic",
-            tts_config=st_cfg,
-            voice_ids=["F1"],
-        )
-        assert stock_pol["eligible"] is True
-        custom_pol = evaluate_commercial_policy(
-            proj,
-            language="en",
-            purpose="commercial",
-            engine="supertonic",
-            tts_config=st_cfg,
-            voice_ids=["custom_cloned_style_99"],
-        )
-        assert custom_pol["eligible"] is False
-        assert custom_pol["audio_allowed"] is False
-
-    # HTTP PATCH rejects supertonic on ZH (400 incompatible_tts_engine), allows on EN!
+    # HTTP PATCH rejects supertonic on ZH (400 incompatible_tts_engine), ignores legacy purpose on EN,
+    # and still allows explicit per-edition tts_engine="supertonic" override on EN!
     server = create_server(library_dir=lib_dir, port=0, service=svc)
     _start_server(server)
     try:
@@ -2247,7 +2184,7 @@ def test_registered_supertonic_commercial_en_preference_stock_only_and_zh_unaffe
         assert st_zh_bad == 400
         assert err_zh_bad["code"] == "incompatible_tts_engine"
 
-        st_en_comm, detail_en_comm = _http_json(
+        st_en_legacy, detail_en_legacy = _http_json(
             server,
             "PATCH",
             f"/api/projects/{pid}/edition",
@@ -2259,19 +2196,37 @@ def test_registered_supertonic_commercial_en_preference_stock_only_and_zh_unaffe
             },
             auth=True,
         )
-        assert st_en_comm == 200
-        assert detail_en_comm["edition"]["tts_engine"] == "supertonic"
-        assert detail_en_comm["edition"]["commercial_eligible"] is True
-        choice_ids = [c["id"] for c in detail_en_comm["edition"]["tts_engine_choices"]]
-        assert choice_ids[0] == "supertonic"
-        assert "kokoro" in choice_ids and "espeak" in choice_ids
+        assert st_en_legacy == 200
+        assert detail_en_legacy["edition"]["tts_engine"] == "kokoro"
+        assert "commercial_eligible" not in detail_en_legacy["edition"]
+        choice_ids = [c["id"] for c in detail_en_legacy["edition"]["tts_engine_choices"]]
+        assert choice_ids[0] == "kokoro"
+        assert "supertonic" in choice_ids and "espeak" in choice_ids
+        with Project(lib_dir / pid, create=False) as check_proj:
+            assert check_proj.setting("edition_purpose:en") == ""
+
+        st_en_override, detail_en_override = _http_json(
+            server,
+            "PATCH",
+            f"/api/projects/{pid}/edition",
+            body={
+                "language": "en",
+                "tts_engine": "supertonic",
+                "expected_run_number": 1,
+                "expected_language": "en",
+            },
+            auth=True,
+        )
+        assert st_en_override == 200
+        assert detail_en_override["edition"]["tts_engine"] == "supertonic"
+        assert detail_en_override["edition"]["tts_engine_override"] == "supertonic"
     finally:
         server.shutdown()
         server.server_close()
 
 
 # ---------------------------------------------------------------------------
-# 10. Engine-chooser repeated-poll caching & lazy commercial verification
+# 10. Engine-chooser repeated-poll caching & custom Kokoro VI preservation
 # ---------------------------------------------------------------------------
 
 
@@ -2279,7 +2234,7 @@ def test_engine_chooser_repeated_polls_avoid_unrelated_hashing_and_preserve_cust
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Repeated get_project_detail polls must not rehash weights, probe unrelated engines, or run commercial verifier in personal mode."""
+    """Repeated get_project_detail polls must not rehash weights or probe unrelated engines (even with legacy commercial flags)."""
     vieneu_model = tmp_path / "vieneu-model"
     vieneu_model.mkdir()
     (vieneu_model / "weights.bin").write_bytes(b"VIENEU-V1")
@@ -2326,6 +2281,8 @@ def test_engine_chooser_repeated_polls_avoid_unrelated_hashing_and_preserve_cust
     src.write_text("Hello world.", encoding="utf-8")
     with Project(proj_dir, create=True) as proj:
         proj.set_setting("target_language", "vi")
+        proj.set_setting("edition_purpose:vi", "commercial")
+        proj.set_setting("usage_mode", "commercial")
         proj.append_volume(src, [DraftChapter("Ch 1", "Hello world.")])
 
     svc = WebService(
@@ -2344,29 +2301,19 @@ def test_engine_chooser_repeated_polls_avoid_unrelated_hashing_and_preserve_cust
         hashed_engines.append(str(cfg.engine))
         return real_identity(cfg)
 
-    assess_calls: list[str] = []
-    real_assess = web_service_mod.assess_commercial_engine
-
-    def _counted_assess(engine: str | None = None, **kwargs: Any) -> commercial_voices.CommercialEngineAssessment:
-        assess_calls.append(str(engine or ""))
-        return real_assess(engine, **kwargs)
-
     monkeypatch.setattr(web_service_mod, "model_identity", _counted_identity)
     monkeypatch.setattr(local_tts, "model_identity", _counted_identity)
-    monkeypatch.setattr(web_service_mod, "assess_commercial_engine", _counted_assess)
 
     try:
-        # 1) 10 personal polls on custom Kokoro VI:
+        # 1) 10 polls on custom Kokoro VI (even with legacy commercial settings in DB):
         #    - <= 2 identity calls total (0 on polls 2..10!)
         #    - NEVER hashes unrelated engines (vieneu/espeak/supertonic)!
-        #    - 0 assess_commercial_engine calls in personal mode!
         #    - custom Kokoro VI remains accurately detected in choices!
         last_detail: dict[str, Any] = {}
         for _ in range(10):
             last_detail = svc.get_project_detail("chooser-poll-book")
         assert len(hashed_engines) <= 2
         assert set(hashed_engines) <= {"kokoro"}
-        assert assess_calls == []
         choices_by_id = {c["id"]: c for c in last_detail["edition"]["tts_engine_choices"]}
         assert "kokoro" in choices_by_id
         assert choices_by_id["kokoro"]["has_catalog_voices"] is True
@@ -2379,3 +2326,644 @@ def test_engine_chooser_repeated_polls_avoid_unrelated_hashing_and_preserve_cust
         assert len(hashed_engines) > before_replace
     finally:
         svc.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. Extended 11 canonical editions: Auto eSpeak, overrides, partial catalog & poll caching
+# ---------------------------------------------------------------------------
+
+
+def _make_fake_espeak_bundle(
+    root: Path,
+    *,
+    languages: tuple[str, ...] = ("en", "zh", "ja", "ko", "fr", "de", "es", "it", "pt", "ru", "hi", "th", "id"),
+) -> Path:
+    """Create a realistic eSpeak NG directory layout with markers for the specified language set."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "espeak-ng.exe").write_bytes(b"MZ-fake-espeak")
+    data = root / "espeak-ng-data"
+    data.mkdir(exist_ok=True)
+    for core in ("phondata", "phontab", "phonindex", "intonations"):
+        (data / core).write_bytes(b"espeak-core")
+    (data / "voices" / "!v").mkdir(parents=True, exist_ok=True)
+    (data / "voices" / "!v" / "m1").write_text("name m1\n", encoding="utf-8")
+    (data / "voices" / "!v" / "f1").write_text("name f1\n", encoding="utf-8")
+    # Write standard markers for English/Mandarin so _discover_espeak_catalog works even before/with extended specs
+    lang_map: dict[str, tuple[str, tuple[str, ...]]] = {
+        "en": ("en_dict", ("lang", "gmw", "en-US")),
+        "zh": ("cmn_dict", ("lang", "sit", "cmn")),
+        "ja": ("ja_dict", ("lang", "jpx", "ja")),
+        "ko": ("ko_dict", ("lang", "ko")),
+        "fr": ("fr_dict", ("lang", "roa", "fr")),
+        "de": ("de_dict", ("lang", "gmw", "de")),
+        "es": ("es_dict", ("lang", "roa", "es")),
+        "it": ("it_dict", ("lang", "roa", "it")),
+        "pt": ("pt_dict", ("lang", "roa", "pt")),
+        "ru": ("ru_dict", ("lang", "zle", "ru")),
+        "hi": ("hi_dict", ("lang", "inc", "hi")),
+        "th": ("th_dict", ("lang", "tai", "th")),
+        "id": ("id_dict", ("lang", "poz", "id")),
+    }
+    for code in languages:
+        entry = lang_map.get(code)
+        if entry is None:
+            continue
+        dict_name, rel_parts = entry
+        (data / dict_name).write_bytes(b"dict-bytes")
+        lp = data.joinpath(*rel_parts)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.write_text(f"name {code}\n", encoding="utf-8")
+    return root
+
+
+def _seed_omni_preset(voice_dir: Path, folder_name: str, *, language: str, label: str) -> Path:
+    folder = voice_dir / folder_name
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "reference.wav").write_bytes(b"RIFF" + b"\x24\x00\x00\x00" + b"WAVEfmt " + b"\x00" * 32)
+    (folder / "voice.json").write_text(
+        json.dumps({"label": label, "language": language, "text": f"Sample {language}"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return folder
+
+
+def test_extended_11_editions_auto_espeak_override_partial_catalog_and_poll_caching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Auto chooses usable eSpeak for all 11 new targets, respects overrides/preferences, blocks partial catalogs, and caches polls."""
+    new_11 = ("ja", "ko", "fr", "de", "es", "it", "pt", "ru", "hi", "th", "id")
+
+    vieneu_model = tmp_path / "vieneu-model"
+    vieneu_model.mkdir()
+    (vieneu_model / "weights.bin").write_bytes(b"VIENEU")
+    vieneu_cache = tmp_path / "vieneu-cache"
+    vieneu_cache.mkdir()
+
+    kokoro_model = tmp_path / "kokoro-model"
+    kokoro_model.mkdir()
+    (kokoro_model / "model.onnx").write_bytes(b"KOKORO-EN-ZH")
+    (kokoro_model / "tokens.txt").write_text("a 1\n", encoding="utf-8")
+
+    supertonic_model = tmp_path / "supertonic-model"
+    supertonic_model.mkdir()
+    (supertonic_model / "model.onnx").write_bytes(b"SUPERTONIC-EN")
+
+    omni_model = tmp_path / "omni-model"
+    (omni_model / "audio_tokenizer").mkdir(parents=True)
+    (omni_model / "weights.safetensors").write_bytes(b"OMNI-WEIGHTS")
+
+    espeak_full = _make_fake_espeak_bundle(tmp_path / "eSpeakNG-full")
+    espeak_partial = _make_fake_espeak_bundle(tmp_path / "eSpeakNG-partial", languages=("en", "zh"))
+
+    active_espeak_languages: set[str] = {"en", "zh", *new_11}
+
+    def _fake_discover_config_voices(cfg: TtsConfig, language: str | None = None) -> list[Voice] | None:
+        norm = (language or "").strip().lower().split("-", 1)[0]
+        if cfg.engine == "espeak":
+            if cfg.model.resolve() == espeak_partial.resolve():
+                avail = {"en", "zh"}
+            else:
+                avail = set(active_espeak_languages)
+            all_v = [Voice(f"espeak_{code}_m1", f"eSpeak {code.upper()} M1", code) for code in sorted(avail)]
+            if not norm:
+                return all_v
+            return [v for v in all_v if v.language == norm]
+        if cfg.engine == "kokoro":
+            all_v = [
+                Voice("af_heart", "Heart (EN)", "en"),
+                Voice("zf_xiaobei", "Xiaobei (ZH)", "zh"),
+            ]
+            if not norm:
+                return all_v
+            return [v for v in all_v if v.language == norm]
+        if cfg.engine == "omnivoice":
+            return local_tts.list_omnivoice_voices(cfg.voice_dir, language)
+        return None
+
+    monkeypatch.setattr(web_service_mod, "discover_config_voices", _fake_discover_config_voices)
+    monkeypatch.setattr(local_tts, "discover_config_voices", _fake_discover_config_voices)
+
+    lib_dir = tmp_path / "lib"
+    omni_voice_dir = lib_dir / "omnivoice-voices"
+    _seed_omni_preset(omni_voice_dir, "a" * 32, language="vi", label="Minh VI")
+
+    machine = _FakeMachine(
+        {
+            "quick/base_url": "http://127.0.0.1:18080/v1",
+            "quick/model": "fixture-model",
+            "tts/engine": "vieneu",
+            "tts/python": sys.executable,
+            "tts/model": str(vieneu_model),
+            "tts/device": "cpu",
+            "tts/hf_cache": str(vieneu_cache),
+            "tts/profiles/vieneu/python": sys.executable,
+            "tts/profiles/vieneu/model": str(vieneu_model),
+            "tts/profiles/vieneu/device": "cpu",
+            "tts/profiles/vieneu/hf_cache": str(vieneu_cache),
+            "tts/profiles/kokoro/python": sys.executable,
+            "tts/profiles/kokoro/model": str(kokoro_model),
+            "tts/profiles/kokoro/device": "cpu",
+            "tts/profiles/supertonic/python": sys.executable,
+            "tts/profiles/supertonic/model": str(supertonic_model),
+            "tts/profiles/supertonic/device": "cpu",
+            "tts/profiles/omnivoice/python": sys.executable,
+            "tts/profiles/omnivoice/model": str(omni_model),
+            "tts/profiles/omnivoice/device": "cpu",
+            "tts/profiles/espeak/python": sys.executable,
+            "tts/profiles/espeak/model": str(espeak_full),
+            "tts/profiles/espeak/device": "cpu",
+        }
+    )
+
+    svc = WebService(
+        lib_dir,
+        machine=machine,
+        installed_tts_fn=lambda _: {},
+        which_fn=lambda _: "ffmpeg",
+    )
+    try:
+        # 1) Global VieNeu, Kokoro (EN/ZH only), Supertonic (EN only), or OmniVoice (VI-only presets)
+        #    -> Auto selects usable eSpeak for EVERY ONE of the 11 new canonical editions!
+        for global_eng, global_model, global_cache in (
+            ("vieneu", vieneu_model, str(vieneu_cache)),
+            ("kokoro", kokoro_model, ""),
+            ("supertonic", supertonic_model, ""),
+            ("omnivoice", omni_model, ""),
+        ):
+            machine.setValue("tts/engine", global_eng)
+            machine.setValue("tts/model", str(global_model))
+            machine.setValue("tts/hf_cache", global_cache)
+            for code in new_11:
+                resolved_eng, _, _ = svc.resolve_edition_tts(code)
+                assert resolved_eng == "espeak", f"Expected espeak for {code} with global {global_eng}, got {resolved_eng}"
+            assert machine.value("tts/engine") == global_eng
+
+        # 2) OmniVoice with a compatible JA preset: global OmniVoice is respected for JA (while KO still uses eSpeak)
+        _seed_omni_preset(omni_voice_dir, "b" * 32, language="ja", label="Yuki JA")
+        machine.setValue("tts/engine", "omnivoice")
+        machine.setValue("tts/model", str(omni_model))
+        machine.setValue("tts/hf_cache", "")
+        assert svc.resolve_edition_tts("ja")[0] == "omnivoice"
+        assert svc.resolve_edition_tts("ko")[0] == "espeak"
+
+        # 3) Explicit per-edition override respected (even when global differs), and partial eSpeak behavior
+        proj_dir = lib_dir / "auto-override-book"
+        src_file = tmp_path / "story.txt"
+        src_file.write_text("Hello world.", encoding="utf-8")
+        with Project(proj_dir, create=True) as proj:
+            proj.set_setting("target_language", "ja")
+            proj.append_volume(src_file, [DraftChapter("Ch 1", "Hello world.")])
+            proj.set_setting("edition_tts_engine:ja", "espeak")
+            assert svc.resolve_edition_tts("ja", project=proj)[0] == "espeak"
+
+            # Clear override -> global OmniVoice with JA preset wins for JA
+            proj.set_setting("edition_tts_engine:ja", "")
+            assert svc.resolve_edition_tts("ja", project=proj)[0] == "omnivoice"
+
+            # Partial eSpeak (en/zh only, missing ja & ko):
+            # - Global VieNeu + partial eSpeak + OmniVoice(JA preset) -> JA skips partial eSpeak and picks OmniVoice!
+            machine.setValue("tts/engine", "vieneu")
+            machine.setValue("tts/model", str(vieneu_model))
+            machine.setValue("tts/hf_cache", str(vieneu_cache))
+            machine.setValue("tts/profiles/espeak/model", str(espeak_partial))
+            assert svc.resolve_edition_tts("ja", project=proj)[0] == "omnivoice"
+
+            # - For KO (partial eSpeak missing KO, OmniVoice has NO KO preset):
+            #   readiness MUST be 'missing' (never silently route to English/Vietnamese!)
+            proj.set_setting("target_language", "ko")
+            readiness_ko = svc.evaluate_edition_readiness(
+                svc._effective_project_settings(proj),  # pyright: ignore[reportPrivateUsage]
+                "ko",
+                project=proj,
+            )
+            assert readiness_ko.tts.state == "missing"
+            assert "ko" in readiness_ko.tts.detail
+
+            # - Explicit OmniVoice override on KO (missing KO presets) -> respects override AND readiness is 'missing'
+            proj.set_setting("edition_tts_engine:ko", "omnivoice")
+            assert svc.resolve_edition_tts("ko", project=proj)[0] == "omnivoice"
+            readiness_ko_omni = svc.evaluate_edition_readiness(
+                svc._effective_project_settings(proj),  # pyright: ignore[reportPrivateUsage]
+                "ko",
+                project=proj,
+            )
+            assert readiness_ko_omni.tts_engine == "omnivoice"
+            assert readiness_ko_omni.tts.state == "missing"
+            assert "ko" in readiness_ko_omni.tts.detail
+
+            # 4) Repeated polls on full eSpeak JA: zero per-poll model weight hashing & zero OmniVoice rescans!
+            proj.set_setting("edition_tts_engine:ko", "")
+            proj.set_setting("target_language", "ja")
+            machine.setValue("tts/profiles/espeak/model", str(espeak_full))
+
+        hashed_engines: list[str] = []
+        real_identity: Callable[[Any], str] = web_service_mod.model_identity
+
+        def _counted_identity(cfg: Any) -> str:
+            hashed_engines.append(str(cfg.engine))
+            return real_identity(cfg)
+
+        omni_scans: list[str] = []
+        real_discover_catalog = web_service_mod.discover_voice_catalog
+
+        def _counted_discover_catalog(engine: str, **kwargs: Any) -> Any:
+            if engine == "omnivoice":
+                omni_scans.append(str(kwargs.get("language") or ""))
+            return real_discover_catalog(engine, **kwargs)
+
+        monkeypatch.setattr(web_service_mod, "model_identity", _counted_identity)
+        monkeypatch.setattr(local_tts, "model_identity", _counted_identity)
+        monkeypatch.setattr(web_service_mod, "discover_voice_catalog", _counted_discover_catalog)
+
+        # Prime once, then poll 8 more times: 0 hashes and 0 OmniVoice scans on polls 2..9!
+        first_detail = svc.get_project_detail("auto-override-book")
+        assert first_detail["edition"]["tts_engine"] == "espeak"
+        tts_comp = next(c for c in first_detail["readiness"]["components"] if c["key"] == "tts")
+        assert tts_comp["state"] in {"configured", "verified"}
+        hashes_after_first = len(hashed_engines)
+        omni_scans_after_first = len(omni_scans)
+        assert set(hashed_engines) <= {"espeak"}
+
+        for _ in range(8):
+            polled = svc.get_project_detail("auto-override-book")
+            assert polled["edition"]["tts_engine"] == "espeak"
+        assert len(hashed_engines) == hashes_after_first
+        assert len(omni_scans) == omni_scans_after_first
+    finally:
+        svc.close()
+
+
+# ---------------------------------------------------------------------------
+# 12. Non-English sources (JA, AR, UK, PL) + new targets (FR, JA original, TH)
+#     End-to-end HTTP PATCH /edition, consent/run, reader, voices, preview, media
+# ---------------------------------------------------------------------------
+
+
+def test_non_english_sources_and_new_targets_http_flow_and_source_correction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify non-English EPUB/PDF sources (ja/ar/uk/pl), independent targets (fr/ja/th), original source-copy, preview, and media."""
+    vieneu_model = tmp_path / "vieneu-model"
+    vieneu_model.mkdir()
+    (vieneu_model / "config.json").write_text("{}", encoding="utf-8")
+    vieneu_cache = tmp_path / "vieneu-cache"
+    vieneu_cache.mkdir()
+    espeak_model = _make_fake_espeak_bundle(tmp_path / "eSpeakNG")
+
+    def _fake_discover_config_voices(cfg: TtsConfig, language: str | None = None) -> list[Voice] | None:
+        if cfg.engine != "espeak":
+            return None
+        norm = (language or "").strip().lower().split("-", 1)[0]
+        langs = ("en", "zh", "ja", "ko", "fr", "de", "es", "it", "pt", "ru", "hi", "th", "id")
+        all_v = [Voice(f"espeak_{code}_m1", f"eSpeak {code.upper()} M1", code) for code in langs]
+        if not norm:
+            return all_v
+        return [v for v in all_v if v.language == norm]
+
+    monkeypatch.setattr(web_service_mod, "discover_config_voices", _fake_discover_config_voices)
+    monkeypatch.setattr(local_tts, "discover_config_voices", _fake_discover_config_voices)
+
+    machine = _FakeMachine(
+        {
+            "quick/base_url": "http://127.0.0.1:18080/v1",
+            "quick/model": "fixture-model",
+            "quick/mode": "prompt",
+            "tts/engine": "vieneu",
+            "tts/python": sys.executable,
+            "tts/model": str(vieneu_model),
+            "tts/device": "cpu",
+            "tts/hf_cache": str(vieneu_cache),
+            "tts/profiles/vieneu/python": sys.executable,
+            "tts/profiles/vieneu/model": str(vieneu_model),
+            "tts/profiles/vieneu/device": "cpu",
+            "tts/profiles/vieneu/hf_cache": str(vieneu_cache),
+            "tts/profiles/espeak/python": sys.executable,
+            "tts/profiles/espeak/model": str(espeak_model),
+            "tts/profiles/espeak/device": "cpu",
+        }
+    )
+
+    calls: list[dict[str, Any]] = []
+    fakes = _make_multilingual_fake_pipeline(calls)
+    lib_dir = tmp_path / "lib"
+
+    # Also record preview synthesis requests (language + native sample text) without spawning real TTS
+    preview_synth_calls: list[tuple[str, str, str, str]] = []
+    fake_wav = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 32
+
+    def _fake_preview_synth(
+        cfg: TtsConfig,
+        voice_id: str,
+        language: str,
+        sample_text: str,
+    ) -> tuple[bytes, str]:
+        preview_synth_calls.append((cfg.engine, voice_id, language, sample_text))
+        return fake_wav, "audio/wav"
+
+    svc = WebService(
+        lib_dir,
+        machine=machine,
+        installed_tts_fn=lambda eng: (
+            {"python": sys.executable, "model": str(espeak_model), "device": "cpu", "hf_cache": ""}
+            if eng == "espeak"
+            else {}
+        ),
+        get_secret_fn=lambda _url: "",
+        set_secret_fn=lambda _url, _val: None,
+        which_fn=lambda _: "ffmpeg",
+        chat_factory=lambda cfg, secret, on_usage: ChatClient(cfg, secret, on_usage=on_usage),
+        **fakes,
+    )
+    from story_audiobook.web.studio import WebStudioController
+
+    studio_ctrl = WebStudioController(svc, synthesize_preview_fn=_fake_preview_synth)
+    server = create_server(library_dir=lib_dir, port=0, service=svc, studio_controller=studio_ctrl)
+    _start_server(server)
+    try:
+        # ---- Part A: Japanese EPUB -> French target (ja->fr) AND Japanese original (ja->ja, 0 AI translate) ----
+        ja_text = "「おはよう、ボブ」とアリスが言った。静かな朝だった。"
+        ja_epub = _build_epub_bytes("Sakura Tale", [("第1章", ja_text)], lang="ja-JP")
+        st_imp, detail_vi = _http_json(
+            server,
+            "POST",
+            "/api/projects/import",
+            raw_body=ja_epub,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-File-Name": quote("Sakura.epub"),
+            },
+            auth=True,
+        )
+        assert st_imp == 201
+        ja_pid = detail_vi["id"]
+        assert detail_vi["target_language"] == "vi"
+        # Confirmed Japanese source from EPUB metadata (no English default/pivot!)
+        assert detail_vi["edition"]["source_language"] == "ja"
+        assert detail_vi["edition"]["source_confirmed"] is True
+        assert detail_vi["volumes"][0]["source_language"] == "ja"
+        assert detail_vi["volumes"][0]["source_language_label"] == "Tiếng Nhật"
+        assert detail_vi["volumes"][0]["source_origin"] == "epub_metadata"
+        assert detail_vi["volumes"][0]["source_confirmed"] is True
+
+        # Switch target to French ('fr') via normal PATCH /edition -> Auto chooses eSpeak
+        st_fr, detail_fr = _http_json(
+            server,
+            "PATCH",
+            f"/api/projects/{ja_pid}/edition",
+            body={
+                "language": "fr",
+                "expected_run_number": 1,
+                "expected_language": "vi",
+            },
+            auth=True,
+        )
+        assert st_fr == 200
+        assert detail_fr["target_language"] == "fr"
+        assert detail_fr["target_language_label"] == "Tiếng Pháp"
+        assert detail_fr["edition"]["source_language"] == "ja"
+        assert detail_fr["edition"]["mode"] == "translation"
+        assert detail_fr["edition"]["tts_engine"] == "espeak"
+        assert "purpose" not in detail_fr["edition"]
+
+        # Consent + run full pipeline on French target
+        st_c, _ = _http_json(
+            server,
+            "POST",
+            f"/api/projects/{ja_pid}/consent",
+            body={
+                "endpoint": "http://127.0.0.1:18080/v1",
+                "expected_run_number": 1,
+                "expected_language": "fr",
+            },
+            auth=True,
+        )
+        assert st_c == 200
+        st_r, _ = _http_json(
+            server,
+            "POST",
+            f"/api/projects/{ja_pid}/run",
+            body={"mode": "continue", "expected_run_number": 1, "expected_language": "fr"},
+            auth=True,
+        )
+        assert st_r == 202
+        _wait_for(lambda: svc.get_project_detail(ja_pid)["job"]["status"] == "completed")
+        assert [c["phase"] for c in calls] == [
+            "analyze",
+            "translate",
+            "assign_voices",
+            "synthesize_audio",
+            "merge_export",
+        ]
+        assert calls[1]["version"] == "fr"
+        assert calls[2]["engine"] == "espeak"
+        assert calls[3]["engine"] == "espeak"
+
+        # Verify GET reader, voices, preview (native French sample), and media endpoints use 'fr'
+        fr_after = svc.get_project_detail(ja_pid)
+        ch1_id = fr_after["chapters"][0]["id"]
+        st_rd, rd_data = _http_json(server, "GET", f"/api/projects/{ja_pid}/chapters/{ch1_id}/reader")
+        assert st_rd == 200
+        assert rd_data["target_language"] == "fr"
+        assert rd_data["source_language"] == "ja"
+
+        st_v, v_data = _http_json(server, "GET", f"/api/projects/{ja_pid}/voices")
+        assert st_v == 200
+        assert v_data["engine"] == "espeak"
+        assert v_data["reading_language"] == "fr"
+        assert [v["id"] for v in v_data["catalog_voices"]] == ["espeak_fr_m1"]
+
+        # Verify media streaming endpoints work with language=fr (before reassigning voices)
+        fr_merged_url = fr_after["merged_audio"]["stream_url"]
+        assert fr_merged_url
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+        try:
+            conn.request("GET", f"/api/projects/{ja_pid}/chapters/{ch1_id}/audio?language=fr")
+            resp_ch = conn.getresponse()
+            ch_bytes = resp_ch.read()
+            assert resp_ch.status == 200
+            assert ch_bytes.startswith(b"ID3")
+            conn.request("GET", f"/api/projects/{ja_pid}/audio/merged?language=fr")
+            resp_mg = conn.getresponse()
+            mg_bytes = resp_mg.read()
+            assert resp_mg.status == 200
+            assert mg_bytes.startswith(b"ID3")
+        finally:
+            conn.close()
+
+        # Assign an in-scope role to espeak_fr_m1 via POST /voices/assign and preview it!
+        in_scope_role = next(r["role"] for r in v_data["roles"] if r["in_scope"])
+        st_assign, _ = _http_json(
+            server,
+            "POST",
+            f"/api/projects/{ja_pid}/voices/assign",
+            body={
+                "role": in_scope_role,
+                "voice_id": "espeak_fr_m1",
+                "locked": True,
+                "expected_run_number": 1,
+                "language": "fr",
+            },
+            auth=True,
+        )
+        assert st_assign == 200
+        st_prev, prev_data = _http_json(
+            server,
+            "POST",
+            f"/api/projects/{ja_pid}/voices/preview",
+            body={"role": in_scope_role, "expected_run_number": 1, "language": "fr"},
+            auth=True,
+        )
+        assert st_prev == 200
+        assert prev_data["language"] == "fr"
+        assert prev_data["engine"] == "espeak"
+        assert "Bonjour" in prev_data["sample_text"]
+        assert preview_synth_calls[-1][0] == "espeak"
+        assert preview_synth_calls[-1][2] == "fr"
+
+        # Switch target to 'ja' (same as source 'ja' -> already-translated / original source-copy mode, 0 AI translate!)
+        calls.clear()
+        st_ja, detail_ja = _http_json(
+            server,
+            "PATCH",
+            f"/api/projects/{ja_pid}/edition",
+            body={
+                "language": "ja",
+                "expected_run_number": 1,
+                "expected_language": "fr",
+            },
+            auth=True,
+        )
+        assert st_ja == 200
+        assert detail_ja["edition"]["mode"] == "original"
+        assert detail_ja["edition"]["source_language"] == "ja"
+        assert detail_ja["edition"]["tts_engine"] == "espeak"
+        phase_tr = next(p for p in detail_ja["phases"] if p["id"] == "translate")
+        assert phase_tr["skipped"] is True
+        assert phase_tr["state"] == "done"
+        assert calls == []
+        with Project(lib_dir / ja_pid, create=False) as proj:
+            spans_ja = proj.spans(ch1_id, "ja")
+            assert spans_ja and all(s.translation == s.text for s in spans_ja)
+
+        # ---- Part B: Arabic EPUB (generic source beyond 14 outputs) + Thai target + source correction + PDF volume ----
+        ar_epub = _build_epub_bytes("Desert Moon", [("الفصل الأول", "مرحباً يا صديقي، كانت الليلة هادئة.")], lang="ar-SA")
+        st_ar, detail_ar = _http_json(
+            server,
+            "POST",
+            "/api/projects/import",
+            raw_body=ar_epub,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-File-Name": quote("DesertMoon.epub"),
+            },
+            auth=True,
+        )
+        assert st_ar == 201
+        ar_pid = detail_ar["id"]
+        assert detail_ar["edition"]["source_language"] == "ar"
+        assert detail_ar["edition"]["source_language_label"] == "Tiếng Ả Rập"
+        assert detail_ar["edition"]["source_confirmed"] is True
+        assert detail_ar["volumes"][0]["source_language"] == "ar"
+        assert detail_ar["volumes"][0]["source_origin"] == "epub_metadata"
+
+        # Switch target to Thai ('th') independently of Arabic source
+        st_th, detail_th = _http_json(
+            server,
+            "PATCH",
+            f"/api/projects/{ar_pid}/edition",
+            body={
+                "language": "th",
+                "expected_run_number": 1,
+                "expected_language": "vi",
+            },
+            auth=True,
+        )
+        assert st_th == 200
+        assert detail_th["target_language"] == "th"
+        assert detail_th["target_language_label"] == "Tiếng Thái"
+        assert detail_th["edition"]["source_language"] == "ar"
+        assert detail_th["edition"]["mode"] == "translation"
+        assert detail_th["edition"]["tts_engine"] == "espeak"
+
+        # Correct confirmed source from 'ar' -> 'uk' (Ukrainian, generic BCP-47 input) while keeping target 'th'
+        st_fix, detail_uk = _http_json(
+            server,
+            "PATCH",
+            f"/api/projects/{ar_pid}/edition",
+            body={
+                "language": "th",
+                "source_language": "uk-UA",
+                "expected_run_number": 1,
+                "expected_language": "th",
+                "expected_source_language": "ar",
+            },
+            auth=True,
+        )
+        assert st_fix == 200
+        assert detail_uk["target_language"] == "th"
+        assert detail_uk["edition"]["source_language"] == "uk"
+        assert detail_uk["volumes"][0]["source_language"] == "uk"
+        assert detail_uk["volumes"][0]["source_origin"] == "manual"
+
+        # Stale expected_source_language ('ar') rejected with 409
+        st_stale, err_stale = _http_json(
+            server,
+            "PATCH",
+            f"/api/projects/{ar_pid}/edition",
+            body={
+                "language": "th",
+                "source_language": "pl",
+                "expected_run_number": 1,
+                "expected_language": "th",
+                "expected_source_language": "ar",
+            },
+            auth=True,
+        )
+        assert st_stale == 409
+        assert err_stale["code"] == "stale_edition"
+
+        # Append unknown-source EPUB as Volume 2 -> requires confirmation (NO English default!), then confirm as 'pl'
+        vol2_epub = _build_epub_bytes("Vol 2 Unknown", [("Rozdział 1", "Cichy poranek w lesie.")], lang=None)
+        st_v2, detail_v2 = _http_json(
+            server,
+            "POST",
+            f"/api/projects/{ar_pid}/volumes?expected_run_number=1&expected_language=th",
+            raw_body=vol2_epub,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-File-Name": quote("Vol2.epub"),
+            },
+            auth=True,
+        )
+        assert st_v2 == 201
+        vol2_entry = next(v for v in detail_v2["volumes"] if v["id"] == 2)
+        assert vol2_entry["source_language"] == ""
+        assert vol2_entry["source_confirmed"] is False
+        assert vol2_entry["source_confirmation_required"] is True
+
+        # Confirm Volume 2 as Polish ('pl', generic input beyond 14 outputs) without touching Volume 1 ('uk') or target ('th')
+        st_pl, detail_pl = _http_json(
+            server,
+            "PATCH",
+            f"/api/projects/{ar_pid}/edition",
+            body={
+                "language": "th",
+                "volume_id": 2,
+                "source_language": "pl-PL",
+                "expected_run_number": 1,
+                "expected_language": "th",
+                "expected_source_language": "",
+            },
+            auth=True,
+        )
+        assert st_pl == 200
+        assert detail_pl["target_language"] == "th"
+        assert {v["id"]: (v["source_language"], v["source_confirmed"]) for v in detail_pl["volumes"]} == {
+            1: ("uk", True),
+            2: ("pl", True),
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
